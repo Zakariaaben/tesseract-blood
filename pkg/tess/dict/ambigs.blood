@@ -56,26 +56,28 @@ pub fn UnicharAmbigs.parse(
         skipped: 0
     }
     let r = tess.data.Reader.new(bytes)
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(24)
     let line: u64 = 0
     while r.next_line_bytes() is .Some(raw) {
         line += 1
-        let text = try {
-            std.text.from_utf8_slice(raw)?
+        try {
+            std.bytes.validate_utf8(raw)?
         } catch {
             std.Malformed { .. } => fail .MalformedAmbigs { line, reason: "invalid UTF-8" }
         }
-        if line == 1 && text.starts_with("v") {
-            ambigs.version = parse_number(text[1..text.len()].trim(), line, "version is not a number")?
+        if line == 1 && !raw.is_empty() && raw[0] == 'v' {
+            let trimmed = trim_ascii_whitespace(raw[1..raw.len()])
+            ambigs.version = parse_number_bytes(trimmed, line, "version is not a number")?
             continue
         }
-        let fields = split_fields(text)
-        if fields.is_empty() {
+        split_field_spans(raw, mut spans)
+        if spans.is_empty() {
             continue
         }
         let parsed = if ambigs.version > 1 {
-            parse_text_entry(unicharset, fields, line)?
+            parse_text_entry(unicharset, raw, spans, line)?
         } else {
-            parse_counted_entry(unicharset, fields, line, ambigs.version == 1)?
+            parse_counted_entry(unicharset, raw, spans, line, ambigs.version == 1)?
         }
         match move parsed {
             .Some(spec) => ambigs.insert(unicharset, move spec)
@@ -173,11 +175,40 @@ priv fn insert_sorted(mut specs: Vec<AmbigSpec>, move spec: AmbigSpec) -> bool {
     true
 }
 
-/// Splits at spaces and tabs, ignoring repeats.
-priv fn split_fields(text: str) -> Vec<str> {
-    let fields = text.replace("\t", " ").split(" ")
-    fields.retain { field => !field.is_empty() }
-    fields
+/// Splits `raw` at spaces and tabs, ignoring repeats, writing `(start, end)` byte spans into `out`.
+priv fn split_field_spans(raw: [u8], mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let len = raw.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && (raw[i] == ' ' || raw[i] == '\t') {
+            i += 1
+        }
+        if i >= len {
+            break
+        }
+        let start = i
+        while i < len && raw[i] != ' ' && raw[i] != '\t' {
+            i += 1
+        }
+        out.push((start, i))
+    }
+}
+
+priv fn trim_ascii_whitespace(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && is_ascii_ws(raw[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(raw[end - 1]) {
+        end -= 1
+    }
+    raw[start..end]
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
 }
 
 /// Parses a version 0 or 1 entry; `.None` means it names an unknown character. Fields are judged
@@ -185,28 +216,41 @@ priv fn split_fields(text: str) -> Vec<str> {
 /// character the model does not know, and those must be skipped rather than rejected.
 priv fn parse_counted_entry(
     unicharset: tess.data.Unicharset,
-    fields: [str],
+    raw: [u8],
+    spans: [(u64, u64)],
     line: u64,
     has_kind: bool,
 ) -> Option<AmbigSpec> fails { Error } {
-    let .Some(wrong) = parse_side(unicharset, fields, 0, line)? else {
+    let .Some(wrong) = parse_side(unicharset, raw, spans, 0, line)? else {
         return .None
     }
     let correct_at = wrong.len() + 1
-    let .Some(correct) = parse_side(unicharset, fields, correct_at, line)? else {
+    let .Some(correct) = parse_side(unicharset, raw, spans, correct_at, line)? else {
         return .None
     }
     let kind_at = correct_at + correct.len() + 1
     let kind = AmbigKind.NotAmbig
     if has_kind {
-        if kind_at >= fields.len() {
+        if kind_at >= spans.len() {
             fail .MalformedAmbigs { line, reason: "missing kind" }
         }
-        kind = parse_kind(fields[kind_at], line)?
+        let (ks, ke) = spans[kind_at]
+        kind = parse_kind_bytes(raw[ks..ke], line)?
     }
-    let correct_text = ""
-    for field in fields[correct_at + 1..kind_at] {
-        correct_text.push(field)
+    let text_len: u64 = 0
+    for i in correct_at + 1..kind_at {
+        let (s, e) = spans[i]
+        text_len += e - s
+    }
+    let text_buf = std.bytes.Bytes.with_capacity(text_len)
+    for i in correct_at + 1..kind_at {
+        let (s, e) = spans[i]
+        text_buf.push_bytes(raw[s..e])
+    }
+    let correct_text = try {
+        std.bytes.Bytes.into_str(move text_buf)?
+    } catch {
+        std.Malformed { .. } => fail .MalformedAmbigs { line, reason: "invalid UTF-8" }
     }
     .Some(AmbigSpec { wrong, correct, correct_text, kind })
 }
@@ -214,23 +258,37 @@ priv fn parse_counted_entry(
 /// Parses a unichar count at field `at` and that many unichars after it.
 priv fn parse_side(
     unicharset: tess.data.Unicharset,
-    fields: [str],
+    raw: [u8],
+    spans: [(u64, u64)],
     at: u64,
     line: u64,
 ) -> Option<Vec<u32>> fails { Error } {
-    if at >= fields.len() {
+    if at >= spans.len() {
         fail .MalformedAmbigs { line, reason: "missing unichar count" }
     }
-    let count = parse_number(fields[at], line, "unichar count is not a number")?
+    let (cs, ce) = spans[at]
+    let count = parse_number_bytes(raw[cs..ce], line, "unichar count is not a number")?
     if count == 0 || count > MAX_AMBIG_LEN {
         fail .MalformedAmbigs { line, reason: "unichar count out of range" }
     }
     let ids: Vec<u32> = Vec.with_capacity(count)
     for i in at + 1..=at + count {
-        if i >= fields.len() {
+        if i >= spans.len() {
             fail .MalformedAmbigs { line, reason: "fewer unichars than announced" }
         }
-        let .Some(id) = unicharset.id_of(clean_text(fields[i])) else {
+        let (fs, fe) = spans[i]
+        let slice = raw[fs..fe]
+        let field = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => fail .MalformedAmbigs { line, reason: "invalid UTF-8" }
+        }
+        let found = if needs_cleaning(slice) {
+            unicharset.id_of(clean_text(field))
+        } else {
+            unicharset.id_of(field)
+        }
+        let .Some(id) = found else {
             return .None
         }
         ids.push(id)
@@ -241,17 +299,31 @@ priv fn parse_side(
 /// Parses a version 2 entry; `.None` means its text cannot be encoded.
 priv fn parse_text_entry(
     unicharset: tess.data.Unicharset,
-    fields: [str],
+    raw: [u8],
+    spans: [(u64, u64)],
     line: u64,
 ) -> Option<AmbigSpec> fails { Error } {
-    if fields.len() != 3 {
+    if spans.len() != 3 {
         fail .MalformedAmbigs { line, reason: "expected wrong text, correct text, and kind" }
     }
-    let kind = parse_kind(fields[2], line)?
-    let .Some(wrong) = encode_text(unicharset, fields[0]) else {
+    let (ks, ke) = spans[2]
+    let kind = parse_kind_bytes(raw[ks..ke], line)?
+    let (ws, we) = spans[0]
+    let (cs, ce) = spans[1]
+    let wrong_str = try {
+        std.text.from_utf8_slice(raw[ws..we])?
+    } catch {
+        std.Malformed { .. } => fail .MalformedAmbigs { line, reason: "invalid UTF-8" }
+    }
+    let .Some(wrong) = encode_text(unicharset, wrong_str) else {
         return .None
     }
-    let .Some(correct) = encode_text(unicharset, fields[1]) else {
+    let correct_str = try {
+        std.text.from_utf8_slice(raw[cs..ce])?
+    } catch {
+        std.Malformed { .. } => fail .MalformedAmbigs { line, reason: "invalid UTF-8" }
+    }
+    let .Some(correct) = encode_text(unicharset, correct_str) else {
         return .None
     }
     if wrong.is_empty() || correct.is_empty() {
@@ -260,11 +332,11 @@ priv fn parse_text_entry(
     if wrong.len() > MAX_AMBIG_LEN || correct.len() > MAX_AMBIG_LEN {
         fail .MalformedAmbigs { line, reason: "too many unichars" }
     }
-    .Some(AmbigSpec { wrong, correct, correct_text: fields[1].clone(), kind })
+    .Some(AmbigSpec { wrong, correct, correct_text: correct_str, kind })
 }
 
-priv fn parse_kind(field: str, line: u64) -> AmbigKind fails { Error } {
-    match parse_number(field, line, "kind is not a number")? {
+priv fn parse_kind_bytes(field: [u8], line: u64) -> AmbigKind fails { Error } {
+    match parse_number_bytes(field, line, "kind is not a number")? {
         0 => .NotAmbig
         1 => .Replace
         2 => .Definite
@@ -274,12 +346,20 @@ priv fn parse_kind(field: str, line: u64) -> AmbigKind fails { Error } {
     }
 }
 
-priv fn parse_number(field: str, line: u64, reason: str) -> u64 fails { Error } {
-    try {
-        std.num.parse_u64(field)?
+priv fn parse_number_bytes(field: [u8], line: u64, reason: str) -> u64 fails { Error } {
+    if field.is_empty() {
+        fail .MalformedAmbigs { line, reason: reason.clone() }
+    }
+    let at: u64 = 0
+    let val = try {
+        std.bytes.parse_u64(field, 10, mut at)?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => fail .MalformedAmbigs { line, reason: reason.clone() }
     }
+    if at != field.len() {
+        fail .MalformedAmbigs { line, reason: reason.clone() }
+    }
+    val
 }
 
 /// Lowercase form of `id` (`UNICHARSET::to_lower`).

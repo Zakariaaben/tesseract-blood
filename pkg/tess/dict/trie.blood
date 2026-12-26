@@ -247,6 +247,40 @@ pub fn Trie.push_class_ids(t: Trie, properties: u32, mut out: Vec<u32>) {
     }
 }
 
+/// Fills `candidates[1..]` with pattern class ids for `properties` without heap allocation,
+/// returning the total candidate count (including the literal id already in `candidates[0]`).
+priv fn fill_pattern_candidates(t: Trie, properties: u32, mut candidates: [u32; 7]) -> u64 {
+    let base = t.unicharset_size
+    let len: u64 = 1
+    let is_alpha = (properties & tess.data.PROP_ALPHA) != 0
+    if is_alpha {
+        candidates[len] = base + CLASS_ALPHA
+        len += 1
+        candidates[len] = base + CLASS_ALPHANUMERIC
+        len += 1
+        if (properties & tess.data.PROP_LOWER) != 0 {
+            candidates[len] = base + CLASS_LOWER
+            len += 1
+        } else if (properties & tess.data.PROP_UPPER) != 0 {
+            candidates[len] = base + CLASS_UPPER
+            len += 1
+        }
+    }
+    if (properties & tess.data.PROP_DIGIT) != 0 {
+        candidates[len] = base + CLASS_DIGIT
+        len += 1
+        if !is_alpha {
+            candidates[len] = base + CLASS_ALPHANUMERIC
+            len += 1
+        }
+    }
+    if (properties & tess.data.PROP_PUNCTUATION) != 0 {
+        candidates[len] = base + CLASS_PUNCTUATION
+        len += 1
+    }
+    len
+}
+
 /// Makes sure `node` has an edge for `unichar_id` that leads to a further node, and returns
 /// that node.
 priv fn Trie.extend(mut t: Trie, node: u64, unichar_id: u32, repeats: bool) -> u64 {

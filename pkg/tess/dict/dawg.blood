@@ -81,7 +81,12 @@ pub struct Edge {
 @derive(Copy, Eq, Show)
 pub struct EdgeLayout {
     priv flag_shift: u64
+    priv next_node_shift: u64
     priv letter_mask: u64
+    priv marker_mask: u64
+    priv backward_mask: u64
+    priv word_end_mask: u64
+    priv vacant_record: u64
 }
 
 priv const MARKER_FLAG: u64 = 1
@@ -92,46 +97,60 @@ priv const FLAG_BITS: u64 = 3
 /// Layout for a graph over `unicharset_size` unichars.
 pub fn EdgeLayout.new(unicharset_size: u32) -> EdgeLayout {
     let flag_shift = 64 - unicharset_size.to_u64().leading_zeros()
-    EdgeLayout { flag_shift, letter_mask: (1u64 << flag_shift) - 1 }
+    let next_node_shift = flag_shift + FLAG_BITS
+    EdgeLayout {
+        flag_shift
+        next_node_shift
+        letter_mask: (1u64 << flag_shift) - 1
+        marker_mask: MARKER_FLAG << flag_shift
+        backward_mask: BACKWARD_FLAG << flag_shift
+        word_end_mask: WORD_END_FLAG << flag_shift
+        vacant_record: std.u64.MAX << next_node_shift
+    }
 }
 
 /// Packs a forward edge into a record.
+@inline
 pub fn EdgeLayout.pack(layout: EdgeLayout, edge: Edge) -> u64 {
-    let marker = if edge.marker { MARKER_FLAG } else { 0 }
-    let word_end = if edge.word_end { WORD_END_FLAG } else { 0 }
-    (edge.next_node << (layout.flag_shift + FLAG_BITS))
-        | ((marker | word_end) << layout.flag_shift)
-        | edge.unichar_id.to_u64()
+    let flags = (if edge.marker { layout.marker_mask } else { 0 })
+        | (if edge.word_end { layout.word_end_mask } else { 0 })
+    (edge.next_node << layout.next_node_shift) | flags | edge.unichar_id.to_u64()
 }
 
 /// Unichar id stored in `record`.
+@inline
 pub fn EdgeLayout.unichar_id(layout: EdgeLayout, record: u64) -> u32 {
     (record & layout.letter_mask).to_u32()
 }
 
 /// Node reached through `record`; 0 when no longer word continues from it.
+@inline
 pub fn EdgeLayout.next_node(layout: EdgeLayout, record: u64) -> u64 {
-    record >> (layout.flag_shift + FLAG_BITS)
+    record >> layout.next_node_shift
 }
 
 /// True if `record` carries the marker flag.
+@inline
 pub fn EdgeLayout.has_marker(layout: EdgeLayout, record: u64) -> bool {
-    (record & (MARKER_FLAG << layout.flag_shift)) != 0
+    (record & layout.marker_mask) != 0
 }
 
 /// True if a word may end on `record`.
+@inline
 pub fn EdgeLayout.ends_word(layout: EdgeLayout, record: u64) -> bool {
-    (record & (WORD_END_FLAG << layout.flag_shift)) != 0
+    (record & layout.word_end_mask) != 0
 }
 
 /// True if `record` is a backward link, which only appears in graphs still being reduced.
+@inline
 pub fn EdgeLayout.is_backward(layout: EdgeLayout, record: u64) -> bool {
-    (record & (BACKWARD_FLAG << layout.flag_shift)) != 0
+    (record & layout.backward_mask) != 0
 }
 
 /// True if `record` is the all-ones next-node value that marks an unused slot.
+@inline
 pub fn EdgeLayout.is_vacant(layout: EdgeLayout, record: u64) -> bool {
-    record == std.u64.MAX << (layout.flag_shift + FLAG_BITS)
+    record == layout.vacant_record
 }
 
 /// Read-only word graph packed into one edge array. A node is the index of its first edge, and
@@ -143,6 +162,16 @@ pub struct SquishedDawg {
     priv layout: EdgeLayout
     priv records: Vec<u64>
     priv root_len: u64
+    /// O(1) root lookup table when root edges have strictly increasing unichar ids:
+    /// `-1` for absent, otherwise `(edge_index << 1) | ends_word_bit`.
+    /// Empty when root edges are not strictly sorted (falls back to bisection).
+    priv root_table: Vec<i32>
+    /// Flat O(1) lookup table for depth-1 nodes (indexed by `root_edge_idx * depth1_stride + uid`),
+    /// storing `-1` for absent or `(edge_index << 1) | ends_word_bit`.
+    /// Built when `unicharset_size <= 512` and `root_len <= 256` with unique ids per depth-1 node.
+    priv depth1_table: Vec<i32>
+    priv depth1_rows: u64
+    priv depth1_stride: u64
 }
 
 /// Reads a DAWG component from the current position of `r` (`read_squished_dawg`).
@@ -169,11 +198,16 @@ pub fn SquishedDawg.from_reader(
     if count > stream.remaining() / EDGE_RECORD_SIZE {
         fail .InvalidDawg { reason: "edge count exceeds remaining data" }
     }
-    let records: Vec<u64> = Vec.with_capacity(count)
-    for _ in 0..count {
-        records.push(lift(try stream.next_u64())?)
+    if unicharset_size == 0 || unicharset_size.to_u64() > tess.data.MAX_UNICHARSET_SIZE {
+        fail .InvalidDawg { reason: "unicharset size out of range" }
     }
-    SquishedDawg.from_records(move records, unicharset_size, kind, permuter)?
+    if count == 0 {
+        fail .InvalidDawg { reason: "no edges" }
+    }
+    let raw = lift(try stream.next_bytes(count * EDGE_RECORD_SIZE))?
+    let layout = EdgeLayout.new(unicharset_size)
+    let records = decode_and_check_records(raw, count, stream.is_big_endian(), layout, unicharset_size)?
+    build_squished(move records, unicharset_size, layout, kind, permuter)
 }
 
 /// Builds a DAWG from already decoded edge records, rejecting any table that a lookup could
@@ -192,79 +226,140 @@ pub fn SquishedDawg.from_records(
     }
     let layout = EdgeLayout.new(unicharset_size)
     check_records(records, layout, unicharset_size)?
-    let root_len: u64 = 0
-    if !layout.is_vacant(records[0]) && !layout.is_backward(records[0]) {
-        root_len = 1
-        while !layout.has_marker(records[root_len - 1]) {
-            root_len += 1
-        }
-    }
-    SquishedDawg { kind, permuter, unicharset_size, layout, records, root_len }
+    build_squished(move records, unicharset_size, layout, kind, permuter)
 }
 
 /// Serializes the graph as a little-endian DAWG component.
 pub fn SquishedDawg.to_bytes(d: SquishedDawg) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(10 + d.records.len() * EDGE_RECORD_SIZE)
-    out.push_u16_le(DAWG_MAGIC.to_u16())
-    out.push_u32_le(d.unicharset_size)
-    out.push_u32_le(d.records.len().to_u32())
+    let total = 10 + d.records.len() * EDGE_RECORD_SIZE
+    let out = std.bytes.Bytes.zeroed(total)
+    out.put_u16_le(0, DAWG_MAGIC.to_u16())
+    out.put_u32_le(2, d.unicharset_size)
+    out.put_u32_le(6, d.records.len().to_u32())
+    let dst = out.slice_mut(10, total)
+    let off: u64 = 0
     for record in d.records {
-        out.push_u64_le(record)
+        std.bytes.store_u64_le_slice(mut dst, off, record)
+        off += EDGE_RECORD_SIZE
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Role of this graph.
+@inline
 pub fn SquishedDawg.kind(d: SquishedDawg) -> DawgKind {
     d.kind
 }
 
 /// Permuter reported for words found here.
+@inline
 pub fn SquishedDawg.permuter(d: SquishedDawg) -> PermuterKind {
     d.permuter
 }
 
 /// Unicharset size the graph was built for.
+@inline
 pub fn SquishedDawg.unicharset_size(d: SquishedDawg) -> u32 {
     d.unicharset_size
 }
 
 /// Number of edge records.
+@inline
 pub fn SquishedDawg.len(d: SquishedDawg) -> u64 {
     d.records.len()
 }
 
 /// Finds the edge leaving `node` for `unichar_id`, or `NO_EDGE`. With `word_end`, only an edge
-/// that can finish a word matches. The root is sorted by unichar id and searched by bisection;
-/// every other node is scanned.
+/// that can finish a word matches. The root is sorted by unichar id and indexed directly when
+/// strictly ordered (or searched by bisection otherwise); every other node is scanned.
+@inline
 pub fn SquishedDawg.edge_char_of(d: SquishedDawg, node: i64, unichar_id: u32, word_end: bool) -> i64 {
     if node == 0 {
         return d.root_edge(unichar_id, word_end)
     }
-    let count = d.records.len()
-    if node < 0 || node.to_u64() >= count || d.layout.is_vacant(d.records[node.to_u64()]) {
+    let records = d.records.view_of()
+    let count = records.len()
+    if node < 0 || node.to_u64() >= count {
         return NO_EDGE
     }
-    for i in node.to_u64()..count {
-        let record = d.records[i]
-        if d.layout.unichar_id(record) == unichar_id && (!word_end || d.layout.ends_word(record)) {
-            return i.to_i64()
+    let start = node.to_u64()
+    let first = records[start]
+    let layout = d.layout
+    if first == layout.vacant_record {
+        return NO_EDGE
+    }
+    let letter_mask = layout.letter_mask
+    let marker_mask = layout.marker_mask
+    let target = unichar_id.to_u64()
+    if !word_end {
+        if (first & letter_mask) == target {
+            return start.to_i64()
         }
-        if d.layout.has_marker(record) {
-            break
+        if (first & marker_mask) != 0 {
+            return NO_EDGE
         }
+        let idx = start + 1
+        for record in records[idx..count] {
+            if (record & letter_mask) == target {
+                return idx.to_i64()
+            }
+            if (record & marker_mask) != 0 {
+                return NO_EDGE
+            }
+            idx += 1
+        }
+        return NO_EDGE
+    }
+    let word_end_mask = layout.word_end_mask
+    if (first & letter_mask) == target && (first & word_end_mask) != 0 {
+        return start.to_i64()
+    }
+    if (first & marker_mask) != 0 {
+        return NO_EDGE
+    }
+    let idx = start + 1
+    for record in records[idx..count] {
+        if (record & letter_mask) == target && (record & word_end_mask) != 0 {
+            return idx.to_i64()
+        }
+        if (record & marker_mask) != 0 {
+            return NO_EDGE
+        }
+        idx += 1
     }
     NO_EDGE
 }
 
+@inline
 priv fn SquishedDawg.root_edge(d: SquishedDawg, unichar_id: u32, word_end: bool) -> i64 {
+    let table = d.root_table.view_of()
+    if !table.is_empty() {
+        let id = unichar_id.to_u64()
+        if id >= table.len() {
+            return NO_EDGE
+        }
+        let entry = table[id]
+        if entry < 0 {
+            return NO_EDGE
+        }
+        if !word_end || (entry & 1) != 0 {
+            return (entry >> 1).to_i64()
+        }
+        return NO_EDGE
+    }
+    d.root_edge_bisect(unichar_id, word_end)
+}
+
+priv fn SquishedDawg.root_edge_bisect(d: SquishedDawg, unichar_id: u32, word_end: bool) -> i64 {
     let low: u64 = 0
     let high = d.root_len
+    let records = d.records.view_of()
+    let layout = d.layout
     while low < high {
         let mid = (low + high) / 2
-        let record = d.records[mid]
-        let candidate = d.layout.unichar_id(record)
-        if candidate == unichar_id && (!word_end || d.layout.ends_word(record)) {
+        let record = records[mid]
+        let candidate = layout.unichar_id(record)
+        if candidate == unichar_id && (!word_end || layout.ends_word(record)) {
             return mid.to_i64()
         }
         if unichar_id > candidate {
@@ -279,23 +374,27 @@ priv fn SquishedDawg.root_edge(d: SquishedDawg, unichar_id: u32, word_end: bool)
 /// Lists the edges leaving `node`; with `word_end`, only those that can finish a word.
 pub fn SquishedDawg.unichar_ids_of(d: SquishedDawg, node: i64, word_end: bool) -> Vec<NodeChild> {
     let children: Vec<NodeChild> = []
-    let count = d.records.len()
-    if node < 0 || node.to_u64() >= count || d.layout.is_vacant(d.records[node.to_u64()]) {
+    let records = d.records.view_of()
+    let count = records.len()
+    if node < 0 || node.to_u64() >= count || records[node.to_u64()] == d.layout.vacant_record {
         return children
     }
-    for i in node.to_u64()..count {
-        let record = d.records[i]
-        if !word_end || d.layout.ends_word(record) {
-            children.push(NodeChild { unichar_id: d.layout.unichar_id(record), edge_ref: i.to_i64() })
+    let layout = d.layout
+    let idx = node.to_u64()
+    for record in records[idx..count] {
+        if !word_end || layout.ends_word(record) {
+            children.push(NodeChild { unichar_id: layout.unichar_id(record), edge_ref: idx.to_i64() })
         }
-        if d.layout.has_marker(record) {
+        if layout.has_marker(record) {
             break
         }
+        idx += 1
     }
     children
 }
 
 /// Node reached by following `edge_ref`; 0 when no longer word continues from it.
+@inline
 pub fn SquishedDawg.next_node(d: SquishedDawg, edge_ref: i64) -> i64 {
     if edge_ref < 0 {
         return NO_EDGE
@@ -304,6 +403,7 @@ pub fn SquishedDawg.next_node(d: SquishedDawg, edge_ref: i64) -> i64 {
 }
 
 /// True if a word may end on `edge_ref`.
+@inline
 pub fn SquishedDawg.end_of_word(d: SquishedDawg, edge_ref: i64) -> bool {
     edge_ref >= 0 && d.layout.ends_word(d.records[edge_ref.to_u64()])
 }
@@ -315,12 +415,199 @@ pub fn SquishedDawg.word_in_dawg(d: SquishedDawg, ids: [u32]) -> bool {
 
 /// True if some word starts with `ids`, or if `ids` is itself a word when `requires_complete`.
 pub fn SquishedDawg.prefix_in_dawg(d: SquishedDawg, ids: [u32], requires_complete: bool) -> bool {
-    walk_prefix(
-        ids,
-        requires_complete,
-        { node, id, word_end => d.edge_char_of(node, id, word_end) },
-        { edge_ref => d.next_node(edge_ref) },
-    )
+    if ids.is_empty() {
+        return !requires_complete
+    }
+    let last = ids.len() - 1
+    let node: i64 = 0
+    for id in ids[0..last] {
+        let edge = d.edge_char_of(node, id, false)
+        if edge == NO_EDGE {
+            return false
+        }
+        node = d.layout.next_node(d.records[edge.to_u64()]).to_i64()
+        if node <= 0 {
+            return false
+        }
+    }
+    d.edge_char_of(node, ids[last], requires_complete) != NO_EDGE
+}
+
+/// Package-internal single-load helper: returns `(next_start_node, ends_word)` for `edge_ref`.
+/// When `edge_ref < 0`, returns `(0, false)` (start at root, not yet at a word end).
+@inline
+priv fn squished_record_info(d: SquishedDawg, edge_ref: i64) -> (i64, bool) {
+    if edge_ref < 0 {
+        return (0, false)
+    }
+    let record = d.records[edge_ref.to_u64()]
+    let next = d.layout.next_node(record)
+    let start_node = if next == 0 { NO_EDGE } else { next.to_i64() }
+    (start_node, d.layout.ends_word(record))
+}
+
+/// Package-internal root lookup returning `(edge_ref, ends_word)` without touching `records`
+/// when `root_table` is available.
+@inline
+priv fn squished_root_with_end(d: SquishedDawg, unichar_id: u32, word_end: bool) -> (i64, bool) {
+    let table = d.root_table.view_of()
+    if !table.is_empty() {
+        let id = unichar_id.to_u64()
+        if id >= table.len() {
+            return (NO_EDGE, false)
+        }
+        let entry = table[id]
+        if entry < 0 {
+            return (NO_EDGE, false)
+        }
+        let ends = (entry & 1) != 0
+        if !word_end || ends {
+            return ((entry >> 1).to_i64(), ends)
+        }
+        return (NO_EDGE, false)
+    }
+    let edge = d.root_edge_bisect(unichar_id, word_end)
+    if edge == NO_EDGE {
+        return (NO_EDGE, false)
+    }
+    (edge, d.layout.ends_word(d.records[edge.to_u64()]))
+}
+
+/// Package-internal depth-1 lookup: when `pos.dawg_ref` is a root edge (`0 <= ref < depth1_rows`),
+/// returns `.Some((edge_ref, ends_word))` in O(1) without scanning the depth-1 node's 20-71 edges.
+@inline
+priv fn squished_depth1_with_end(
+    d: SquishedDawg,
+    root_edge_ref: i64,
+    unichar_id: u32,
+    word_end: bool,
+) -> Option<(i64, bool)> {
+    let rows = d.depth1_rows
+    if rows == 0 || root_edge_ref < 0 || root_edge_ref.to_u64() >= rows {
+        return .None
+    }
+    let id = unichar_id.to_u64()
+    let stride = d.depth1_stride
+    if id >= stride {
+        return .Some((NO_EDGE, false))
+    }
+    let entry = d.depth1_table[root_edge_ref.to_u64() * stride + id]
+    if entry < 0 {
+        return .Some((NO_EDGE, false))
+    }
+    let ends = (entry & 1) != 0
+    if !word_end || ends {
+        return .Some(((entry >> 1).to_i64(), ends))
+    }
+    .Some((NO_EDGE, false))
+}
+
+/// Package-internal edge lookup returning `(edge_ref, ends_word)` without reloading `records[edge]`.
+@inline
+priv fn squished_edge_with_end(d: SquishedDawg, node: i64, unichar_id: u32, word_end: bool) -> (i64, bool) {
+    if node == 0 {
+        return squished_root_with_end(d, unichar_id, word_end)
+    }
+    let records = d.records.view_of()
+    let count = records.len()
+    if node < 0 || node.to_u64() >= count {
+        return (NO_EDGE, false)
+    }
+    let start = node.to_u64()
+    let first = records[start]
+    let layout = d.layout
+    if first == layout.vacant_record {
+        return (NO_EDGE, false)
+    }
+    let letter_mask = layout.letter_mask
+    let marker_mask = layout.marker_mask
+    let word_end_mask = layout.word_end_mask
+    let target = unichar_id.to_u64()
+    if !word_end {
+        if (first & letter_mask) == target {
+            return (start.to_i64(), (first & word_end_mask) != 0)
+        }
+        if (first & marker_mask) != 0 {
+            return (NO_EDGE, false)
+        }
+        let idx = start + 1
+        for record in records[idx..count] {
+            if (record & letter_mask) == target {
+                return (idx.to_i64(), (record & word_end_mask) != 0)
+            }
+            if (record & marker_mask) != 0 {
+                return (NO_EDGE, false)
+            }
+            idx += 1
+        }
+        return (NO_EDGE, false)
+    }
+    if (first & letter_mask) == target && (first & word_end_mask) != 0 {
+        return (start.to_i64(), true)
+    }
+    if (first & marker_mask) != 0 {
+        return (NO_EDGE, false)
+    }
+    let idx = start + 1
+    for record in records[idx..count] {
+        if (record & letter_mask) == target && (record & word_end_mask) != 0 {
+            return (idx.to_i64(), true)
+        }
+        if (record & marker_mask) != 0 {
+            return (NO_EDGE, false)
+        }
+        idx += 1
+    }
+    (NO_EDGE, false)
+}
+
+/// Builds an O(1) lookup table `(edge_idx << 1) | ends_word_bit` for every edge of `node` when
+/// all outgoing edges carry distinct unichar ids `< unicharset_size`. Returns empty otherwise.
+priv fn build_squished_node_table(d: SquishedDawg, node: i64) -> Vec<i32> {
+    let records = d.records.view_of()
+    let count = records.len()
+    if node < 0 || node.to_u64() >= count || count >= (1u64 << 30) {
+        return []
+    }
+    let start = node.to_u64()
+    let layout = d.layout
+    if records[start] == layout.vacant_record {
+        return []
+    }
+    let max_id: u32 = 0
+    let has_any = false
+    for record in records[start..count] {
+        let id = layout.unichar_id(record)
+        if id >= d.unicharset_size {
+            return []
+        }
+        if !has_any || id > max_id {
+            max_id = id
+            has_any = true
+        }
+        if layout.has_marker(record) {
+            break
+        }
+    }
+    if !has_any {
+        return []
+    }
+    let table: Vec<i32> = Vec.filled(max_id.to_u64() + 1, -1i32)
+    let idx = start
+    for record in records[start..count] {
+        let id = layout.unichar_id(record).to_u64()
+        if table[id] >= 0 {
+            // Duplicate unichar id in this node: fall back to linear scan.
+            return []
+        }
+        let end_bit: i32 = if layout.ends_word(record) { 1 } else { 0 }
+        table[id] = (idx.to_i32() << 1) | end_bit
+        if layout.has_marker(record) {
+            break
+        }
+        idx += 1
+    }
+    table
 }
 
 /// Follows `ids` from the root through any graph given by its edge lookup and edge target.
@@ -345,34 +632,160 @@ priv fn walk_prefix(
     edge_char_of(node, ids[last], requires_complete) != NO_EDGE
 }
 
+/// Decodes raw little-endian or big-endian 64-bit records and checks node lengths, link targets,
+/// and forward-run termination.
+priv fn decode_and_check_records(
+    raw: [u8],
+    count: u64,
+    big_endian: bool,
+    layout: EdgeLayout,
+    unicharset_size: u32,
+) -> Vec<u64> fails { Error } {
+    let records: Vec<u64> = Vec.with_capacity(count)
+    let off: u64 = 0
+    let end = count * EDGE_RECORD_SIZE
+    if !big_endian {
+        while off < end {
+            records.push(std.bytes.load_u64_le(raw, off))
+            off += EDGE_RECORD_SIZE
+        }
+    } else {
+        while off < end {
+            records.push(std.bytes.load_u64_be(raw, off))
+            off += EDGE_RECORD_SIZE
+        }
+    }
+    check_records(records, layout, unicharset_size)?
+    records
+}
+
 /// Checks node lengths, link targets, and forward-run termination in one pass.
 priv fn check_records(records: [u64], layout: EdgeLayout, unicharset_size: u32) fails { Error } {
     let count = records.len()
     let run_limit = unicharset_size.to_u64() + 1
     let since_marker: u64 = 0
     let in_forward_run = false
+    let next_node_shift = layout.next_node_shift
+    let marker_mask = layout.marker_mask
+    let backward_mask = layout.backward_mask
+    let vacant_record = layout.vacant_record
     for record in records {
         // A node holds at most one edge per unichar id, plus the null character.
-        since_marker += 1
-        if since_marker > run_limit {
+        let next_run = since_marker + 1
+        if next_run > run_limit {
             fail .InvalidDawg { reason: "node has more edges than the unicharset has ids" }
         }
-        let is_last = layout.has_marker(record)
-        if is_last {
-            since_marker = 0
-        }
-        if !in_forward_run && layout.is_vacant(record) {
-            continue
-        }
-        if layout.next_node(record) >= count {
+        let is_last = (record & marker_mask) != 0
+        since_marker = if is_last { 0 } else { next_run }
+        if (record >> next_node_shift) >= count {
+            if record == vacant_record && !in_forward_run {
+                continue
+            }
             fail .InvalidDawg { reason: "edge points outside the edge table" }
         }
-        if in_forward_run || !layout.is_backward(record) {
+        if (record & backward_mask) == 0 || in_forward_run {
             in_forward_run = !is_last
         }
     }
     if in_forward_run {
         fail .InvalidDawg { reason: "last node is not terminated" }
+    }
+}
+
+/// Finishes constructing a validated `SquishedDawg`, building its O(1) root table when root
+/// edges are strictly ordered by unichar id, and its compact O(1) depth-1 table for small
+/// alphabets where depth-1 nodes carry the highest out-degree.
+priv fn build_squished(
+    move records: Vec<u64>,
+    unicharset_size: u32,
+    layout: EdgeLayout,
+    kind: DawgKind,
+    permuter: PermuterKind,
+) -> SquishedDawg {
+    let root_len: u64 = 0
+    if !layout.is_vacant(records[0]) && !layout.is_backward(records[0]) {
+        root_len = 1
+        while !layout.has_marker(records[root_len - 1]) {
+            root_len += 1
+        }
+    }
+    let root_table: Vec<i32> = []
+    if root_len > 0 && root_len < (1u64 << 30) {
+        let strictly_sorted = true
+        let max_id: u32 = 0
+        for i in 0..root_len {
+            let id = layout.unichar_id(records[i])
+            if id >= unicharset_size || (i > 0 && id <= max_id) {
+                strictly_sorted = false
+                break
+            }
+            max_id = id
+        }
+        if strictly_sorted {
+            root_table = Vec.filled(max_id.to_u64() + 1, -1i32)
+            for i in 0..root_len {
+                let rec = records[i]
+                let id = layout.unichar_id(rec).to_u64()
+                let end_bit: i32 = if layout.ends_word(rec) { 1 } else { 0 }
+                root_table[id] = (i.to_i32() << 1) | end_bit
+            }
+        }
+    }
+    let depth1_table: Vec<i32> = []
+    let depth1_rows: u64 = 0
+    let depth1_stride: u64 = 0
+    let count = records.len()
+    if kind is .Word
+        && root_len > 0
+        && root_len <= 256
+        && unicharset_size <= 512
+        && count < (1u64 << 30)
+    {
+        let stride = unicharset_size.to_u64()
+        let table: Vec<i32> = Vec.filled(root_len * stride, -1i32)
+        let ok = true
+        for row in 0..root_len {
+            let next = layout.next_node(records[row])
+            if next == 0 || next >= count || records[next] == layout.vacant_record {
+                continue
+            }
+            let base = row * stride
+            let idx = next
+            while idx < count {
+                let rec = records[idx]
+                let id = layout.unichar_id(rec).to_u64()
+                if id >= stride || table[base + id] >= 0 {
+                    ok = false
+                    break
+                }
+                let end_bit: i32 = if layout.ends_word(rec) { 1 } else { 0 }
+                table[base + id] = (idx.to_i32() << 1) | end_bit
+                if layout.has_marker(rec) {
+                    break
+                }
+                idx += 1
+            }
+            if !ok {
+                break
+            }
+        }
+        if ok {
+            depth1_table = move table
+            depth1_rows = root_len
+            depth1_stride = stride
+        }
+    }
+    SquishedDawg {
+        kind
+        permuter
+        unicharset_size
+        layout
+        records
+        root_len
+        root_table
+        depth1_table
+        depth1_rows
+        depth1_stride
     }
 }
 

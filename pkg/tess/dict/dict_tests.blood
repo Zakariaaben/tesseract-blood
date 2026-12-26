@@ -709,3 +709,83 @@ test "downloaded French and Arabic models load when present" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_dict_steps(
+    d: Dict,
+    active: [DawgPosition],
+    ids: [u32],
+    mut updated: Vec<DawgPosition>,
+) -> u64 {
+    let hits: u64 = 0
+    for id in ids {
+        let v = d.def_letter_is_okay(active, .NoPerm, id, false, mut updated)
+        if !(v.permuter is .NoPerm) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+test "def_letter_is_okay allocates zero heap memory on warm buffers including patterns" {
+    let u = latin_unicharset()?
+    let d = latin_dict(u)?
+    assert d.add_user_patterns("a\\d\\d\n\\A\\*b\n", u).accepted == 2
+    let active = d.init_active_dawgs(false)
+    let updated: Vec<DawgPosition> = Vec.with_capacity(16)
+    let probe = spell(u, "cab12(A.")?
+    let hits = run_zero_alloc_dict_steps(d, active, probe, mut updated)
+    assert hits > 0
+}
+
+test "root and depth-1 lookup tables match linear edge scans" {
+    let u = latin_unicharset()?
+    let words = ["a", "ab", "cab", "cabs", "bach", "bachs", "Ab"]
+    let dawg = squished_of(u, words, .Word, .SystemDawg)?
+    for word_end in [false, true] {
+        let root_children = dawg.unichar_ids_of(0, word_end)
+        for id in 0..u.len().to_u32() + 2 {
+            let expected_root = NO_EDGE
+            for ch in root_children {
+                if ch.unichar_id == id {
+                    expected_root = ch.edge_ref
+                    break
+                }
+            }
+            assert dawg.edge_char_of(0, id, word_end) == expected_root
+            let (e, ends) = squished_root_with_end(dawg, id, word_end)
+            assert e == expected_root && (e == NO_EDGE || ends == dawg.end_of_word(e))
+        }
+        for ch in dawg.unichar_ids_of(0, false) {
+            let next_node = dawg.next_node(ch.edge_ref)
+            for id in 0..u.len().to_u32() + 2 {
+                let expected = if next_node <= 0 {
+                    NO_EDGE
+                } else {
+                    dawg.edge_char_of(next_node, id, word_end)
+                }
+                if squished_depth1_with_end(dawg, ch.edge_ref, id, word_end) is .Some((got, ends)) {
+                    assert got == expected && (got == NO_EDGE || ends == dawg.end_of_word(got))
+                }
+            }
+        }
+    }
+
+    // Synthetic DAWG with duplicate ids at root falls back cleanly to bisection without panicking.
+    let layout = EdgeLayout.new(6)
+    let recs: Vec<u64> = [
+        layout.pack(Edge { unichar_id: 3, next_node: 0, marker: false, word_end: false }),
+        layout.pack(Edge { unichar_id: 3, next_node: 0, marker: true, word_end: true }),
+    ]
+    let dup = SquishedDawg.from_records(move recs, 6, .Word, .SystemDawg)?
+    assert dup.edge_char_of(0, 3, false) != NO_EDGE
+    assert dup.edge_char_of(0, 4, false) == NO_EDGE
+}
+
+test "clean_text fast path matches ligature and tatweel normalization" {
+    assert clean_text("plain ASCII 123") == "plain ASCII 123"
+    assert clean_text("français naïve") == "français naïve"
+    assert clean_text("كت\u{0640}\u{0640}اب") == "كتاب"
+    assert clean_text("\u{FB01}re\u{FB02}y\u{0640}") == "firefly"
+    assert clean_text("") == ""
+}

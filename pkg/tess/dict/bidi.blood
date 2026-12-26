@@ -38,18 +38,39 @@ pub enum OrderItem {
 
 /// True if `ids` holds a strongly right-to-left character.
 pub fn has_rtl(unicharset: tess.data.Unicharset, ids: [u32]) -> bool {
-    ids.any { id => direction_of(unicharset, id).is_rtl() }
+    for id in ids {
+        if direction_of(unicharset, id).is_rtl() {
+            return true
+        }
+    }
+    false
 }
 
 /// Classifies a word by the strong characters it holds. Arabic-Indic digits count as left to
 /// right; European digits count as neither.
 pub fn word_direction(unicharset: tess.data.Unicharset, ids: [u32]) -> WordDirection {
-    let has_ltr = ids.any { id => direction_of(unicharset, id) is .LeftToRight | .ArabicNumber }
-    match (has_ltr, has_rtl(unicharset, ids)) {
-        (false, false) => .Neutral
-        (true, false) => .LeftToRight
-        (false, true) => .RightToLeft
-        (true, true) => .Mixed
+    let has_ltr = false
+    let has_rtl_char = false
+    for id in ids {
+        let dir = direction_of(unicharset, id)
+        if dir is .LeftToRight | .ArabicNumber {
+            has_ltr = true
+            if has_rtl_char {
+                return .Mixed
+            }
+        } else if dir.is_rtl() {
+            has_rtl_char = true
+            if has_ltr {
+                return .Mixed
+            }
+        }
+    }
+    if has_ltr {
+        .LeftToRight
+    } else if has_rtl_char {
+        .RightToLeft
+    } else {
+        .Neutral
     }
 }
 
@@ -70,13 +91,18 @@ pub fn is_paragraph_ltr(first_line: [WordDirection], other_lines: [WordDirection
     }
     let ltr: u64 = 0
     let rtl: u64 = 0
-    for line in [first_line, other_lines] {
-        for direction in line {
-            if direction is .LeftToRight {
-                ltr += 1
-            } else if direction is .RightToLeft {
-                rtl += 1
-            }
+    for direction in first_line {
+        if direction is .LeftToRight {
+            ltr += 1
+        } else if direction is .RightToLeft {
+            rtl += 1
+        }
+    }
+    for direction in other_lines {
+        if direction is .LeftToRight {
+            ltr += 1
+        } else if direction is .RightToLeft {
+            rtl += 1
         }
     }
     ltr >= rtl
@@ -85,8 +111,8 @@ pub fn is_paragraph_ltr(first_line: [WordDirection], other_lines: [WordDirection
 /// Reading order of a line's words (`CalculateTextlineOrder`). `directions` lists the words by
 /// position from left to right. Runs against the paragraph direction are flipped as a unit.
 pub fn line_order(directions: [WordDirection], paragraph_is_ltr: bool) -> Vec<OrderItem> {
-    let order: Vec<OrderItem> = []
     let count = directions.len()
+    let order: Vec<OrderItem> = Vec.with_capacity(count + 4)
     let major: WordDirection = if paragraph_is_ltr { .LeftToRight } else { .RightToLeft }
     let minor: WordDirection = if paragraph_is_ltr { .RightToLeft } else { .LeftToRight }
     // Ranks count words along the paragraph direction.
@@ -141,11 +167,16 @@ pub fn symbol_order(
     context_is_ltr: bool,
 ) -> Vec<u64> {
     let count = ids.len()
-    if context_is_ltr {
-        return [i for i in 0..count]
-    }
-    let ltr = ltr_symbols(unicharset, ids)
     let order: Vec<u64> = Vec.with_capacity(count)
+    if context_is_ltr {
+        for i in 0..count {
+            order.push(i)
+        }
+        return order
+    }
+    let types: Vec<tess.data.Direction> = Vec.with_capacity(count)
+    let ltr: Vec<bool> = Vec.with_capacity(count)
+    fill_ltr_symbols(unicharset, ids, mut types, mut ltr)
     let end = count
     while end > 0 {
         let start = end - 1
@@ -171,9 +202,17 @@ pub fn logical_text(
     paragraph_is_ltr: bool,
     mirroring: Mirroring,
 ) -> str {
-    let directions = [word_direction(unicharset, ids) for ids in words]
+    let nwords = words.len()
+    let est_bytes: u64 = nwords * 8
+    let directions: Vec<WordDirection> = Vec.with_capacity(nwords)
+    for ids in words {
+        directions.push(word_direction(unicharset, ids))
+        est_bytes += ids.len() * 2
+    }
     let order = line_order(directions, paragraph_is_ltr)
-    let text = ""
+    let text = std.text.Builder.with_capacity(est_bytes)
+    let types_scratch: Vec<tess.data.Direction> = []
+    let ltr_scratch: Vec<bool> = []
     let context_is_ltr = paragraph_is_ltr
     let is_first = true
     for i in 0..order.len() {
@@ -183,29 +222,41 @@ pub fn logical_text(
             .ComplexWord => {}
             .Word { index } => {
                 if !is_first {
-                    text.push(" ")
+                    text.push_byte(' ')
                 }
                 is_first = false
                 if i > 0 && order[i - 1] is .MinorRunStart {
-                    text.push(direction_mark(context_is_ltr))
+                    text.push_str(direction_mark(context_is_ltr))
                 }
-                push_symbols(mut text, unicharset, words[index], context_is_ltr, mirroring)
+                push_symbols(
+                    mut text,
+                    unicharset,
+                    words[index],
+                    context_is_ltr,
+                    mirroring,
+                    mut types_scratch,
+                    mut ltr_scratch,
+                )
                 match last_mark_after(order, i) {
-                    .Some(.ComplexWord) => text.push(direction_mark(context_is_ltr))
-                    .Some(.MinorRunEnd) => text.push(direction_mark(paragraph_is_ltr))
+                    .Some(.ComplexWord) => text.push_str(direction_mark(context_is_ltr))
+                    .Some(.MinorRunEnd) => text.push_str(direction_mark(paragraph_is_ltr))
                     _ => {}
                 }
             }
         }
     }
-    text
+    text.finish()
 }
 
 /// Turns a word between reading order and left-to-right order by reversing it and swapping each
 /// bracket for its mirror image (`reverse_and_mirror_unichar_ids`).
 pub fn reverse_and_mirror(unicharset: tess.data.Unicharset, ids: [u32]) -> Vec<u32> {
     let count = ids.len()
-    [mirror_of(unicharset, ids[count - 1 - i]) for i in 0..count]
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(mirror_of(unicharset, ids[count - 1 - i]))
+    }
+    out
 }
 
 /// In a right-to-left line, words without direction at the right end belong to a left-to-right
@@ -229,6 +280,7 @@ priv fn closing_ltr_run(directions: [WordDirection]) -> Option<u64> {
     .Some(left)
 }
 
+@inline
 priv fn position_of(rank: u64, count: u64, paragraph_is_ltr: bool) -> u64 {
     if paragraph_is_ltr { rank } else { count - 1 - rank }
 }
@@ -253,27 +305,73 @@ priv fn last_mark_after(order: [OrderItem], at: u64) -> Option<OrderItem> {
 }
 
 priv fn push_symbols(
-    mut text: str,
+    mut text: std.text.Builder,
     unicharset: tess.data.Unicharset,
     ids: [u32],
     context_is_ltr: bool,
     mirroring: Mirroring,
+    mut types_scratch: Vec<tess.data.Direction>,
+    mut ltr_scratch: Vec<bool>,
 ) {
-    let swaps = mirroring is .Visual && !context_is_ltr
-    let ltr: Vec<bool> = if swaps { ltr_symbols(unicharset, ids) } else { [] }
-    for i in symbol_order(unicharset, ids, context_is_ltr) {
-        let id = if swaps && !ltr[i] { mirror_of(unicharset, ids[i]) } else { ids[i] }
-        if unicharset.entry(id) is .Some(entry) {
-            text.push(entry.text)
+    if context_is_ltr {
+        for id in ids {
+            if unicharset.entry(id) is .Some(entry) {
+                text.push_str(entry.text)
+            }
         }
+        return
+    }
+    let count = ids.len()
+    if count == 0 {
+        return
+    }
+    fill_ltr_symbols(unicharset, ids, mut types_scratch, mut ltr_scratch)
+    let swaps = mirroring is .Visual
+    let end = count
+    while end > 0 {
+        let start = end - 1
+        if ltr_scratch[start] {
+            while start > 0 && ltr_scratch[start - 1] {
+                start -= 1
+            }
+            for i in start..end {
+                if unicharset.entry(ids[i]) is .Some(entry) {
+                    text.push_str(entry.text)
+                }
+            }
+        } else {
+            let id = if swaps { mirror_of(unicharset, ids[start]) } else { ids[start] }
+            if unicharset.entry(id) is .Some(entry) {
+                text.push_str(entry.text)
+            }
+        }
+        end = start
     }
 }
 
 /// Marks which characters of a word read left to right inside right-to-left context: Latin and
 /// European-digit runs, with the separators and signs belonging to them.
-priv fn ltr_symbols(unicharset: tess.data.Unicharset, ids: [u32]) -> Vec<bool> {
-    let types = [direction_of(unicharset, id) for id in ids]
-    let count = types.len()
+priv fn fill_ltr_symbols(
+    unicharset: tess.data.Unicharset,
+    ids: [u32],
+    mut types: Vec<tess.data.Direction>,
+    mut ltr: Vec<bool>,
+) {
+    let count = ids.len()
+    types.clear()
+    ltr.clear()
+    let has_ltr_seed = false
+    for id in ids {
+        let dir = direction_of(unicharset, id)
+        if dir is .LeftToRight | .EuropeanNumber {
+            has_ltr_seed = true
+        }
+        types.push(dir)
+        ltr.push(false)
+    }
+    if !has_ltr_seed {
+        return
+    }
     // One separator between two digits joins the number.
     for i in 2..count {
         if types[i - 2] is .EuropeanNumber
@@ -295,7 +393,6 @@ priv fn ltr_symbols(unicharset: tess.data.Unicharset, ids: [u32]) -> Vec<bool> {
         }
     }
     // Neutral characters count only when enclosed by the run.
-    let ltr: Vec<bool> = Vec.filled(count, false)
     let start: u64 = 0
     while start < count {
         if !(types[start] is .LeftToRight | .EuropeanNumber) {
@@ -317,9 +414,9 @@ priv fn ltr_symbols(unicharset: tess.data.Unicharset, ids: [u32]) -> Vec<bool> {
         }
         start = end
     }
-    ltr
 }
 
+@inline
 priv fn direction_of(unicharset: tess.data.Unicharset, id: u32) -> tess.data.Direction {
     match unicharset.entry(id) {
         .Some(entry) => entry.direction
@@ -327,6 +424,7 @@ priv fn direction_of(unicharset: tess.data.Unicharset, id: u32) -> tess.data.Dir
     }
 }
 
+@inline
 priv fn mirror_of(unicharset: tess.data.Unicharset, id: u32) -> u32 {
     match unicharset.entry(id) {
         .Some(entry) => entry.mirror
@@ -334,6 +432,7 @@ priv fn mirror_of(unicharset: tess.data.Unicharset, id: u32) -> u32 {
     }
 }
 
+@inline
 priv fn direction_mark(is_ltr: bool) -> str {
     if is_ltr { LEFT_TO_RIGHT_MARK } else { RIGHT_TO_LEFT_MARK }
 }
