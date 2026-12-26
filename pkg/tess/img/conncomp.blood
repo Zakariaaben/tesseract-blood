@@ -1,0 +1,153 @@
+namespace tess.img
+
+/// Bounding box and foreground pixel count of one connected component.
+@derive(Copy, Eq, Show)
+pub struct ConnComp {
+    pub box: Rect
+    pub area: u64
+}
+
+/// Finds the 4- or 8-connected foreground components (matching `pixConnComp`), ordered by their
+/// first pixel in reading order.
+pub fn conn_comp(bin: BinaryImage, connectivity: u8) -> Vec<ConnComp>
+    requires connectivity == 4 || connectivity == 8
+{
+    measure(label_runs(bin, connectivity == 8))
+}
+
+/// Finds connected components like `conn_comp` and pairs each box with a mask of its size holding
+/// only that component's pixels (matching `pixConnComp` with a `pixa`).
+pub fn conn_comp_with_masks(bin: BinaryImage, connectivity: u8) -> Vec<(Rect, BinaryImage)>
+    requires connectivity == 4 || connectivity == 8
+{
+    let labels = label_runs(bin, connectivity == 8)
+    let found: Vec<(Rect, BinaryImage)> = []
+    for comp in measure(labels) {
+        found.push((comp.box, blank_binary(comp.box.width.to_u32(), comp.box.height.to_u32())))
+    }
+    for i in 0..labels.runs.len() {
+        let run = labels.runs[i]
+        let at = labels.component[i].to_u64()
+        let left = found[at].0.x.to_u64()
+        let row = (run.y - found[at].0.y.to_u64()) * found[at].1.wpl.to_u64()
+        set_run(mut found[at].1.words, row, Run { start: run.start - left, end: run.end - left })
+    }
+    found
+}
+
+/// Counts the 4- or 8-connected foreground components (matching `pixCountConnComp`).
+pub fn count_conn_comp(bin: BinaryImage, connectivity: u8) -> u64
+    requires connectivity == 4 || connectivity == 8
+{
+    label_runs(bin, connectivity == 8).count
+}
+
+/// A horizontal run `start..end` of foreground pixels in row `y`.
+@derive(Copy)
+priv struct RowRun {
+    pub y: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// All foreground runs in reading order, each with the index of its component.
+priv struct RunLabels {
+    pub runs: Vec<RowRun>
+    pub component: Vec<u32>
+    pub count: u64
+}
+
+/// Unions touching runs of adjacent rows. The smallest run index stands for each component, which
+/// is also the component's first run in reading order.
+priv fn label_runs(bin: BinaryImage, diagonal: bool) -> RunLabels {
+    let width = bin.width.to_u64()
+    // Diagonal neighbors touch across a one-pixel offset.
+    let slack: u64 = if diagonal { 1 } else { 0 }
+    let runs: Vec<RowRun> = []
+    let parent: Vec<u32> = []
+    let above: u64 = 0
+    for y in 0..bin.height.to_u64() {
+        let row = y * bin.wpl.to_u64()
+        let row_first = runs.len()
+        let from: u64 = 0
+        while next_run(bin.words, row, width, from) is .Some(run) {
+            let index = runs.len()
+            runs.push(RowRun { y, start: run.start, end: run.end })
+            parent.push(index.to_u32())
+            while above < row_first && runs[above].end + slack <= run.start {
+                above += 1
+            }
+            let other = above
+            while other < row_first && runs[other].start < run.end + slack {
+                union(mut parent, other, index)
+                other += 1
+            }
+            from = run.end
+        }
+        above = row_first
+    }
+
+    let component: Vec<u32> = Vec.with_capacity(runs.len())
+    let count: u64 = 0
+    for i in 0..runs.len() {
+        let root = find_root(mut parent, i)
+        if root == i {
+            component.push(count.to_u32())
+            count += 1
+        } else {
+            component.push(component[root])
+        }
+    }
+    RunLabels { runs: move runs, component: move component, count }
+}
+
+priv fn measure(labels: RunLabels) -> Vec<ConnComp> {
+    let areas: Vec<Area> = Vec.with_capacity(labels.count)
+    let counts: Vec<u64> = Vec.with_capacity(labels.count)
+    for i in 0..labels.runs.len() {
+        let run = labels.runs[i]
+        let at = labels.component[i].to_u64()
+        if at == areas.len() {
+            areas.push(Area { x0: run.start, y0: run.y, x1: run.end, y1: run.y + 1 })
+            counts.push(run.end - run.start)
+        } else {
+            // Runs come in reading order, so `y0` never moves.
+            areas[at].x0 = std.num.min(areas[at].x0, run.start)
+            areas[at].x1 = std.num.max(areas[at].x1, run.end)
+            areas[at].y1 = run.y + 1
+            counts[at] = counts[at] + run.end - run.start
+        }
+    }
+    let comps: Vec<ConnComp> = Vec.with_capacity(labels.count)
+    for i in 0..areas.len() {
+        let area = areas[i]
+        let box = Rect {
+            x: area.x0.to_i32(),
+            y: area.y0.to_i32(),
+            width: (area.x1 - area.x0).to_i32(),
+            height: (area.y1 - area.y0).to_i32(),
+        }
+        comps.push(ConnComp { box, area: counts[i] })
+    }
+    comps
+}
+
+/// Follows parents to the smallest index of a set, shortening the path on the way.
+priv fn find_root(mut parent: Vec<u32>, index: u64) -> u64 {
+    let i = index
+    while parent[i].to_u64() != i {
+        parent[i] = parent[parent[i].to_u64()]
+        i = parent[i].to_u64()
+    }
+    i
+}
+
+priv fn union(mut parent: Vec<u32>, a: u64, b: u64) {
+    let root_a = find_root(mut parent, a)
+    let root_b = find_root(mut parent, b)
+    if root_a < root_b {
+        parent[root_b] = root_a.to_u32()
+    } else {
+        parent[root_a] = root_b.to_u32()
+    }
+}

@@ -1,0 +1,839 @@
+namespace tess.img
+
+// Helpers
+
+/// Draws an image from rows of `#` (foreground) and `.` (background).
+priv fn drawn(rows: Vec<str>) -> BinaryImage {
+    let out = blank_binary(rows[0].len().to_u32(), rows.len().to_u32())
+    for y in 0..rows.len() {
+        for x in 0..rows[y].len() {
+            out.set_pixel(x.to_u32(), y.to_u32(), rows[y].byte(x) == '#')
+        }
+    }
+    out
+}
+
+/// Fails unless both images have the same size and pixels, and clear padding.
+priv fn assert_same(label: str, got: BinaryImage, want: BinaryImage) needs { std.test.Asserts } {
+    std.test.assert_eq("$label: width", got.width, want.width)
+    std.test.assert_eq("$label: height", got.height, want.height)
+    for y in 0..want.height {
+        for x in 0..want.width {
+            if got.pixel(x, y) != want.pixel(x, y) {
+                std.test.fail_msg("$label: pixel ($x, $y) differs")
+            }
+        }
+    }
+    // Equal words with equal pixels also rule out stray padding bits.
+    std.test.assert_eq("$label: words", got.words == want.words, true)
+}
+
+/// Deterministic pseudo-random numbers for generated images.
+@derive(Copy)
+priv struct Noise {
+    pub state: u32
+}
+
+@overflow(wrap)
+priv fn Noise.below(mut noise: Noise, limit: u32) -> u32 {
+    noise.state = noise.state * 1664525 + 1013904223
+    (noise.state >> 16) % limit
+}
+
+/// Random image where about `percent` of the pixels are foreground.
+priv fn speckled(width: u32, height: u32, percent: u32, seed: u32) -> BinaryImage {
+    let noise = Noise { state: seed }
+    let out = blank_binary(width, height)
+    for y in 0..height {
+        for x in 0..width {
+            out.set_pixel(x, y, noise.below(100) < percent)
+        }
+    }
+    out
+}
+
+/// Pixel lookup that treats everything outside the image as background.
+priv fn ink_at(bin: BinaryImage, x: i64, y: i64) -> bool {
+    x >= 0 && y >= 0 && x < bin.width.to_i64() && y < bin.height.to_i64()
+        && bin.pixel(x.to_u32(), y.to_u32())
+}
+
+/// Thin strokes on a regular grid, standing in for text.
+priv fn is_stroke(x: u32, y: u32) -> bool {
+    y % 16 >= 5 && y % 16 < 12 && x % 9 < 2 && x > 3
+}
+
+/// A page of word-like bars whose lines `find_skew` should level by turning `skew_deg` clockwise.
+priv fn skewed_page(width: u32, height: u32, skew_deg: f64) -> BinaryImage {
+    let angle = skew_deg * 3.141592653589793 / 180.0
+    let sin = angle.sin()
+    let cos = angle.cos()
+    let out = blank_binary(width, height)
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x.to_f64() - width.to_f64() / 2.0
+            let dy = y.to_f64() - height.to_f64() / 2.0
+            // Position on the upright page, moved away from zero so that `%` stays positive.
+            let along = dx * cos - dy * sin + 9000.0
+            let down = dy * cos + dx * sin + 4000.0
+            out.set_pixel(x, y, down % 40.0 < 14.0 && along % 90.0 < 72.0)
+        }
+    }
+    out
+}
+
+// Binary images
+
+test "binary images pack pixels from the top bit and keep padding clear" {
+    let gray = GrayImage.filled(35, 2, 200u8)?
+    gray.set_pixel(0, 0, 0u8)
+    gray.set_pixel(31, 0, 127u8)
+    gray.set_pixel(32, 0, 99u8)
+    gray.set_pixel(33, 0, 128u8)
+    gray.set_pixel(34, 1, 5u8)
+    let bin = BinaryImage.from_gray_threshold(gray, 128u8)
+    assert bin.wpl == 2
+    // A pixel equal to the threshold (33, 0) stays background.
+    assert bin.words == [0x8000_0001u32, 0x8000_0000, 0, 0x2000_0000]
+    assert bin.pixel(32, 0) && !bin.pixel(33, 0) && bin.pixel(34, 1)
+
+    let back = bin.to_gray()
+    assert back.pixel(0, 0) == 0u8 && back.pixel(1, 0) == 255u8 && back.pixel(34, 1) == 0u8
+
+    let full = BinaryImage.filled(35, 2, true)?
+    assert full.words == [std.u32.MAX, 0xe000_0000, std.u32.MAX, 0xe000_0000]
+    assert full.count_pixels() == 70
+    assert full.invert().is_zero()
+    full.invert_in_place()
+    assert full.is_zero()
+    full.set_pixel(34, 1, true)
+    assert full.words[3] == 0x2000_0000
+    full.set_pixel(34, 1, false)
+    assert full.is_zero()
+}
+
+test "binary images reject impossible sizes" {
+    let empty = try BinaryImage.filled(0, 5, false)
+    assert empty is .Err(.EmptyImage)
+    let huge = try BinaryImage.filled(3_000_000_000, 1, false)
+    assert huge is .Err(.InvalidDimensions { .. })
+    let bin = BinaryImage.filled(40_000, 1, false)?
+    let expanded_too_far = try bin.expand_replicate(100_000)
+    assert expanded_too_far is .Err(.InvalidDimensions { .. })
+}
+
+test "rectangles are clipped, counted, and tightened to foreground" {
+    let bin = BinaryImage.filled(70, 20, false)?
+    bin.fill_in_rect(Rect { x: -5, y: -5, width: 8, height: 7 })
+    assert bin.count_pixels() == 6
+    bin.fill_in_rect(Rect { x: 30, y: 10, width: 36, height: 3 })
+    assert bin.count_pixels() == 6 + 108
+    assert bin.count_pixels_in_row(1) == 3
+    assert bin.count_pixels_in_row(11) == 36
+    assert bin.count_pixels_in_row(13) == 0
+
+    let whole = bin.clip_box_to_foreground(bin.bounds())
+    assert whole == .Some(Rect { x: 0, y: 0, width: 66, height: 13 })
+    let lower = bin.clip_box_to_foreground(Rect { x: 20, y: 5, width: 100, height: 100 })
+    assert lower == .Some(Rect { x: 30, y: 10, width: 36, height: 3 })
+    let inside = bin.clip_box_to_foreground(Rect { x: 40, y: 11, width: 5, height: 1 })
+    assert inside == .Some(Rect { x: 40, y: 11, width: 5, height: 1 })
+    assert bin.clip_box_to_foreground(Rect { x: 4, y: 0, width: 20, height: 20 }) is .None
+    assert bin.clip_box_to_foreground(Rect { x: 80, y: 0, width: 5, height: 5 }) is .None
+
+    let part = bin.clipped(Rect { x: 29, y: 9, width: 500, height: 3 })?
+    assert part.width == 41 && part.height == 3
+    assert part.count_pixels() == 72
+    assert !part.pixel(0, 1) && part.pixel(1, 1) && !part.pixel(1, 0)
+    let outside = try bin.clipped(Rect { x: 70, y: 0, width: 5, height: 5 })
+    assert outside is .Err(.EmptyImage)
+
+    bin.clear_in_rect(Rect { x: 31, y: 0, width: 34, height: 20 })
+    assert bin.count_pixels() == 6 + 6
+    bin.clear_in_rect(Rect { x: -1, y: -1, width: 200, height: 200 })
+    assert bin.is_zero()
+}
+
+test "bitwise operations follow the first image's size" {
+    let a = drawn(["##..", "##..", "...."])
+    let b = drawn([".##.", ".##.", ".##."])
+    assert_same("or", a.bit_or(b), drawn(["###.", "###.", ".##."]))
+    assert_same("and", a.bit_and(b), drawn([".#..", ".#..", "...."]))
+    assert_same("xor", a.bit_xor(b), drawn(["#.#.", "#.#.", ".##."]))
+    assert_same("subtract", a.bit_subtract(b), drawn(["#...", "#...", "...."]))
+
+    // Beyond the edges of a smaller second image, the first is untouched.
+    let small = drawn(["#"])
+    assert_same("small or", b.bit_or(small), drawn(["###.", ".##.", ".##."]))
+    assert_same("small and", a.bit_and(small.invert()), drawn([".#..", "##..", "...."]))
+    assert_same("small first", small.bit_xor(a), drawn(["."]))
+}
+
+test "rasterop matches a per-pixel reference at every alignment" {
+    let ops: Vec<RasterOp> = [
+        .Src, .NotSrc, .DstOrSrc, .DstAndSrc, .DstXorSrc, .DstAndNotSrc, .Clear, .Set,
+    ]
+    let dst = speckled(75, 23, 50, 1)
+    let src = speckled(101, 17, 50, 2)
+    let noise = Noise { state: 3 }
+    for round in 0..64u64 {
+        let op = ops[round % 8]
+        let dx = noise.below(150).to_i32() - 50
+        let dy = noise.below(40).to_i32() - 15
+        let dw = noise.below(120).to_i32() - 5
+        let dh = noise.below(30).to_i32() - 2
+        let sx = noise.below(130).to_i32() - 40
+        let sy = noise.below(30).to_i32() - 10
+        let want = dst.clone()
+        for j in 0..dh {
+            for i in 0..dw {
+                let x = (dx + i).to_i64()
+                let y = (dy + j).to_i64()
+                if x < 0 || y < 0 || x >= 75 || y >= 23 { continue }
+                let from_x = (sx + i).to_i64()
+                let from_y = (sy + j).to_i64()
+                let has_source = from_x >= 0 && from_y >= 0 && from_x < 101 && from_y < 17
+                if !has_source && op != .Clear && op != .Set { continue }
+                let s = ink_at(src, from_x, from_y)
+                let d = ink_at(dst, x, y)
+                let result = match op {
+                    .Src => s,
+                    .NotSrc => !s,
+                    .DstOrSrc => d || s,
+                    .DstAndSrc => d && s,
+                    .DstXorSrc => d != s,
+                    .DstAndNotSrc => d && !s,
+                    .Clear => false,
+                    .Set => true,
+                }
+                want.set_pixel(x.to_u32(), y.to_u32(), result)
+            }
+        }
+        let got = dst.clone()
+        got.rasterop(dx, dy, dw, dh, op, src, sx, sy)
+        assert_same("round $round", got, want)
+    }
+}
+
+test "orthogonal rotation turns clockwise and four turns are the identity" {
+    let shape = drawn(["#..", "##."])
+    assert_same("quarter", shape.rotated_orth(1), drawn(["##", "#.", ".."]))
+    assert_same("half", shape.rotated_orth(2), drawn([".##", "..#"]))
+    assert_same("three quarters", shape.rotated_orth(3), drawn(["..", ".#", "##"]))
+
+    for width in [31u32, 32, 33, 70] {
+        let bin = speckled(width, 41, 40, width)
+        let turned = bin.clone()
+        for quads in 1..5u32 {
+            turned = turned.rotated_orth(1)
+            assert_same("$width x41 turned $quads times", turned, bin.rotated_orth(quads))
+            // The grayscale rotation is implemented separately and must agree.
+            let gray = bin.to_gray().rotated_orth(quads)
+            assert turned.to_gray().pixels == gray.pixels
+        }
+        assert_same("$width x41 full turn", turned, bin)
+    }
+}
+
+test "rank reduction counts each 2x2 block and expansion undoes it" {
+    // All 16 patterns of a 2x2 block, side by side.
+    let blocks = blank_binary(32, 2)
+    for pattern in 0..16u32 {
+        for bit in 0..4u32 {
+            blocks.set_pixel(pattern * 2 + bit % 2, bit / 2, (pattern >> bit) & 1 == 1)
+        }
+    }
+    for level in 1..5u32 {
+        let reduced = blocks.reduce_rank_binary_2(level)?
+        assert reduced.width == 16 && reduced.height == 1
+        for pattern in 0..16u32 {
+            assert reduced.pixel(pattern, 0) == (pattern.popcount() >= level)
+        }
+    }
+
+    let bin = speckled(67, 35, 45, 9)
+    for factor in [1u32, 2, 3, 5, 8, 16] {
+        let big = bin.expand_replicate(factor)?
+        assert big.width == 67 * factor && big.height == 35 * factor
+        assert big.count_pixels() == bin.count_pixels() * (factor * factor).to_u64()
+        assert big.pixel(66 * factor, 34 * factor) == bin.pixel(66, 34)
+    }
+    assert_same("round trip", bin.expand_replicate(8)?.reduce_rank_binary_cascade(4, 1, 2, 0)?, bin)
+
+    // Odd sizes drop the last row and column, and a zero level ends the cascade.
+    let half = bin.reduce_rank_binary_2(1)?
+    assert half.width == 33 && half.height == 17
+    let quarter = half.reduce_rank_binary_2(3)?
+    assert_same("cascade", bin.reduce_rank_binary_cascade(1, 3, 0, 4)?, quarter)
+    assert_same("no reduction", bin.reduce_rank_binary_cascade(0, 3, 1, 1)?, bin)
+
+    let bad_level = try bin.reduce_rank_binary_2(5)
+    assert bad_level is .Err(.InvalidScale)
+    let bad_cascade = try bin.reduce_rank_binary_cascade(1, 0, 9, 0)
+    assert bad_cascade is .Err(.InvalidScale)
+    let no_factor = try bin.expand_replicate(0)
+    assert no_factor is .Err(.InvalidScale)
+    let row = BinaryImage.filled(40, 1, true)?
+    let too_small = try row.reduce_rank_binary_2(1)
+    assert too_small is .Err(.InvalidDimensions { width: 40, height: 1 })
+}
+
+// Thresholding
+
+test "otsu separates bimodal pages of either polarity" {
+    let page = GrayImage.filled(60, 40, 200u8)?
+    for y in 10..20u32 {
+        for x in 5..45u32 {
+            page.set_pixel(x, y, 50u8)
+        }
+    }
+    let ink = BinaryImage.from_gray_threshold(page, 100u8)
+    assert otsu_threshold(page) == OtsuThreshold { threshold: 50, ink: .Dark }
+    assert_same("dark ink", binarize_otsu(page), ink)
+
+    // Light text on a dark page still comes out as foreground.
+    let negative = page.inverted()
+    assert otsu_threshold(negative) == OtsuThreshold { threshold: 55, ink: .Light }
+    assert_same("light ink", binarize_otsu(negative), ink)
+
+    let flat = GrayImage.filled(60, 40, 77u8)?
+    assert otsu_threshold(flat) == OtsuThreshold { threshold: -1, ink: .Dark }
+    assert binarize_otsu(flat).is_zero()
+}
+
+test "otsu on color finds ink that only one channel shows" {
+    let pixels: Vec<u8> = []
+    for y in 0..20u32 {
+        for x in 0..30u32 {
+            pixels.push(120u8)
+            pixels.push(120u8)
+            pixels.push(if x < 6 && y < 10 { 10u8 } else { 240u8 })
+        }
+    }
+    let bin = binarize_otsu_rgb(RgbImage.from_raw(30, 20, move pixels)?)
+    assert bin.count_pixels() == 60
+    assert bin.clip_box_to_foreground(bin.bounds()) == .Some(Rect { x: 0, y: 0, width: 6, height: 10 })
+}
+
+test "local thresholds recover text under uneven light" {
+    // Two evenly lit halves: the ink on the right is lighter than the paper on the left.
+    let halves = GrayImage.filled(128, 64, 0u8)?
+    // A steady gradient with ink at half the paper's brightness.
+    let ramp = GrayImage.filled(150, 90, 0u8)?
+    let halves_ink = blank_binary(128, 64)
+    let ramp_ink = blank_binary(150, 90)
+    for y in 0..90u32 {
+        for x in 0..150u32 {
+            let stroke = is_stroke(x, y)
+            if x < 128 && y < 64 {
+                let paper = if x < 64 { 90u8 } else { 220u8 }
+                let ink = if x < 64 { 40u8 } else { 150u8 }
+                halves.set_pixel(x, y, if stroke { ink } else { paper })
+                halves_ink.set_pixel(x, y, stroke)
+            }
+            let light = 60 + x
+            ramp.set_pixel(x, y, (if stroke { light / 2 } else { light }).to_u8())
+            ramp_ink.set_pixel(x, y, stroke)
+        }
+    }
+    assert binarize_otsu(halves).words != halves_ink.words
+    assert_same("tiled otsu", binarize_otsu_tiled(halves, 64, 64, 0, 0, 0.1f32)?, halves_ink)
+
+    assert binarize_otsu(ramp).words != ramp_ink.words
+    let sauvola = binarize_sauvola_tiled(ramp, 7, 0.34f32, 1, 1)?
+    assert_same("sauvola", sauvola, ramp_ink)
+    assert_same("sauvola tiles", binarize_sauvola_tiled(ramp, 7, 0.34f32, 3, 2)?, sauvola)
+    // Asking for more tiles than fit falls back to fewer.
+    assert_same("sauvola many tiles", binarize_sauvola_tiled(ramp, 7, 0.34f32, 90, 0)?, sauvola)
+
+    let small_tile = try binarize_otsu_tiled(ramp, 15, 64, 0, 0, 0.1f32)
+    assert small_tile is .Err(.InvalidDimensions { width: 15, height: 64 })
+    let small_window = try binarize_sauvola_tiled(ramp, 1, 0.34f32, 1, 1)
+    assert small_window is .Err(.InvalidDimensions { .. })
+    let large_window = try binarize_sauvola_tiled(ramp, 44, 0.34f32, 1, 1)
+    assert large_window is .Err(.InvalidDimensions { width: 150, height: 90 })
+    let bad_factor = try binarize_sauvola_tiled(ramp, 7, -0.1f32, 1, 1)
+    assert bad_factor is .Err(.InvalidScale)
+}
+
+test "blockconv averages the box around each pixel" {
+    let dot = GrayImage.filled(7, 7, 0u8)?
+    dot.set_pixel(3, 3, 90u8)
+    let spread = blockconv(dot, 1, 1)
+    for y in 0..7u32 {
+        for x in 0..7u32 {
+            let near = x >= 2 && x <= 4 && y >= 2 && y <= 4
+            assert spread.pixel(x, y) == if near { 10u8 } else { 0u8 }
+        }
+    }
+
+    let noise = Noise { state: 5 }
+    let gray = GrayImage.filled(40, 30, 0u8)?
+    for p in mut gray.pixels {
+        p = noise.below(256).to_u8()
+    }
+    let blurred = blockconv(gray, 3, 2)
+    for y in 3..28u32 {
+        for x in 4..37u32 {
+            let sum: u32 = 0
+            for v in y - 2..y + 3 {
+                for u in x - 3..x + 4 {
+                    sum += gray.pixel(u, v).to_u32()
+                }
+            }
+            // Rounded to nearest; 35 is odd, so there are no ties.
+            assert blurred.pixel(x, y).to_u32() == (2 * sum + 35) / 70
+        }
+    }
+    assert blockconv(gray, 0, 5).pixels == gray.pixels
+    // An oversized box shrinks to fit: half of 40 - 1 by half of 30 - 1.
+    assert blockconv(gray, 900, 900).pixels == blockconv(gray, 19, 14).pixels
+}
+
+// Morphology
+
+test "bricks match the definition of dilation and erosion" {
+    let bin = speckled(70, 40, 30, 4)
+    let dense = speckled(70, 40, 93, 6)
+    for size in [(1u32, 1u32), (2, 1), (1, 2), (3, 3), (4, 5), (7, 2), (33, 1), (1, 36), (40, 6), (90, 90)] {
+        let w = size.0.to_i64()
+        let h = size.1.to_i64()
+        let dilated = blank_binary(70, 40)
+        let eroded = blank_binary(70, 40)
+        for y in 0..40i64 {
+            for x in 0..70i64 {
+                let any = false
+                let all = true
+                for j in 0..h {
+                    for i in 0..w {
+                        // Offsets of the brick's pixels from its origin.
+                        let ox = i - w / 2
+                        let oy = j - h / 2
+                        any = any || ink_at(bin, x - ox, y - oy)
+                        all = all && ink_at(dense, x + ox, y + oy)
+                    }
+                    if any && !all { break }
+                }
+                dilated.set_pixel(x.to_u32(), y.to_u32(), any)
+                eroded.set_pixel(x.to_u32(), y.to_u32(), all)
+            }
+        }
+        let name = "${size.0}x${size.1}"
+        assert_same("dilate $name", dilate_brick(bin, size.0, size.1), dilated)
+        assert_same("erode $name", erode_brick(dense, size.0, size.1), eroded)
+        let opened = dilate_brick(eroded, size.0, size.1)
+        assert_same("open $name", open_brick(dense, size.0, size.1), opened)
+        let closed = erode_brick(dilated, size.0, size.1)
+        assert_same("close $name", close_brick(bin, size.0, size.1), closed)
+    }
+}
+
+test "even bricks reach further left and up when dilating" {
+    let dot = blank_binary(9, 7)
+    dot.set_pixel(4, 3, true)
+    let grown = dilate_brick(dot, 4, 2)
+    assert grown.count_pixels() == 8
+    assert grown.clip_box_to_foreground(grown.bounds()) == .Some(Rect { x: 2, y: 2, width: 4, height: 2 })
+    // Closing puts the dot back where it was.
+    assert_same("close", close_brick(dot, 4, 2), dot)
+}
+
+test "opening removes thin strokes and safe closing keeps the edges" {
+    let bin = BinaryImage.filled(60, 30, false)?
+    bin.fill_in_rect(Rect { x: 5, y: 5, width: 40, height: 2 })
+    bin.fill_in_rect(Rect { x: 10, y: 12, width: 9, height: 9 })
+    let blocks = open_brick(bin, 5, 5)
+    assert blocks.count_pixels() == 81
+    assert blocks.clip_box_to_foreground(blocks.bounds()) == .Some(Rect { x: 10, y: 12, width: 9, height: 9 })
+    let lines = open_brick(bin, 30, 1)
+    assert lines.count_pixels() == 80
+
+    let full = BinaryImage.filled(60, 30, true)?
+    assert close_brick(full, 5, 5).count_pixels() == 56 * 26
+    assert_same("safe close", close_safe_brick(full, 5, 5), full)
+    full.fill_in_rect(full.bounds())
+    full.clear_in_rect(Rect { x: 20, y: 10, width: 4, height: 4 })
+    assert close_safe_brick(full, 5, 5).count_pixels() == 1800
+    assert close_safe_brick(full, 4, 4).count_pixels() == 1800 - 16
+}
+
+test "morph sequences run their operations in order" {
+    let bin = speckled(80, 64, 40, 8)
+    let by_hand = dilate_brick(bin, 1, 3)
+    by_hand = erode_brick(by_hand, 3, 1)
+    by_hand = open_brick(by_hand, 2, 2)
+    by_hand = close_safe_brick(by_hand, 2, 2)
+    by_hand = by_hand.reduce_rank_binary_cascade(1, 1, 0, 0)?
+    assert_same("sequence", morph_sequence(bin, "d1.3 + e3.1 + o2.2 + c2.2 + r11")?, by_hand)
+    assert_same("spelling", morph_sequence(bin, " D1.3+E3 .1+O2.2\t+\nC2.2+R11")?, by_hand)
+
+    let scaled = morph_sequence(bin, "r23 + d3.3 + x4")?
+    assert scaled.width == 80 && scaled.height == 64
+    let framed = morph_sequence(bin, "b32 + r23 + d3.3 + x4")?
+    assert_same("border comes off again", framed, scaled)
+    assert_same("single step", morph_sequence(bin, "o1.50")?, open_brick(bin, 1, 50))
+}
+
+test "malformed morph sequences are rejected" {
+    let bin = speckled(40, 40, 40, 8)
+    let bad = [
+        "", "+", "d3.3 +", "d3.3 ++ e3.3", "q3.3", "d", "d3", "d3.", "d.3", "d0.3", "d3.0", "d-1.3",
+        "d3.3.3", "d3x3", "d9999999999.1", "r", "r0", "r5", "r1a", "r11111", "x3", "x0", "x", "x32",
+        "b0", "b", "d3.3 + b8", "b8 + b8", "b8 + r1", "b8 + x2", "3.3",
+    ]
+    for seq in bad {
+        let result = try morph_sequence(bin, seq)
+        if !(result is .Err(.UnsupportedFormat)) {
+            std.test.fail_msg("accepted sequence '$seq'")
+        }
+    }
+    // Well-formed, but five halvings leave a single pixel that the sixth cannot reduce.
+    let vanished = try morph_sequence(bin, "r1111 + r1111")
+    assert vanished is .Err(.InvalidDimensions { width: 1, height: 1 })
+}
+
+test "seedfill floods only the components that hold a seed" {
+    let mask = drawn([
+        "####......",
+        "#..#...##.",
+        "#..####.#.",
+        ".......#..",
+        "###...#...",
+        "###.......",
+    ])
+    let seed = blank_binary(10, 6)
+    seed.set_pixel(0, 0, true)
+    // This one sits on background and must vanish.
+    seed.set_pixel(9, 5, true)
+    assert_same("4-connected", seedfill_binary(seed, mask, 4u8), drawn([
+        "####......",
+        "#..#......",
+        "#..####...",
+        "..........",
+        "..........",
+        "..........",
+    ]))
+    assert_same("8-connected", seedfill_binary(seed, mask, 8u8), drawn([
+        "####......",
+        "#..#...##.",
+        "#..####.#.",
+        ".......#..",
+        "......#...",
+        "..........",
+    ]))
+    assert seedfill_binary(blank_binary(10, 6), mask, 8u8).is_zero()
+}
+
+test "seedfill crosses words, turns corners, and agrees with components" {
+    // A path that snakes across 100 columns, 12 times.
+    let snake = blank_binary(100, 48)
+    for lane in 0..12i32 {
+        snake.fill_in_rect(Rect { x: 0, y: lane * 4, width: 100, height: 2 })
+        if lane < 11 {
+            let x = if lane % 2 == 0 { 98 } else { 0 }
+            snake.fill_in_rect(Rect { x, y: lane * 4 + 2, width: 2, height: 2 })
+        }
+    }
+    let seed = blank_binary(100, 48)
+    seed.set_pixel(0, 0, true)
+    assert_same("snake", seedfill_binary(seed, snake, 4u8), snake)
+
+    let bin = speckled(90, 50, 50, 11)
+    for connectivity in [4u8, 8] {
+        let comps = conn_comp_with_masks(bin, connectivity)
+        for i in 0..comps.len() {
+            if comps[i].1.count_pixels() < 40 { continue }
+            let box = comps[i].0
+            let want = blank_binary(90, 50)
+            want.rasterop(box.x, box.y, box.width, box.height, .Src, comps[i].1, 0, 0)
+            let start = blank_binary(90, 50)
+            for x in 0..90u32 {
+                if want.pixel(x, box.y.to_u32()) {
+                    start.set_pixel(x, box.y.to_u32(), true)
+                    break
+                }
+            }
+            assert_same("component $i", seedfill_binary(start, bin, connectivity), want)
+        }
+    }
+}
+
+test "distance counts steps to the background" {
+    let bin = blank_binary(13, 11)
+    bin.fill_in_rect(Rect { x: 2, y: 2, width: 9, height: 7 })
+    for connectivity in [4u8, 8] {
+        let dist = distance_function(bin, connectivity)
+        assert dist.pixel(6, 5) == 4u8
+        assert dist.pixel(2, 5) == 1u8 && dist.pixel(3, 5) == 2u8 && dist.pixel(4, 4) == 3u8
+        assert dist.pixel(1, 5) == 0u8 && dist.pixel(0, 0) == 0u8
+    }
+    // A missing corner is one diagonal step from its inner neighbor, but two straight ones.
+    bin.set_pixel(2, 2, false)
+    assert distance_function(bin, 4u8).pixel(3, 3) == 2u8
+    assert distance_function(bin, 8u8).pixel(3, 3) == 1u8
+
+    // Outside the image is background too, and distances stop at 255.
+    let solid = BinaryImage.filled(523, 521, true)?
+    let far = distance_function(solid, 8u8)
+    assert far.pixel(0, 300) == 1u8 && far.pixel(9, 300) == 10u8
+    assert far.pixel(253, 260) == 254u8
+    assert far.pixel(254, 260) == 255u8 && far.pixel(261, 260) == 255u8
+    let thin = distance_function(BinaryImage.filled(5, 1, true)?, 4u8)
+    assert thin.pixels == [1u8, 1, 1, 1, 1]
+}
+
+test "halftone mask covers pictures and skips text" {
+    let page = blank_binary(203, 240)
+    for y in 0..100u32 {
+        for x in 0..203u32 {
+            page.set_pixel(x, y, is_stroke(x, y))
+        }
+    }
+    page.fill_in_rect(Rect { x: 60, y: 120, width: 96, height: 80 })
+    // A few light specks, as in a dithered photo.
+    for i in 0..8u32 {
+        page.set_pixel(70 + i * 9, 130 + i * 7, false)
+    }
+    let mask = gen_halftone_mask(page)
+    assert mask.width == 200 && mask.height == 240
+    assert mask.clip_box_to_foreground(mask.bounds()) == .Some(Rect { x: 60, y: 120, width: 96, height: 80 })
+    // The closing that builds the mask also fills the specks.
+    assert mask.count_pixels() == 96 * 80
+
+    let text_only = page.clipped(Rect { x: 0, y: 0, width: 203, height: 110 })?
+    assert gen_halftone_mask(text_only).is_zero()
+    let small = gen_halftone_mask(BinaryImage.filled(99, 300, true)?)
+    assert small.width == 99 && small.height == 300 && small.is_zero()
+}
+
+// Connected components
+
+test "components report boxes, areas, and masks in reading order" {
+    let bin = drawn([
+        "......##..",
+        "#####.....",
+        "#...#.#...",
+        "#.#.#..#..",
+        "#...#.....",
+        "#####....#",
+    ])
+    let top = ConnComp { box: Rect { x: 6, y: 0, width: 2, height: 1 }, area: 2 }
+    let ring = ConnComp { box: Rect { x: 0, y: 1, width: 5, height: 5 }, area: 16 }
+    let upper = ConnComp { box: Rect { x: 6, y: 2, width: 1, height: 1 }, area: 1 }
+    let core = ConnComp { box: Rect { x: 2, y: 3, width: 1, height: 1 }, area: 1 }
+    let lower = ConnComp { box: Rect { x: 7, y: 3, width: 1, height: 1 }, area: 1 }
+    let last = ConnComp { box: Rect { x: 9, y: 5, width: 1, height: 1 }, area: 1 }
+    let pair = ConnComp { box: Rect { x: 6, y: 2, width: 2, height: 2 }, area: 2 }
+
+    assert conn_comp(bin, 4u8) == [top, ring, upper, core, lower, last]
+    assert conn_comp(bin, 8u8) == [top, ring, pair, core, last]
+    assert count_conn_comp(bin, 4u8) == 6
+    assert count_conn_comp(bin, 8u8) == 5
+
+    let masks = conn_comp_with_masks(bin, 8u8)
+    assert masks.len() == 5
+    // The ring's box surrounds the core, but its mask leaves the core out.
+    assert masks[1].0 == ring.box
+    assert_same("ring", masks[1].1, drawn(["#####", "#...#", "#...#", "#...#", "#####"]))
+    assert_same("pair", masks[2].1, drawn(["#.", ".#"]))
+
+    let empty = blank_binary(50, 50)
+    assert conn_comp(empty, 8u8).is_empty()
+    assert conn_comp_with_masks(empty, 4u8).is_empty()
+    assert count_conn_comp(empty, 4u8) == 0
+}
+
+test "components merge late, span words, and rebuild the image" {
+    // Two arms that only meet in the last row are one component, found at the left arm.
+    let cup = blank_binary(80, 12)
+    cup.fill_in_rect(Rect { x: 70, y: 0, width: 2, height: 12 })
+    cup.fill_in_rect(Rect { x: 3, y: 2, width: 2, height: 10 })
+    cup.fill_in_rect(Rect { x: 3, y: 11, width: 69, height: 1 })
+    let found = conn_comp(cup, 4u8)
+    assert found == [ConnComp { box: Rect { x: 3, y: 0, width: 69, height: 12 }, area: 24 + 20 + 65 }]
+
+    let bin = speckled(131, 77, 42, 12)
+    for connectivity in [4u8, 8] {
+        let comps = conn_comp(bin, connectivity)
+        let masks = conn_comp_with_masks(bin, connectivity)
+        assert masks.len() == comps.len()
+        assert count_conn_comp(bin, connectivity) == comps.len()
+        let rebuilt = blank_binary(131, 77)
+        let area: u64 = 0
+        for i in 0..comps.len() {
+            let box = comps[i].box
+            assert masks[i].0 == box
+            assert masks[i].1.count_pixels() == comps[i].area
+            assert count_conn_comp(masks[i].1, connectivity) == 1
+            assert masks[i].1.clip_box_to_foreground(masks[i].1.bounds())
+                == .Some(Rect { x: 0, y: 0, width: box.width, height: box.height })
+            rebuilt.rasterop(box.x, box.y, box.width, box.height, .DstOrSrc, masks[i].1, 0, 0)
+            area += comps[i].area
+        }
+        // Equal totals mean that no pixel was counted twice.
+        assert area == bin.count_pixels()
+        assert_same("rebuilt $connectivity", rebuilt, bin)
+    }
+}
+
+// Skew
+
+test "find_skew recovers the angle of rotated text lines" {
+    for skew_deg in [-3.5f64, 0.0, 4.2] {
+        let found = find_skew(skewed_page(800, 600, skew_deg))
+        if (found.angle_deg.to_f64() - skew_deg).abs() > 0.25 || found.confidence < 3.0f32 {
+            std.test.fail_msg("skew $skew_deg: found $found")
+        }
+    }
+    assert find_skew(blank_binary(800, 600)) == SkewResult { angle_deg: 0.0f32, confidence: 0.0f32 }
+    assert find_skew(BinaryImage.filled(3, 3, true)?) == SkewResult { angle_deg: 0.0f32, confidence: 0.0f32 }
+}
+
+test "deskewing levels binary and gray pages" {
+    for skew_deg in [-3.5f64, 2.0, 4.2] {
+        let page = skewed_page(800, 600, skew_deg)
+        let level = deskew_binary(page)
+        assert (level.1.angle_deg.to_f64() - skew_deg).abs() <= 0.25
+        assert find_skew(level.0).angle_deg.abs() <= 0.25f32
+        let level_gray = deskew_gray(page.to_gray(), page)
+        assert level_gray.1 == level.1
+        assert find_skew(BinaryImage.from_gray_threshold(level_gray.0, 128u8)).angle_deg.abs() <= 0.25f32
+    }
+    // Too little skew to be worth resampling the page.
+    let straight = skewed_page(800, 600, 0.0)
+    assert_same("straight page", deskew_binary(straight).0, straight)
+    assert deskew_gray(straight.to_gray(), straight).0.pixels == straight.to_gray().pixels
+}
+
+test "rotation turns clockwise around the center" {
+    let gray = GrayImage.filled(41, 41, 100u8)?
+    gray.set_pixel(35, 20, 220u8)
+    let turned = rotate_gray(gray, 90.0f32, 7u8)
+    // Right of the center moves below it.
+    assert turned.pixel(20, 35) == 220u8
+    assert turned.pixel(20, 20) == 100u8 && turned.pixel(35, 20) == 100u8
+    let tilted = rotate_gray(gray, 30.0f32, 7u8)
+    assert tilted.pixel(0, 0) == 7u8 && tilted.pixel(20, 20) == 100u8
+    assert rotate_gray(gray, 0.01f32, 7u8).pixels == gray.pixels
+
+    // 2 degrees shear, 90 degrees sample; both must turn the same way.
+    let bin = blank_binary(401, 401)
+    bin.fill_in_rect(Rect { x: 380, y: 199, width: 3, height: 3 })
+    let sampled = rotate_binary(bin, 90.0f32)
+    assert sampled.pixel(200, 381) && !sampled.pixel(381, 200)
+    let sheared = rotate_binary(bin, 2.0f32)
+    let .Some(box) = sheared.clip_box_to_foreground(sheared.bounds()) else {
+        std.test.fail_msg("the sheared dot is gone")
+        return
+    }
+    // 181 pixels right of the center, tan(2 degrees) moves the dot down by 6.3.
+    assert box.x >= 379 && box.x <= 381 && box.y >= 204 && box.y <= 206
+    assert_same("tiny angle", rotate_binary(bin, 0.01f32), bin)
+}
+
+// Parity with Leptonica 1.87.0
+
+@overflow(wrap)
+priv fn mixed(sum: u64, byte: u64) -> u64 {
+    (sum ^ (byte & 255)) * 1099511628211
+}
+
+/// 64-bit FNV-1a over the low byte of each value.
+priv fn checksum(values: Vec<u64>) -> u64 {
+    let sum: u64 = 14695981039346656037
+    for v in values {
+        sum = mixed(sum, v)
+    }
+    sum
+}
+
+/// Checksum of one byte per pixel, `1` for foreground, row by row.
+priv fn ink_checksum(bin: BinaryImage) -> u64 {
+    let values: Vec<u64> = []
+    for y in 0..bin.height {
+        for x in 0..bin.width {
+            values.push(if bin.pixel(x, y) { 1 } else { 0 })
+        }
+    }
+    checksum(values)
+}
+
+priv fn gray_checksum(gray: GrayImage) -> u64 {
+    checksum([p.to_u64() for p in gray.pixels])
+}
+
+/// The image behind the expected values below: blurry-edged checks in noise, plus a dark picture.
+priv fn parity_image() -> GrayImage {
+    let noise = Noise { state: 2026 }
+    let pixels: Vec<u8> = []
+    for y in 0..103u32 {
+        for x in 0..131u32 {
+            let in_picture = x >= 40 && x < 100 && y >= 30 && y < 80
+            let base: u32 = if in_picture { 0 } else if (x / 5 + y / 7) % 3 == 0 { 40 } else { 140 }
+            pixels.push((base + noise.below(100)).to_u8())
+        }
+    }
+    GrayImage { width: 131, height: 103, pixels: move pixels }
+}
+
+/// Checksum of every component's box and area, in order.
+priv fn component_checksum(bin: BinaryImage, connectivity: u8) -> u64 {
+    let values: Vec<u64> = []
+    for comp in conn_comp(bin, connectivity) {
+        values.push(comp.box.x.to_u64())
+        values.push(comp.box.y.to_u64())
+        values.push(comp.box.width.to_u64())
+        values.push(comp.box.height.to_u64())
+        values.push(comp.area)
+    }
+    checksum(values)
+}
+
+test "results match checksums computed by Leptonica 1.87.0 and Tesseract" {
+    // Every expected value was computed in C++ by calling the function named beside it, with the
+    // same arguments, on the same generated image. `OtsuThreshold` is Tesseract 5.5.5's.
+    let gray = parity_image()
+    std.test.assert_eq("input image", gray_checksum(gray), 14901167505474718534u64)
+    let bin = BinaryImage.from_gray_threshold(gray, 110u8)
+    let seed = BinaryImage.from_gray_threshold(gray, 45u8)
+    assert otsu_threshold(gray) == OtsuThreshold { threshold: 125, ink: .Dark }
+    let checks: Vec<(str, u64, u64)> = [
+        ("OtsuThreshold", ink_checksum(binarize_otsu(gray)), 9776240976344821741),
+        ("pixOtsuAdaptiveThreshold", ink_checksum(binarize_otsu_tiled(gray, 32, 24, 1, 1, 0.1f32)?), 17779573015351532444),
+        ("pixSauvolaBinarizeTiled", ink_checksum(binarize_sauvola_tiled(gray, 7, 0.34f32, 2, 2)?), 13737144771644932311),
+        ("pixBlockconv", gray_checksum(blockconv(gray, 3, 2)), 13107223513223942000),
+        ("pixRotateOrth", ink_checksum(bin.rotated_orth(1)), 7419659966237556441),
+        ("pixExpandReplicate", ink_checksum(bin.expand_replicate(3)?), 14988857213516611453),
+        ("pixReduceRankBinaryCascade", ink_checksum(bin.reduce_rank_binary_cascade(1, 2, 0, 0)?), 4190867716417697707),
+        ("pixDilateBrick", ink_checksum(dilate_brick(bin, 4, 3)), 260700719197883510),
+        ("pixErodeBrick", ink_checksum(erode_brick(bin, 3, 4)), 2694126683073883150),
+        ("pixOpenBrick", ink_checksum(open_brick(bin, 2, 3)), 14177627069735835014),
+        ("pixCloseBrick", ink_checksum(close_brick(bin, 2, 2)), 194379530668877528),
+        ("pixCloseSafeBrick", ink_checksum(close_safe_brick(bin, 2, 2)), 18344611768250455068),
+        ("pixMorphSequence", ink_checksum(morph_sequence(bin, "b32 + o1.3 + C3.1 + r23 + e2.2 + D3.2 + X4")?), 309629345462641237),
+        ("pixSeedfillBinary 4", ink_checksum(seedfill_binary(seed, bin, 4u8)), 18005294924331362429),
+        ("pixSeedfillBinary 8", ink_checksum(seedfill_binary(seed, bin, 8u8)), 1097017896410996117),
+        ("pixDistanceFunction 4", gray_checksum(distance_function(bin, 4u8)), 17208166069869773003),
+        ("pixDistanceFunction 8", gray_checksum(distance_function(bin, 8u8)), 342925878275186119),
+        ("pixGenHalftoneMask", ink_checksum(gen_halftone_mask(bin)), 4482092610971733101),
+        ("pixConnComp 4", component_checksum(bin, 4u8), 9891792567063654349),
+        ("pixConnComp 8", component_checksum(bin, 8u8), 14675259734354537443),
+        ("pixRotateAMGray", gray_checksum(rotate_gray(gray, 3.5f32, 200u8)), 7467881887543572611),
+        ("pixRotate shear", ink_checksum(rotate_binary(bin, 1.5f32)), 3233264190969304223),
+        ("pixRotate sampling", ink_checksum(rotate_binary(bin, -10.0f32)), 11213348463851550621),
+    ]
+    for i in 0..checks.len() {
+        std.test.assert_eq(checks[i].0, checks[i].1, checks[i].2)
+    }
+
+    // Text lines that rise by one pixel every 20 columns.
+    let ruled = blank_binary(640, 480)
+    for y in 0..480u32 {
+        for x in 0..640u32 {
+            ruled.set_pixel(x, y, (y + x / 20) % 30 < 9 && x % 70 < 55)
+        }
+    }
+    let skew = find_skew(ruled)
+    assert skew.angle_deg == 2.859375f32
+    assert skew.confidence.to_bits() == 1091613908u32
+}

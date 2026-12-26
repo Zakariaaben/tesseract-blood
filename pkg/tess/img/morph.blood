@@ -1,0 +1,443 @@
+namespace tess.img
+
+/// Passes after which `seedfill_binary` gives up, Leptonica's `MaxIters`.
+priv const SEEDFILL_MAX_PASSES: u32 = 40
+
+/// Smallest side `gen_halftone_mask` examines, Leptonica's `MinWidth` and `MinHeight`.
+priv const HALFTONE_MIN_SIDE: u32 = 100
+
+/// Dilates with a solid `hsize x vsize` brick whose origin is `(hsize / 2, vsize / 2)` (matching
+/// `pixDilateBrick`).
+pub fn dilate_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
+    requires hsize >= 1 && vsize >= 1
+{
+    let out = bin.clone()
+    dilate_in_place(mut out, hsize, vsize)
+    out
+}
+
+/// Erodes with a solid `hsize x vsize` brick whose origin is `(hsize / 2, vsize / 2)` (matching
+/// `pixErodeBrick`). Everything outside the image counts as background.
+pub fn erode_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
+    requires hsize >= 1 && vsize >= 1
+{
+    let out = bin.clone()
+    erode_in_place(mut out, hsize, vsize)
+    out
+}
+
+/// Erodes, then dilates: removes foreground that cannot hold the brick (matching `pixOpenBrick`).
+pub fn open_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
+    requires hsize >= 1 && vsize >= 1
+{
+    let out = bin.clone()
+    erode_in_place(mut out, hsize, vsize)
+    dilate_in_place(mut out, hsize, vsize)
+    out
+}
+
+/// Dilates, then erodes: fills background that cannot hold the brick (matching `pixCloseBrick`).
+/// Foreground near the image edge can be lost; `close_safe_brick` keeps it.
+pub fn close_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
+    requires hsize >= 1 && vsize >= 1
+{
+    let out = bin.clone()
+    dilate_in_place(mut out, hsize, vsize)
+    erode_in_place(mut out, hsize, vsize)
+    out
+}
+
+/// Closes with a temporary border so that foreground at the image edge survives (matching
+/// `pixCloseSafeBrick`).
+pub fn close_safe_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
+    requires hsize >= 1 && vsize >= 1
+{
+    // Whole words of border keep the copies word-aligned.
+    let border = (std.num.max(hsize / 2, vsize / 2) + 31) / 32 * 32
+    let framed = bordered(bin, border)
+    dilate_in_place(mut framed, hsize, vsize)
+    erode_in_place(mut framed, hsize, vsize)
+    let margin = border.to_u64()
+    copy_area(framed, Area {
+        x0: margin,
+        y0: margin,
+        x1: margin + bin.width.to_u64(),
+        y1: margin + bin.height.to_u64(),
+    })
+}
+
+/// Runs a Leptonica morphology sequence such as `"d1.3 + e3.1 + r11"` (matching `pixMorphSequence`).
+///
+/// Operations are separated by `+`; case and whitespace do not matter:
+/// - `dW.H`, `eW.H`, `oW.H`, `cW.H`: dilate, erode, open, or safely close with a `W x H` brick.
+/// - `rL..`: one to four 2x rank reductions with levels `1..=4`.
+/// - `xF`: replicate by a factor of 2, 4, 8, or 16.
+/// - `bN`: add an `N`-pixel background border, removed again at the end. Only allowed first, and
+///   only if the reductions and expansions cancel out.
+///
+/// Fails `.UnsupportedFormat` for an invalid sequence, before running any of it, and
+/// `.InvalidDimensions` or `.EmptyImage` if a step leaves no valid image.
+pub fn morph_sequence(bin: BinaryImage, seq: str) -> BinaryImage fails { Error } {
+    let steps = parse_sequence(seq)?
+    let out = bin.clone()
+    let border: u32 = 0
+    for step in steps {
+        out = match step {
+            .Dilate { w, h } => dilate_brick(out, w, h),
+            .Erode { w, h } => erode_brick(out, w, h),
+            .Open { w, h } => open_brick(out, w, h),
+            .Close { w, h } => close_safe_brick(out, w, h),
+            .Reduce { level } => out.reduce_rank_binary_2(level)?,
+            .Expand { factor } => out.expand_replicate(factor)?,
+            .Border { size } => {
+                border = size
+                let extra = 2 * size.to_u64()
+                check_dimensions(out.width.to_u64() + extra, out.height.to_u64() + extra)?
+                bordered(out, size)
+            }
+        }
+    }
+    if border == 0 {
+        return out
+    }
+    let inset = border.to_i32()
+    out.clipped(Rect {
+        x: inset,
+        y: inset,
+        width: out.width.to_i32() - 2 * inset,
+        height: out.height.to_i32() - 2 * inset,
+    })?
+}
+
+/// Grows `seed` through the 4- or 8-connected foreground of `mask` (matching `pixSeedfillBinary`).
+///
+/// The result has the size of `seed`. As in Leptonica, seed pixels beyond the edges of a smaller
+/// mask are kept, and the fill stops after 40 passes over the image; only mazes with dozens of
+/// turns need more.
+pub fn seedfill_binary(seed: BinaryImage, mask: BinaryImage, connectivity: u8) -> BinaryImage
+    requires connectivity == 4 || connectivity == 8
+{
+    let out = seed.clone()
+    let diagonal = connectivity == 8
+    for _ in 0..SEEDFILL_MAX_PASSES {
+        let grew_down = fill_pass(mut out, mask, diagonal, .Down)
+        let grew_up = fill_pass(mut out, mask, diagonal, .Up)
+        if !grew_down && !grew_up {
+            break
+        }
+    }
+    clear_padding(mut out)
+    out
+}
+
+/// Distance of every foreground pixel to the nearest background, counted in 4- or 8-connected
+/// steps and limited to 255 (matching `pixDistanceFunction` with `L_BOUNDARY_BG`: the area outside
+/// the image is background).
+pub fn distance_function(bin: BinaryImage, connectivity: u8) -> GrayImage
+    requires connectivity == 4 || connectivity == 8
+{
+    let width = bin.width.to_u64()
+    let height = bin.height.to_u64()
+    let dist: Vec<u8> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        let row = y * bin.wpl.to_u64()
+        for x in 0..width {
+            dist.push(if bit_at(bin.words, row, x) { 1u8 } else { 0u8 })
+        }
+    }
+    let diagonal = connectivity == 8
+    // Foreground on the image's outline is one step from the outside, so only the interior changes.
+    if width > 2 && height > 2 {
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                let at = y * width + x
+                if dist[at] == 0 { continue }
+                let near = std.num.min(dist[at - width], dist[at - 1])
+                if diagonal {
+                    near = std.num.min(near, std.num.min(dist[at - width - 1], dist[at - width + 1]))
+                }
+                dist[at] = std.num.min(near, 254) + 1
+            }
+        }
+        for up in 1..height - 1 {
+            for back in 1..width - 1 {
+                let at = (height - 1 - up) * width + width - 1 - back
+                if dist[at] == 0 { continue }
+                let near = std.num.min(dist[at + width], dist[at + 1])
+                if diagonal {
+                    near = std.num.min(near, std.num.min(dist[at + width - 1], dist[at + width + 1]))
+                }
+                dist[at] = std.num.min(std.num.min(near, 254) + 1, dist[at])
+            }
+        }
+    }
+    GrayImage { width: bin.width, height: bin.height, pixels: move dist }
+}
+
+/// Finds halftone and photo regions, given a page at about 150 ppi (matching `pixGenHalftoneMask`).
+///
+/// The mask's sides are those of `bin` rounded down to a multiple of 4. Images under 100 pixels
+/// on a side, which Leptonica refuses to examine, get a blank mask of their own size, which is
+/// how Tesseract treats that refusal.
+pub fn gen_halftone_mask(bin: BinaryImage) -> BinaryImage {
+    if bin.width < HALFTONE_MIN_SIDE || bin.height < HALFTONE_MIN_SIDE {
+        return blank_binary(bin.width, bin.height)
+    }
+    // Only solid areas survive two rank-4 reductions and an opening; they seed the mask.
+    let solid = halved(halved(bin, 4), 4)
+    let seed = expanded(open_brick(solid, 5, 5), 4)
+    seedfill_binary(seed, close_safe_brick(bin, 4, 4), 4)
+}
+
+/// Whether a neighborhood needs any or all of its pixels set.
+@derive(Copy, Eq)
+priv enum Join { Any, All }
+
+@derive(Copy, Eq)
+priv enum Axis { Horizontal, Vertical }
+
+@derive(Copy, Eq)
+priv enum FillDirection { Down, Up }
+
+/// One parsed `morph_sequence` operation.
+@derive(Copy)
+priv enum MorphStep {
+    Dilate { w: u32, h: u32 }
+    Erode { w: u32, h: u32 }
+    Open { w: u32, h: u32 }
+    Close { w: u32, h: u32 }
+    Reduce { level: u32 }
+    Expand { factor: u32 }
+    Border { size: u32 }
+}
+
+priv fn bordered(bin: BinaryImage, border: u32) -> BinaryImage {
+    let out = blank_binary(bin.width + 2 * border, bin.height + 2 * border)
+    let inset = border.to_i32()
+    out.rasterop(inset, inset, bin.width.to_i32(), bin.height.to_i32(), .Src, bin, 0, 0)
+    out
+}
+
+/// A pixel is set if any source pixel under the brick reflected around it is.
+priv fn dilate_in_place(mut bin: BinaryImage, hsize: u32, vsize: u32) {
+    gather(mut bin, .Horizontal, (hsize - 1) / 2, hsize / 2, .Any)
+    gather(mut bin, .Vertical, (vsize - 1) / 2, vsize / 2, .Any)
+    clear_padding(mut bin)
+}
+
+/// A pixel stays set if every source pixel under the brick at it is.
+priv fn erode_in_place(mut bin: BinaryImage, hsize: u32, vsize: u32) {
+    gather(mut bin, .Horizontal, hsize / 2, (hsize - 1) / 2, .All)
+    gather(mut bin, .Vertical, vsize / 2, (vsize - 1) / 2, .All)
+}
+
+/// Joins every pixel with the `before` pixels preceding and the `after` pixels following it along
+/// `axis`. Pixels outside the image are background. May leave padding bits set.
+priv fn gather(mut bin: BinaryImage, axis: Axis, before: u32, after: u32, join: Join) {
+    gather_one_way(mut bin, axis, after.to_i64(), 1, join)
+    gather_one_way(mut bin, axis, before.to_i64(), -1, join)
+}
+
+/// Doubles the joined length each round, so a brick of `n` pixels takes about `log2(n)` passes.
+priv fn gather_one_way(mut bin: BinaryImage, axis: Axis, reach: i64, sign: i64, join: Join) {
+    let covered: i64 = 1
+    while covered < reach + 1 {
+        let step = std.num.min(covered, reach + 1 - covered)
+        match axis {
+            .Horizontal => join_columns(mut bin, sign * step, join),
+            .Vertical => join_rows(mut bin, sign * step, join),
+        }
+        covered += step
+    }
+}
+
+@inline
+priv fn joined(join: Join, a: u32, b: u32) -> u32 {
+    if join == .Any { a | b } else { a & b }
+}
+
+/// Joins every pixel with the one `offset` columns to its right (left if negative).
+priv fn join_columns(mut bin: BinaryImage, offset: i64, join: Join) {
+    let wpl = bin.wpl.to_u64()
+    let skip = offset >> 5
+    let shift = (offset & 31).to_u32()
+    for y in 0..bin.height.to_u64() {
+        let row = y * wpl
+        for n in 0..wpl {
+            // Walk away from the pixels being read, which must still hold their old values.
+            let i = if offset > 0 { n } else { wpl - 1 - n }
+            let other = shifted_word(bin.words, row, bin.wpl, i.to_i64() + skip, shift)
+            bin.words[row + i] = joined(join, bin.words[row + i], other)
+        }
+    }
+}
+
+/// Joins every pixel with the one `offset` rows below it (above if negative).
+priv fn join_rows(mut bin: BinaryImage, offset: i64, join: Join) {
+    let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_i64()
+    for n in 0..height {
+        let y = if offset > 0 { n } else { height - 1 - n }
+        let row = y.to_u64() * wpl
+        let other = y + offset
+        if other >= 0 && other < height {
+            let other_row = other.to_u64() * wpl
+            for i in 0..wpl {
+                bin.words[row + i] = joined(join, bin.words[row + i], bin.words[other_row + i])
+            }
+        } else if join == .All {
+            for i in 0..wpl {
+                bin.words[row + i] = 0
+            }
+        }
+    }
+}
+
+/// Sweeps the fill once over the image and reports whether any visible pixel changed.
+///
+/// A `.Down` pass goes in reading order and spreads from the row above and the word to the left,
+/// an `.Up` pass the other way round. Within a word the fill always runs to completion.
+priv fn fill_pass(
+    mut out: BinaryImage,
+    mask: BinaryImage,
+    diagonal: bool,
+    direction: FillDirection,
+) -> bool {
+    let rows = std.num.min(out.height, mask.height).to_u64()
+    let cols = std.num.min(out.wpl, mask.wpl).to_u64()
+    let wpl = out.wpl.to_u64()
+    let down = direction == .Down
+    let changed = false
+    for r in 0..rows {
+        let y = if down { r } else { rows - 1 - r }
+        let row = y * wpl
+        let mask_row = y * mask.wpl.to_u64()
+        for c in 0..cols {
+            let j = if down { c } else { cols - 1 - c }
+            let old = out.words[row + j]
+            let word = old
+            if r > 0 {
+                let near = if down { row - wpl } else { row + wpl }
+                let across = out.words[near + j]
+                word = word | across
+                if diagonal {
+                    word = word | (across << 1) | (across >> 1)
+                    if j > 0 {
+                        word = word | (out.words[near + j - 1] << 31)
+                    }
+                    if j + 1 < cols {
+                        word = word | (out.words[near + j + 1] >> 31)
+                    }
+                }
+            }
+            if c > 0 {
+                word = word | if down { out.words[row + j - 1] << 31 } else { out.words[row + j + 1] >> 31 }
+            }
+            let allowed = mask.words[mask_row + j]
+            word = word & allowed
+            while true {
+                let wider = (word | (word >> 1) | (word << 1)) & allowed
+                if wider == word { break }
+                word = wider
+            }
+            if word != old {
+                out.words[row + j] = word
+                // Padding can fill when the mask is wider than the seed, but it is not a change.
+                if (word ^ old) & span_mask(j, 0, out.width.to_u64()) != 0 {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Parses and validates a whole sequence, one `MorphStep` per operation or reduction level.
+priv fn parse_sequence(seq: str) -> Vec<MorphStep> fails { Error } {
+    let steps: Vec<MorphStep> = []
+    let has_border = false
+    // Base-2 logarithm of the scale so far.
+    let net_scale: i64 = 0
+    let ops = seq.split("+")
+    for i in 0..ops.len() {
+        let op = [c for c in std.bytes.of_str(ops[i]) if c != ' ' && c != '\t' && c != '\n']
+        if op.len() < 2 {
+            fail .UnsupportedFormat
+        }
+        let args = op.view_of()[1..op.len()]
+        match op[0] {
+            'd' | 'D' => {
+                let size = parse_brick(args)?
+                steps.push(.Dilate { w: size.0, h: size.1 })
+            }
+            'e' | 'E' => {
+                let size = parse_brick(args)?
+                steps.push(.Erode { w: size.0, h: size.1 })
+            }
+            'o' | 'O' => {
+                let size = parse_brick(args)?
+                steps.push(.Open { w: size.0, h: size.1 })
+            }
+            'c' | 'C' => {
+                let size = parse_brick(args)?
+                steps.push(.Close { w: size.0, h: size.1 })
+            }
+            'r' | 'R' => {
+                if args.len() > 4 {
+                    fail .UnsupportedFormat
+                }
+                for digit in args {
+                    if digit < '1' || digit > '4' {
+                        fail .UnsupportedFormat
+                    }
+                    steps.push(.Reduce { level: (digit - '0').to_u32() })
+                    net_scale -= 1
+                }
+            }
+            'x' | 'X' => {
+                let factor = parse_positive(args)?
+                if factor != 2 && factor != 4 && factor != 8 && factor != 16 {
+                    fail .UnsupportedFormat
+                }
+                steps.push(.Expand { factor })
+                net_scale += factor.trailing_zeros().to_i64()
+            }
+            'b' | 'B' => {
+                if i > 0 {
+                    fail .UnsupportedFormat
+                }
+                steps.push(.Border { size: parse_positive(args)? })
+                has_border = true
+            }
+            _ => fail .UnsupportedFormat,
+        }
+    }
+    if has_border && net_scale != 0 {
+        fail .UnsupportedFormat
+    }
+    steps
+}
+
+/// Parses `W.H`.
+priv fn parse_brick(text: [u8]) -> (u32, u32) fails { Error } {
+    let .Some(dot) = text.find_index { c => c == '.' } else { fail .UnsupportedFormat }
+    (parse_positive(text[0..dot])?, parse_positive(text[dot + 1..text.len()])?)
+}
+
+/// Parses a positive decimal number of at most nine digits.
+priv fn parse_positive(digits: [u8]) -> u32 fails { Error } {
+    if digits.len() == 0 || digits.len() > 9 {
+        fail .UnsupportedFormat
+    }
+    let value: u32 = 0
+    for c in digits {
+        if c < '0' || c > '9' {
+            fail .UnsupportedFormat
+        }
+        value = value * 10 + (c - '0').to_u32()
+    }
+    if value == 0 {
+        fail .UnsupportedFormat
+    }
+    value
+}

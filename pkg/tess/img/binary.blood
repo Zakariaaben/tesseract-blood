@@ -1,0 +1,629 @@
+namespace tess.img
+
+/// Packed 1-bit image matching Leptonica's 1-bpp `Pix`: foreground (dark ink) is `1`.
+///
+/// Rows are `wpl` 32-bit words each, leftmost pixel in the most significant bit. The padding
+/// bits to the right of `width` in the last word of a row are always zero.
+pub struct BinaryImage {
+    pub width: u32
+    pub height: u32
+    /// Words per line: `(width + 31) / 32`.
+    pub wpl: u32
+    pub words: Vec<u32>
+}
+
+/// How `BinaryImage.rasterop` combines source and destination bits (Leptonica's `PIX_*` codes).
+@derive(Copy, Eq, Show)
+pub enum RasterOp {
+    /// `src` (`PIX_SRC`).
+    Src
+    /// `~src` (`PIX_NOT(PIX_SRC)`).
+    NotSrc
+    /// `dst | src` (`PIX_PAINT`).
+    DstOrSrc
+    /// `dst & src` (`PIX_MASK`).
+    DstAndSrc
+    /// `dst ^ src` (`PIX_XOR`).
+    DstXorSrc
+    /// `dst & ~src` (`PIX_SUBTRACT`).
+    DstAndNotSrc
+    /// All zeros (`PIX_CLR`); the source is ignored.
+    Clear
+    /// All ones (`PIX_SET`); the source is ignored.
+    Set
+}
+
+/// Creates an image with every pixel background (`false`) or foreground (`true`).
+pub fn BinaryImage.filled(width: u32, height: u32, set_ones: bool) -> BinaryImage fails { Error } {
+    check_dimensions(width.to_u64(), height.to_u64())?
+    let img = blank_binary(width, height)
+    if set_ones {
+        img.fill_in_rect(img.bounds())
+    }
+    img
+}
+
+/// Thresholds a grayscale image: pixels `< threshold` become foreground (matching `pixThresholdToBinary`).
+pub fn BinaryImage.from_gray_threshold(gray: GrayImage, threshold: u8) -> BinaryImage {
+    binary_below(gray, threshold.to_u32())
+}
+
+/// Renders foreground as black (`0`) and background as white (`255`).
+pub fn BinaryImage.to_gray(bin: BinaryImage) -> GrayImage {
+    let width = bin.width.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(width * bin.height.to_u64())
+    for y in 0..bin.height.to_u64() {
+        let row = y * bin.wpl.to_u64()
+        for x in 0..width {
+            pixels.push(if bit_at(bin.words, row, x) { 0u8 } else { 255u8 })
+        }
+    }
+    GrayImage { width: bin.width, height: bin.height, pixels: move pixels }
+}
+
+/// The full-image rectangle `(0, 0, width, height)`.
+pub fn BinaryImage.bounds(bin: BinaryImage) -> Rect {
+    Rect { x: 0, y: 0, width: bin.width.to_i32(), height: bin.height.to_i32() }
+}
+
+/// Reads pixel `(x, y)`: `true` is foreground.
+@inline
+pub fn BinaryImage.pixel(bin: BinaryImage, x: u32, y: u32) -> bool
+    requires x < bin.width && y < bin.height
+{
+    bit_at(bin.words, y.to_u64() * bin.wpl.to_u64(), x.to_u64())
+}
+
+/// Writes pixel `(x, y)`: `true` is foreground.
+@inline
+pub fn BinaryImage.set_pixel(mut bin: BinaryImage, x: u32, y: u32, on: bool)
+    requires x < bin.width && y < bin.height
+{
+    let at = y.to_u64() * bin.wpl.to_u64() + (x / 32).to_u64()
+    let bit = 0x8000_0000u32 >> (x & 31)
+    if on {
+        bin.words[at] = bin.words[at] | bit
+    } else {
+        bin.words[at] = bin.words[at] & ~bit
+    }
+}
+
+/// Returns a copy with foreground and background swapped (matching `pixInvert`).
+pub fn BinaryImage.invert(bin: BinaryImage) -> BinaryImage {
+    let out = bin.clone()
+    out.invert_in_place()
+    out
+}
+
+/// Swaps foreground and background in place.
+pub fn BinaryImage.invert_in_place(mut bin: BinaryImage) {
+    for word in mut bin.words {
+        word = ~word
+    }
+    clear_padding(mut bin)
+}
+
+/// Sets every pixel inside `rect` (clipped to the image) to background (matching `pixClearInRect`).
+pub fn BinaryImage.clear_in_rect(mut bin: BinaryImage, rect: Rect) {
+    paint_rect(mut bin, rect, false)
+}
+
+/// Sets every pixel inside `rect` (clipped to the image) to foreground (matching `pixSetInRect`).
+pub fn BinaryImage.fill_in_rect(mut bin: BinaryImage, rect: Rect) {
+    paint_rect(mut bin, rect, true)
+}
+
+/// `a | b`, aligned at the top-left corner. Like `pixOr`, the result has the size of `a`.
+pub fn BinaryImage.bit_or(a: BinaryImage, b: BinaryImage) -> BinaryImage {
+    combined(a, b, .DstOrSrc)
+}
+
+/// `a & b`, aligned at the top-left corner. Like `pixAnd`, the result has the size of `a`,
+/// and pixels of `a` beyond the edges of `b` are kept.
+pub fn BinaryImage.bit_and(a: BinaryImage, b: BinaryImage) -> BinaryImage {
+    combined(a, b, .DstAndSrc)
+}
+
+/// `a ^ b`, aligned at the top-left corner. Like `pixXor`, the result has the size of `a`.
+pub fn BinaryImage.bit_xor(a: BinaryImage, b: BinaryImage) -> BinaryImage {
+    combined(a, b, .DstXorSrc)
+}
+
+/// `a & ~b`, aligned at the top-left corner. Like `pixSubtract`, the result has the size of `a`.
+pub fn BinaryImage.bit_subtract(a: BinaryImage, b: BinaryImage) -> BinaryImage {
+    combined(a, b, .DstAndNotSrc)
+}
+
+/// Whether the image has no foreground pixels (matching `pixZero`).
+pub fn BinaryImage.is_zero(bin: BinaryImage) -> bool {
+    for word in bin.words {
+        if word != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Counts foreground pixels (matching `pixCountPixels`).
+pub fn BinaryImage.count_pixels(bin: BinaryImage) -> u64 {
+    let total: u64 = 0
+    for word in bin.words {
+        total += word.popcount().to_u64()
+    }
+    total
+}
+
+/// Counts foreground pixels in row `y` (matching `pixCountPixelsInRow`).
+pub fn BinaryImage.count_pixels_in_row(bin: BinaryImage, y: u32) -> u64
+    requires y < bin.height
+{
+    let start = y.to_u64() * bin.wpl.to_u64()
+    let total: u64 = 0
+    for i in start..start + bin.wpl.to_u64() {
+        total += bin.words[i].popcount().to_u64()
+    }
+    total
+}
+
+/// The tightest box around the foreground inside `rect`, or `.None` if that area is empty
+/// (matching `pixClipBoxToForeground`).
+pub fn BinaryImage.clip_box_to_foreground(bin: BinaryImage, rect: Rect) -> Option<Rect> {
+    let .Some(area) = clip_rect(rect, bin.width, bin.height) else { return .None }
+    let first_word = area.x0 / 32
+    let last_word = (area.x1 - 1) / 32
+    let left = area.x1
+    let right = area.x0
+    let top = area.y1
+    let bottom = area.y0
+    for y in area.y0..area.y1 {
+        let row = y * bin.wpl.to_u64()
+        for i in first_word..last_word + 1 {
+            let word = bin.words[row + i] & span_mask(i, area.x0, area.x1)
+            if word != 0 {
+                left = std.num.min(left, i * 32 + word.leading_zeros().to_u64())
+                right = std.num.max(right, i * 32 + 31 - word.trailing_zeros().to_u64())
+                top = std.num.min(top, y)
+                bottom = y
+            }
+        }
+    }
+    if top == area.y1 {
+        return .None
+    }
+    .Some(Rect {
+        x: left.to_i32(),
+        y: top.to_i32(),
+        width: (right - left + 1).to_i32(),
+        height: (bottom - top + 1).to_i32(),
+    })
+}
+
+/// Copies out `rect`, clamped to the image (matching `pixClipRectangle`).
+/// Fails `.EmptyImage` if they do not overlap.
+pub fn BinaryImage.clipped(bin: BinaryImage, rect: Rect) -> BinaryImage fails { Error } {
+    let .Some(area) = clip_rect(rect, bin.width, bin.height) else { fail .EmptyImage }
+    copy_area(bin, area)
+}
+
+/// Combines the `dw x dh` block of `src` at `(sx, sy)` into `dst` at `(dx, dy)` (matching
+/// `pixRasterop`). The block is first clipped to both images; `.Clear` and `.Set` ignore `src`
+/// and clip only to `dst`.
+pub fn BinaryImage.rasterop(
+    mut dst: BinaryImage,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+    op: RasterOp,
+    src: BinaryImage,
+    sx: i32,
+    sy: i32,
+) {
+    if op is .Clear | .Set {
+        paint_rect(mut dst, Rect { x: dx, y: dy, width: dw, height: dh }, op == .Set)
+        return
+    }
+    let .Some(cols) = clip_span(dx, sx, dw, dst.width, src.width) else { return }
+    let .Some(rows) = clip_span(dy, sy, dh, dst.height, src.height) else { return }
+
+    // Every destination word takes 32 source bits starting `shift` bits into source word
+    // `word index + skip`; both are the same for the whole block.
+    let offset = cols.src.to_i64() - cols.dst.to_i64()
+    let skip = offset >> 5
+    let shift = (offset & 31).to_u32()
+    let first_word = cols.dst / 32
+    let last_word = (cols.dst + cols.len - 1) / 32
+    for r in 0..rows.len {
+        let dst_row = (rows.dst + r) * dst.wpl.to_u64()
+        let src_row = (rows.src + r) * src.wpl.to_u64()
+        for i in first_word..last_word + 1 {
+            let bits = shifted_word(src.words, src_row, src.wpl, i.to_i64() + skip, shift)
+            let old = dst.words[dst_row + i]
+            let mask = span_mask(i, cols.dst, cols.dst + cols.len)
+            dst.words[dst_row + i] = (old & ~mask) | (raster_word(op, old, bits) & mask)
+        }
+    }
+}
+
+/// Rotates clockwise by `quads * 90` degrees (`quads % 4`, matching `pixRotateOrth`).
+pub fn BinaryImage.rotated_orth(bin: BinaryImage, quads: u32) -> BinaryImage {
+    let q = quads % 4
+    if q == 0 {
+        return bin.clone()
+    }
+    if q == 2 {
+        return rotated_half_turn(bin)
+    }
+    let out = blank_binary(bin.height, bin.width)
+    let src_wpl = bin.wpl.to_u64()
+    let dst_wpl = out.wpl.to_u64()
+    for y in 0..bin.height.to_u64() {
+        let dx = if q == 1 { bin.height.to_u64() - 1 - y } else { y }
+        let dst_bit = 0x8000_0000u32 >> (dx & 31).to_u32()
+        for i in 0..src_wpl {
+            let word = bin.words[y * src_wpl + i]
+            while word != 0 {
+                let lead = word.leading_zeros()
+                word = word & ~(0x8000_0000u32 >> lead)
+                let x = i * 32 + lead.to_u64()
+                let dy = if q == 1 { x } else { bin.width.to_u64() - 1 - x }
+                let at = dy * dst_wpl + dx / 32
+                out.words[at] = out.words[at] | dst_bit
+            }
+        }
+    }
+    out
+}
+
+/// Enlarges by replicating every pixel into a `factor x factor` block (matching `pixExpandReplicate`).
+/// Fails `.InvalidScale` for a zero factor and `.InvalidDimensions` if the result is too large.
+pub fn BinaryImage.expand_replicate(bin: BinaryImage, factor: u32) -> BinaryImage fails { Error } {
+    if factor == 0 {
+        fail .InvalidScale
+    }
+    check_dimensions(bin.width.to_u64() * factor.to_u64(), bin.height.to_u64() * factor.to_u64())?
+    expanded(bin, factor)
+}
+
+/// Halves both dimensions; an output pixel is foreground when at least `level` (`1..=4`) of its
+/// 2x2 source block is (matching `pixReduceRankBinary2`). An odd last row or column is dropped.
+/// Fails `.InvalidScale` for a bad level and `.InvalidDimensions` below 2x2 pixels.
+pub fn BinaryImage.reduce_rank_binary_2(bin: BinaryImage, level: u32) -> BinaryImage fails { Error } {
+    if level < 1 || level > 4 {
+        fail .InvalidScale
+    }
+    if bin.width < 2 || bin.height < 2 {
+        fail .InvalidDimensions { width: bin.width, height: bin.height }
+    }
+    halved(bin, level)
+}
+
+/// Applies up to four 2x rank reductions, stopping at the first zero level (matching
+/// `pixReduceRankBinaryCascade`). A zero `l1` returns a copy.
+pub fn BinaryImage.reduce_rank_binary_cascade(
+    bin: BinaryImage,
+    l1: u32,
+    l2: u32,
+    l3: u32,
+    l4: u32,
+) -> BinaryImage fails { Error } {
+    if l1 > 4 || l2 > 4 || l3 > 4 || l4 > 4 {
+        fail .InvalidScale
+    }
+    let out = bin.clone()
+    for level in [l1, l2, l3, l4] {
+        if level == 0 {
+            break
+        }
+        out = out.reduce_rank_binary_2(level)?
+    }
+    out
+}
+
+/// Half-open pixel rectangle that is known to lie inside an image.
+@derive(Copy)
+priv struct Area {
+    pub x0: u64
+    pub y0: u64
+    pub x1: u64
+    pub y1: u64
+}
+
+/// One axis of a clipped rasterop: `len` pixels copied from `src..` to `dst..`.
+@derive(Copy)
+priv struct Span {
+    pub dst: u64
+    pub src: u64
+    pub len: u64
+}
+
+/// Half-open run `start..end` of foreground pixels in one row.
+@derive(Copy)
+priv struct Run {
+    pub start: u64
+    pub end: u64
+}
+
+/// Creates an all-background image. Callers guarantee dimensions accepted by `check_dimensions`.
+priv fn blank_binary(width: u32, height: u32) -> BinaryImage {
+    let wpl = (width.to_u64() + 31) / 32
+    let words: Vec<u32> = Vec.filled(wpl * height.to_u64(), 0u32)
+    BinaryImage { width, height, wpl: wpl.to_u32(), words: move words }
+}
+
+/// Rejects empty images and sizes whose coordinates would not fit in a `Rect`.
+priv fn check_dimensions(width: u64, height: u64) -> () fails { Error } {
+    if width == 0 || height == 0 {
+        fail .EmptyImage
+    }
+    if width > std.i32.MAX.to_u64() || height > std.i32.MAX.to_u64() {
+        fail .InvalidDimensions {
+            width: std.num.min(width, std.u32.MAX.to_u64()).to_u32(),
+            height: std.num.min(height, std.u32.MAX.to_u64()).to_u32(),
+        }
+    }
+}
+
+/// Packs `gray < limit` into a binary image. `limit` may be 256, which makes every pixel foreground.
+priv fn binary_below(gray: GrayImage, limit: u32) -> BinaryImage {
+    let out = blank_binary(gray.width, gray.height)
+    let wpl = out.wpl.to_u64()
+    for y in 0..gray.height {
+        let row = gray.row(y)
+        let dst_row = y.to_u64() * wpl
+        for x in 0..row.len() {
+            if row[x].to_u32() < limit {
+                set_bit(mut out.words, dst_row, x)
+            }
+        }
+    }
+    out
+}
+
+/// Bits of word `index` that fall inside pixel columns `x0..x1`.
+@inline
+priv fn span_mask(index: u64, x0: u64, x1: u64) -> u32 {
+    let start = index * 32
+    let mask = std.u32.MAX
+    if x0 > start {
+        mask = mask >> (x0 - start).to_u32()
+    }
+    if x1 < start + 32 {
+        mask = mask & (std.u32.MAX << (start + 32 - x1).to_u32())
+    }
+    mask
+}
+
+@inline
+priv fn bit_at(words: Vec<u32>, row: u64, x: u64) -> bool {
+    (words[row + x / 32] >> (31 - (x & 31)).to_u32()) & 1 != 0
+}
+
+@inline
+priv fn set_bit(mut words: Vec<u32>, row: u64, x: u64) {
+    let at = row + x / 32
+    words[at] = words[at] | (0x8000_0000u32 >> (x & 31).to_u32())
+}
+
+/// Sets pixel columns `run` of the row starting at word `row`.
+priv fn set_run(mut words: Vec<u32>, row: u64, run: Run) {
+    for i in run.start / 32..(run.end - 1) / 32 + 1 {
+        words[row + i] = words[row + i] | span_mask(i, run.start, run.end)
+    }
+}
+
+/// Finds the first run of foreground pixels at or after column `from` in the row at word `row`.
+priv fn next_run(words: Vec<u32>, row: u64, width: u64, from: u64) -> Option<Run> {
+    if from >= width {
+        return .None
+    }
+    let wpl = (width + 31) / 32
+    let i = from / 32
+    let word = words[row + i] & (std.u32.MAX >> (from & 31).to_u32())
+    while word == 0 {
+        i += 1
+        if i == wpl {
+            return .None
+        }
+        word = words[row + i]
+    }
+    let start = i * 32 + word.leading_zeros().to_u64()
+    // The same search on inverted words finds the end; padding is zero, so it stops there at most.
+    let gap = ~words[row + i] & (std.u32.MAX >> (start & 31).to_u32())
+    while gap == 0 {
+        i += 1
+        if i == wpl {
+            return .Some(Run { start, end: width })
+        }
+        gap = ~words[row + i]
+    }
+    .Some(Run { start, end: i * 32 + gap.leading_zeros().to_u64() })
+}
+
+/// Zeroes the bits to the right of the last column.
+priv fn clear_padding(mut bin: BinaryImage) {
+    if bin.width % 32 == 0 {
+        return
+    }
+    let wpl = bin.wpl.to_u64()
+    let mask = span_mask(wpl - 1, 0, bin.width.to_u64())
+    for y in 0..bin.height.to_u64() {
+        let last = y * wpl + wpl - 1
+        bin.words[last] = bin.words[last] & mask
+    }
+}
+
+/// Intersects `rect` with a `width x height` image.
+priv fn clip_rect(rect: Rect, width: u32, height: u32) -> Option<Area> {
+    let x0 = std.num.max(rect.x.to_i64(), 0)
+    let y0 = std.num.max(rect.y.to_i64(), 0)
+    let x1 = std.num.min(rect.x.to_i64() + rect.width.to_i64(), width.to_i64())
+    let y1 = std.num.min(rect.y.to_i64() + rect.height.to_i64(), height.to_i64())
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some(Area { x0: x0.to_u64(), y0: y0.to_u64(), x1: x1.to_u64(), y1: y1.to_u64() })
+}
+
+/// Clips one axis of a two-image rasterop to both images.
+priv fn clip_span(dst: i32, src: i32, len: i32, dst_len: u32, src_len: u32) -> Option<Span> {
+    let lead = std.num.max(0, std.num.max(-dst.to_i64(), -src.to_i64()))
+    let d = dst.to_i64() + lead
+    let s = src.to_i64() + lead
+    let room = std.num.min(dst_len.to_i64() - d, src_len.to_i64() - s)
+    let n = std.num.min(len.to_i64() - lead, room)
+    if n <= 0 {
+        return .None
+    }
+    .Some(Span { dst: d.to_u64(), src: s.to_u64(), len: n.to_u64() })
+}
+
+priv fn paint_rect(mut bin: BinaryImage, rect: Rect, on: bool) {
+    let .Some(area) = clip_rect(rect, bin.width, bin.height) else { return }
+    for y in area.y0..area.y1 {
+        let row = y * bin.wpl.to_u64()
+        for i in area.x0 / 32..(area.x1 - 1) / 32 + 1 {
+            let mask = span_mask(i, area.x0, area.x1)
+            let old = bin.words[row + i]
+            bin.words[row + i] = if on { old | mask } else { old & ~mask }
+        }
+    }
+}
+
+priv fn combined(a: BinaryImage, b: BinaryImage, op: RasterOp) -> BinaryImage {
+    let out = a.clone()
+    out.rasterop(0, 0, a.width.to_i32(), a.height.to_i32(), op, b, 0, 0)
+    out
+}
+
+priv fn copy_area(bin: BinaryImage, area: Area) -> BinaryImage {
+    let width = area.x1 - area.x0
+    let height = area.y1 - area.y0
+    let out = blank_binary(width.to_u32(), height.to_u32())
+    out.rasterop(
+        0,
+        0,
+        width.to_i32(),
+        height.to_i32(),
+        .Src,
+        bin,
+        area.x0.to_i32(),
+        area.y0.to_i32(),
+    )
+    out
+}
+
+/// Reads 32 bits starting `shift` bits into word `index` of a row; bits outside the row are zero.
+@inline
+priv fn shifted_word(words: Vec<u32>, row: u64, wpl: u32, index: i64, shift: u32) -> u32 {
+    let hi = word_or_zero(words, row, wpl, index)
+    if shift == 0 {
+        return hi
+    }
+    (hi << shift) | (word_or_zero(words, row, wpl, index + 1) >> (32 - shift))
+}
+
+@inline
+priv fn word_or_zero(words: Vec<u32>, row: u64, wpl: u32, index: i64) -> u32 {
+    if index < 0 || index >= wpl.to_i64() {
+        0
+    } else {
+        words[row + index.to_u64()]
+    }
+}
+
+@inline
+priv fn raster_word(op: RasterOp, dst: u32, src: u32) -> u32 {
+    match op {
+        .Src => src,
+        .NotSrc => ~src,
+        .DstOrSrc => dst | src,
+        .DstAndSrc => dst & src,
+        .DstXorSrc => dst ^ src,
+        .DstAndNotSrc => dst & ~src,
+        .Clear => 0,
+        .Set => std.u32.MAX,
+    }
+}
+
+priv fn rotated_half_turn(bin: BinaryImage) -> BinaryImage {
+    let out = blank_binary(bin.width, bin.height)
+    let wpl = bin.wpl.to_u64()
+    // Reversing a row's words and bits leaves its padding on the left; shift that back out.
+    let padding = (wpl * 32 - bin.width.to_u64()).to_u32()
+    for y in 0..bin.height.to_u64() {
+        let src_row = (bin.height.to_u64() - 1 - y) * wpl
+        for i in 0..wpl {
+            let word = bin.words[src_row + wpl - 1 - i].reverse_bits() << padding
+            if padding > 0 && i + 1 < wpl {
+                word = word | (bin.words[src_row + wpl - 2 - i].reverse_bits() >> (32 - padding))
+            }
+            out.words[y * wpl + i] = word
+        }
+    }
+    out
+}
+
+/// Replicates pixels; callers guarantee that the result has valid dimensions.
+priv fn expanded(bin: BinaryImage, factor: u32) -> BinaryImage {
+    let out = blank_binary(bin.width * factor, bin.height * factor)
+    let f = factor.to_u64()
+    let wpl = out.wpl.to_u64()
+    for y in 0..bin.height.to_u64() {
+        let src_row = y * bin.wpl.to_u64()
+        let dst_row = y * f * wpl
+        let from: u64 = 0
+        while next_run(bin.words, src_row, bin.width.to_u64(), from) is .Some(run) {
+            set_run(mut out.words, dst_row, Run { start: run.start * f, end: run.end * f })
+            from = run.end
+        }
+        for copy in 1..f {
+            out.words.copy_within(dst_row + copy * wpl, dst_row, wpl)
+        }
+    }
+    out
+}
+
+/// One 2x rank reduction; callers guarantee at least 2x2 pixels and a level in `1..=4`.
+priv fn halved(bin: BinaryImage, level: u32) -> BinaryImage {
+    let out = blank_binary(bin.width / 2, bin.height / 2)
+    let src_wpl = bin.wpl.to_u64()
+    let dst_wpl = out.wpl.to_u64()
+    for y in 0..out.height.to_u64() {
+        let upper = 2 * y * src_wpl
+        let lower = upper + src_wpl
+        for i in 0..dst_wpl {
+            let left = rank_pairs(bin.words[upper + 2 * i], bin.words[lower + 2 * i], level)
+            let right = if 2 * i + 1 < src_wpl {
+                rank_pairs(bin.words[upper + 2 * i + 1], bin.words[lower + 2 * i + 1], level)
+            } else {
+                0
+            }
+            out.words[y * dst_wpl + i] = (left << 16) | right
+        }
+    }
+    clear_padding(mut out)
+    out
+}
+
+/// Tests the sixteen 2x2 blocks held in two stacked words; block 0 lands in bit 15 of the result.
+@inline
+priv fn rank_pairs(upper: u32, lower: u32, level: u32) -> u32 {
+    let both = upper & lower
+    let either = upper | lower
+    // The even bit of each pair now says what holds for the pair's two columns.
+    let full_column = both | (both << 1)
+    let two_columns = either & (either << 1)
+    let hits = match level {
+        1 => either | (either << 1),
+        2 => full_column | two_columns,
+        3 => full_column & two_columns,
+        _ => both & (both << 1),
+    }
+    // Squeeze the 16 pair bits together.
+    let x = (hits >> 1) & 0x5555_5555
+    x = (x | (x >> 1)) & 0x3333_3333
+    x = (x | (x >> 2)) & 0x0f0f_0f0f
+    x = (x | (x >> 4)) & 0x00ff_00ff
+    (x | (x >> 8)) & 0x0000_ffff
+}

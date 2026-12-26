@@ -1,0 +1,289 @@
+namespace tess.img
+
+/// Result of a skew search.
+@derive(Copy, Eq, Show)
+pub struct SkewResult {
+    /// Clockwise rotation in degrees that levels the text lines. Pass it to `rotate_gray` or
+    /// `rotate_binary` as is.
+    pub angle_deg: f32
+    /// Best alignment score divided by the worst one near it, or `0` if the angle is not
+    /// trustworthy. Leptonica deskews from 3 up.
+    pub confidence: f32
+}
+
+// Leptonica's defaults for `pixFindSkew` and `pixDeskew`.
+priv const SWEEP_RANGE_DEG: f32 = 7.0
+priv const SWEEP_STEP_DEG: f32 = 1.0
+priv const SEARCH_MIN_STEP_DEG: f32 = 0.01
+priv const MIN_VALID_SCORE: f32 = 10000.0
+priv const MIN_SCORE_FACTOR: f32 = 0.000002
+priv const MIN_DESKEW_DEG: f32 = 0.1
+priv const MIN_DESKEW_CONFIDENCE: f32 = 3.0
+
+/// Radians below which a rotation is skipped, about 0.06 degrees.
+priv const MIN_ROTATION: f32 = 0.001
+/// Radians above which binary images rotate by sampling instead of shearing, about 3 degrees.
+priv const MAX_SHEAR_ROTATION: f32 = 0.06
+
+/// Measures the skew of text lines within 7 degrees of level (matching `pixFindSkew`).
+///
+/// An angle's score is the summed squared difference between the pixel counts of neighboring rows
+/// after shearing by it, which peaks when text lines run along rows. A sweep in 1-degree steps at
+/// 4x reduction finds the peak, and an interval-halving search at 2x reduction refines it to
+/// about 0.02 degrees. Returns zero angle and confidence for images that are blank, too small to
+/// reduce, or best aligned at the end of the sweep.
+pub fn find_skew(bin: BinaryImage) -> SkewResult {
+    let none = SkewResult { angle_deg: 0.0f32, confidence: 0.0f32 }
+    if bin.width < 4 || bin.height < 4 {
+        return none
+    }
+    let half = halved(bin, 1)
+    if half.is_zero() {
+        return none
+    }
+    let quarter = halved(half, 1)
+
+    let steps = (2.0f32 * SWEEP_RANGE_DEG / SWEEP_STEP_DEG).to_u32()
+    let best_step: u32 = 0
+    let best_score = -1.0f32
+    for i in 0..steps + 1 {
+        let score = alignment_score(quarter, i.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG)
+        if score > best_score {
+            best_score = score
+            best_step = i
+        }
+    }
+    if best_step == 0 || best_step == steps {
+        return none
+    }
+
+    let center = best_step.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG
+    let peak = alignment_score(half, center)
+    let worst = std.num.min(peak, alignment_score(half, center - SWEEP_STEP_DEG))
+    worst = std.num.min(worst, alignment_score(half, center + SWEEP_STEP_DEG))
+    let step = 0.5f32 * SWEEP_STEP_DEG
+    while step >= SEARCH_MIN_STEP_DEG {
+        let left = alignment_score(half, center - step)
+        let right = alignment_score(half, center + step)
+        worst = std.num.min(worst, std.num.min(left, right))
+        // Recenter on the best of the three angles; on a tie the leftmost wins.
+        if left >= peak && left >= right {
+            peak = left
+            center -= step
+        } else if right > peak {
+            peak = right
+            center += step
+        }
+        step = 0.5f32 * step
+    }
+
+    // A tiny minimum comes from nearly solid images and says nothing about text.
+    let width = half.width.to_f32()
+    let floor = MIN_SCORE_FACTOR * width * width * half.height.to_f32()
+    let near_end = center > SWEEP_RANGE_DEG - SWEEP_STEP_DEG || center < SWEEP_STEP_DEG - SWEEP_RANGE_DEG
+    let confidence = if worst > floor && !near_end && peak >= MIN_VALID_SCORE {
+        peak / worst
+    } else {
+        0.0f32
+    }
+    SkewResult { angle_deg: center, confidence }
+}
+
+/// Rotates clockwise by `angle_deg` around the image center, keeping the size and painting
+/// uncovered pixels with `fill` (matching `pixRotateAMGray`: bilinear at 1/16-pixel precision).
+/// Angles under about 0.06 degrees return a copy.
+pub fn rotate_gray(img: GrayImage, angle_deg: f32, fill: u8) -> GrayImage {
+    let angle = to_radians(angle_deg)
+    if angle.abs() < MIN_ROTATION {
+        return img.clone()
+    }
+    let width = img.width.to_u64()
+    let center_x = (img.width / 2).to_i64()
+    let center_y = (img.height / 2).to_i64()
+    let sin16 = (16.0f64 * angle.to_f64().sin()).to_f32()
+    let cos16 = (16.0f64 * angle.to_f64().cos()).to_f32()
+    let pixels: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for y in 0..img.height.to_i64() {
+        let down = (y - center_y).to_f32()
+        for x in 0..img.width.to_i64() {
+            let across = (x - center_x).to_f32()
+            // Source position relative to the center, in sixteenths of a pixel.
+            let sub_x = (across * cos16 + down * sin16).to_i64()
+            let sub_y = (down * cos16 - across * sin16).to_i64()
+            let src_x = center_x + (sub_x >> 4)
+            let src_y = center_y + (sub_y >> 4)
+            if src_x < 0 || src_y < 0 || src_x + 2 > img.width.to_i64() || src_y + 2 > img.height.to_i64() {
+                pixels.push(fill)
+                continue
+            }
+            let fx = (sub_x & 15).to_u32()
+            let fy = (sub_y & 15).to_u32()
+            let at = src_y.to_u64() * width + src_x.to_u64()
+            let top = (16 - fx) * img.pixels[at].to_u32() + fx * img.pixels[at + 1].to_u32()
+            let bottom = (16 - fx) * img.pixels[at + width].to_u32() + fx * img.pixels[at + width + 1].to_u32()
+            pixels.push((((16 - fy) * top + fy * bottom + 128) / 256).to_u8())
+        }
+    }
+    GrayImage { width: img.width, height: img.height, pixels: move pixels }
+}
+
+/// Rotates clockwise by `angle_deg` around the image center, keeping the size and bringing in
+/// background (matching `pixRotate` for 1-bpp images). Angles up to about 3 degrees shear rows,
+/// then columns; larger ones take the nearest source pixel. Angles under about 0.06 degrees
+/// return a copy.
+pub fn rotate_binary(bin: BinaryImage, angle_deg: f32) -> BinaryImage {
+    let angle = to_radians(angle_deg)
+    if angle.abs() < MIN_ROTATION {
+        return bin.clone()
+    }
+    if angle.abs() > MAX_SHEAR_ROTATION {
+        return rotate_by_sampling(bin, angle)
+    }
+    let width = bin.width.to_i32()
+    let height = bin.height.to_i32()
+    let rows_sheared = blank_binary(bin.width, bin.height)
+    for band in shear_bands(bin.height, bin.height / 2, angle) {
+        let y = band.start.to_i32()
+        rows_sheared.rasterop(-band.shift, y, width, band.len.to_i32(), .Src, bin, 0, y)
+    }
+    let out = blank_binary(bin.width, bin.height)
+    for band in shear_bands(bin.width, bin.width / 2, angle) {
+        let x = band.start.to_i32()
+        out.rasterop(x, band.shift, band.len.to_i32(), height, .Src, rows_sheared, x, 0)
+    }
+    out
+}
+
+/// Levels the text lines of a binary page (matching `pixDeskew`). Pages skewed by less than 0.1
+/// degree or measured with a confidence under 3 are returned unrotated.
+pub fn deskew_binary(bin: BinaryImage) -> (BinaryImage, SkewResult) {
+    let skew = find_skew(bin)
+    let level = if needs_deskew(skew) { rotate_binary(bin, skew.angle_deg) } else { bin.clone() }
+    (level, skew)
+}
+
+/// Levels a grayscale page by the skew of `bin`, its binarized version, bringing in white. The
+/// same limits as for `deskew_binary` apply.
+pub fn deskew_gray(img: GrayImage, bin: BinaryImage) -> (GrayImage, SkewResult) {
+    let skew = find_skew(bin)
+    let level = if needs_deskew(skew) { rotate_gray(img, skew.angle_deg, 255u8) } else { img.clone() }
+    (level, skew)
+}
+
+/// Rows or columns `start..start + len` that a shear moves together by `shift` pixels.
+@derive(Copy)
+priv struct ShearBand {
+    pub start: u64
+    pub len: u64
+    pub shift: i32
+}
+
+priv fn needs_deskew(skew: SkewResult) -> bool {
+    skew.angle_deg.abs() >= MIN_DESKEW_DEG && skew.confidence >= MIN_DESKEW_CONFIDENCE
+}
+
+priv fn to_radians(degrees: f32) -> f32 {
+    3.1415926535f32 / 180.0f32 * degrees
+}
+
+/// Splits an axis of `len` pixels into the bands of a shear by `angle` around `pivot`, following
+/// Leptonica's `pixVShear` and `pixHShear`. Shifts grow away from the pivot in proportion to
+/// `tan(angle)`.
+priv fn shear_bands(len: u32, pivot: u32, angle: f32) -> Vec<ShearBand> {
+    let tangent = angle.to_f64().tan().to_f32()
+    if tangent == 0.0f32 {
+        return [ShearBand { start: 0, len: len.to_u64(), shift: 0 }]
+    }
+    let end = len.to_i64()
+    let origin = pivot.to_i64()
+    let sign: i64 = if angle < 0.0f32 { -1 } else { 1 }
+    // Pixels per unit of shift.
+    let run = (1.0f64 / tangent.to_f64()).abs().to_f32().to_f64()
+    let half = (run / 2.0).to_i64()
+    let bands: Vec<ShearBand> = []
+    push_band(mut bands, origin - half, origin + half, end, 0)
+    let at = origin + half
+    let shift: i64 = 1
+    while at < end {
+        let next = origin + (run * (shift.to_f64() + 0.5) + 0.5).to_i64()
+        push_band(mut bands, at, next, end, sign * shift)
+        at = next
+        shift += 1
+    }
+    at = origin - half
+    shift = -1
+    while at > 0 {
+        let next = origin + (run * (shift.to_f64() - 0.5) + 0.5).to_i64()
+        push_band(mut bands, next, at, end, sign * shift)
+        at = next
+        shift -= 1
+    }
+    bands
+}
+
+/// Adds the part of `start..end` inside `0..len`, if any.
+priv fn push_band(mut bands: Vec<ShearBand>, start: i64, end: i64, len: i64, shift: i64) {
+    let from = std.num.max(start, 0)
+    let to = std.num.min(end, len)
+    if to > from {
+        bands.push(ShearBand { start: from.to_u64(), len: (to - from).to_u64(), shift: shift.to_i32() })
+    }
+}
+
+/// Scores how well text runs along rows once columns are sheared by `angle_deg` around the left
+/// edge (`pixVShearCorner`, then `pixFindDifferentialSquareSum`). Counts the sheared rows
+/// directly instead of building the sheared image.
+priv fn alignment_score(bin: BinaryImage, angle_deg: f32) -> f32 {
+    let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_u64()
+    let counts: Vec<u32> = Vec.filled(height, 0u32)
+    for band in shear_bands(bin.width, 0, to_radians(angle_deg)) {
+        let first_word = band.start / 32
+        let last_word = (band.start + band.len - 1) / 32
+        // Source row `y` lands on row `y + shift`; rows pushed off either end are lost.
+        let first_row = std.num.max(-band.shift.to_i64(), 0)
+        let end_row = std.num.min(height.to_i64(), height.to_i64() - band.shift.to_i64())
+        for i in first_word..last_word + 1 {
+            let mask = span_mask(i, band.start, band.start + band.len)
+            for y in first_row..end_row {
+                let bits = (bin.words[y.to_u64() * wpl + i] & mask).popcount()
+                let row = (y + band.shift.to_i64()).to_u64()
+                counts[row] = counts[row] + bits
+            }
+        }
+    }
+    // Skip rows at the top and bottom, where a mostly black page would add a false signal.
+    let skip = std.num.min(height / 10, (0.05f64 * bin.width.to_f64()).to_u64())
+    let margin = std.num.max(skip / 2, 1)
+    let score = 0.0f32
+    for y in margin..std.num.max(height, 2 * margin) - margin {
+        let step = counts[y].to_f32() - counts[y - 1].to_f32()
+        score += step * step
+    }
+    score
+}
+
+/// Leptonica's `pixRotateBySampling`, bringing in background.
+priv fn rotate_by_sampling(bin: BinaryImage, angle: f32) -> BinaryImage {
+    let out = blank_binary(bin.width, bin.height)
+    let center_x = (bin.width / 2).to_i64()
+    let center_y = (bin.height / 2).to_i64()
+    let sin = angle.to_f64().sin().to_f32()
+    let cos = angle.to_f64().cos().to_f32()
+    let wpl = bin.wpl.to_u64()
+    for y in 0..bin.height.to_i64() {
+        let down = (y - center_y).to_f32()
+        for x in 0..bin.width.to_i64() {
+            let across = (x - center_x).to_f32()
+            let src_x = center_x + (across * cos + down * sin).to_i64()
+            let src_y = center_y + (down * cos - across * sin).to_i64()
+            if src_x < 0 || src_y < 0 || src_x >= bin.width.to_i64() || src_y >= bin.height.to_i64() {
+                continue
+            }
+            if bit_at(bin.words, src_y.to_u64() * wpl, src_x.to_u64()) {
+                set_bit(mut out.words, y.to_u64() * wpl, x.to_u64())
+            }
+        }
+    }
+    out
+}

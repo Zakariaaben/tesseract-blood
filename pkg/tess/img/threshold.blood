@@ -1,0 +1,485 @@
+namespace tess.img
+
+/// Which side of an Otsu threshold holds the ink, Tesseract's `hi_value`.
+@derive(Copy, Eq, Show)
+pub enum InkSide {
+    /// Pixels at or below the threshold are ink: dark on light, `hi_value == 1`.
+    Dark
+    /// Pixels above the threshold are ink: light on dark, `hi_value == 0`.
+    Light
+    /// The channel does not separate ink from paper, `hi_value == -1`.
+    Unclear
+}
+
+/// One channel's Otsu split, matching the outputs of Tesseract's `OtsuThreshold`.
+@derive(Copy, Eq, Show)
+pub struct OtsuThreshold {
+    /// Highest value of the dark class, or `-1` if every pixel has the same value.
+    pub threshold: i32
+    pub ink: InkSide
+}
+
+/// Computes Tesseract's Otsu threshold for a whole grayscale image (`OtsuThreshold` in
+/// `otsuthr.cpp`). Clip the image first to threshold a rectangle. The result is never `.Unclear`.
+pub fn otsu_threshold(gray: GrayImage) -> OtsuThreshold {
+    otsu_channels(gray.pixels, 1)[0]
+}
+
+/// Binarizes with Tesseract's default global Otsu method. Light text on a dark page comes out as
+/// foreground too, and a uniform image as all background.
+pub fn binarize_otsu(gray: GrayImage) -> BinaryImage {
+    let split = otsu_threshold(gray)
+    let below = binary_below(gray, (split.threshold + 1).to_u32())
+    if split.ink == .Light {
+        below.invert_in_place()
+    }
+    below
+}
+
+/// Binarizes a color image like Tesseract, which thresholds each channel on its own instead of
+/// converting to gray: a pixel is foreground if any usable channel says so.
+pub fn binarize_otsu_rgb(img: RgbImage) -> BinaryImage {
+    let splits = otsu_channels(img.pixels, 3)
+    let out = blank_binary(img.width, img.height)
+    let width = img.width.to_u64()
+    for y in 0..img.height.to_u64() {
+        let dst_row = y * out.wpl.to_u64()
+        for x in 0..width {
+            let base = (y * width + x) * 3
+            for c in 0..3u64 {
+                let above = img.pixels[base + c].to_i32() > splits[c].threshold
+                let is_ink = match splits[c].ink {
+                    .Dark => !above,
+                    .Light => above,
+                    .Unclear => false,
+                }
+                if is_ink {
+                    set_bit(mut out.words, dst_row, x)
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Binarizes with one Otsu threshold per tile, matching `pixOtsuAdaptiveThreshold` (Tesseract's
+/// `LeptonicaOtsu` method).
+///
+/// Tiles are about `tile_width x tile_height` pixels, each at least 16. The grid of thresholds is
+/// smoothed with a `(2 * smooth_x + 1) x (2 * smooth_y + 1)` box; 0 turns that off. Among splits
+/// scoring within `score_fraction` of a tile's best, the emptiest histogram bin wins.
+/// Fails `.InvalidDimensions` for tiles that are too small.
+pub fn binarize_otsu_tiled(
+    gray: GrayImage,
+    tile_width: u32,
+    tile_height: u32,
+    smooth_x: u32,
+    smooth_y: u32,
+    score_fraction: f32,
+) -> BinaryImage fails { Error } {
+    if tile_width < 16 || tile_height < 16 {
+        fail .InvalidDimensions { width: tile_width, height: tile_height }
+    }
+    let cols = Tiling.new(gray.width, gray.width / tile_width, 1)
+    let rows = Tiling.new(gray.height, gray.height / tile_height, 1)
+    let limits: Vec<u8> = Vec.with_capacity(cols.count * rows.count)
+    for i in 0..rows.count {
+        for j in 0..cols.count {
+            let counts: Vec<u64> = Vec.filled(256, 0u64)
+            for y in rows.start(i)..rows.end(i) {
+                let row = gray.row(y.to_u32())
+                count_values(mut counts, row[cols.start(j)..cols.end(j)], 0, 1)
+            }
+            limits.push(split_histogram(counts, score_fraction))
+        }
+    }
+    let raw = GrayImage { width: cols.count.to_u32(), height: rows.count.to_u32(), pixels: move limits }
+    let grid = blockconv(
+        raw,
+        std.num.min(smooth_x, (raw.width - 1) / 2),
+        std.num.min(smooth_y, (raw.height - 1) / 2),
+    )
+
+    let out = blank_binary(gray.width, gray.height)
+    for i in 0..rows.count {
+        for y in rows.start(i)..rows.end(i) {
+            let row = gray.row(y.to_u32())
+            let dst_row = y * out.wpl.to_u64()
+            for j in 0..cols.count {
+                let limit = grid.pixel(j.to_u32(), i.to_u32())
+                for x in cols.start(j)..cols.end(j) {
+                    if row[x] < limit {
+                        set_bit(mut out.words, dst_row, x)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sauvola adaptive binarization, matching `pixSauvolaBinarizeTiled`.
+///
+/// A pixel is foreground when it is below `mean * (1 - factor * (1 - deviation / 128))`, both
+/// measured over the `(2 * whsize + 1)`-pixel square around it with the image mirrored at its
+/// edges. `nx x ny` tiles (0 counts as 1) bound the integral images; they do not change the result.
+/// Fails `.InvalidDimensions` if `whsize < 2` or the window exceeds the image, `.InvalidScale` for
+/// a negative or NaN factor.
+pub fn binarize_sauvola_tiled(
+    gray: GrayImage,
+    whsize: u32,
+    factor: f32,
+    nx: u32,
+    ny: u32,
+) -> BinaryImage fails { Error } {
+    let window = 2 * whsize.to_u64() + 1
+    if whsize < 2 || gray.width.to_u64() < window + 2 || gray.height.to_u64() < window + 2 {
+        fail .InvalidDimensions { width: gray.width, height: gray.height }
+    }
+    if factor.is_nan() || factor < 0.0f32 {
+        fail .InvalidScale
+    }
+    let cols = Tiling.new(gray.width, nx, whsize + 2)
+    let rows = Tiling.new(gray.height, ny, whsize + 2)
+    let out = blank_binary(gray.width, gray.height)
+    let sums = WindowSums { stride: 0, values: [], squares: [] }
+    for i in 0..rows.count {
+        for j in 0..cols.count {
+            let tile = Area { x0: cols.start(j), y0: rows.start(i), x1: cols.end(j), y1: rows.end(i) }
+            sums.load(gray, tile, whsize.to_u64())
+            sauvola_tile(mut out, gray, tile, sums, window, factor)
+        }
+    }
+    out
+}
+
+/// Box filter over `(2 * wc + 1) x (2 * hc + 1)` pixels in constant time per pixel, matching
+/// `pixBlockconv`, including its boundary normalization. Half-sizes too large for the image are
+/// reduced to fit; if either is then 0 the result is a copy.
+pub fn blockconv(gray: GrayImage, wc: u32, hc: u32) -> GrayImage {
+    let half_w = std.num.min(wc, (gray.width - 1) / 2).to_u64()
+    let half_h = std.num.min(hc, (gray.height - 1) / 2).to_u64()
+    if half_w == 0 || half_h == 0 {
+        return gray.clone()
+    }
+    let width = gray.width.to_u64()
+    let height = gray.height.to_u64()
+    let sums = running_sums(gray)
+    let scale_x = [edge_scale(x, width, half_w) for x in 0..width]
+    let area = (2 * half_w + 1).to_f32() * (2 * half_h + 1).to_f32()
+    let norm = (1.0f64 / area.to_f64()).to_f32()
+    let pixels: Vec<u8> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        let scale_y = edge_scale(y, height, half_h)
+        // Leptonica clamps the row and column before the window to 0 instead of treating them as
+        // empty, so windows touching the top or left edge miss row or column 0.
+        // `edge_scale` allows for the smaller count.
+        let upper = (if y > half_h { y - 1 - half_h } else { 0 }) * width
+        let lower = std.num.min(y + half_h, height - 1) * width
+        for x in 0..width {
+            let left = if x > half_w { x - 1 - half_w } else { 0 }
+            let right = std.num.min(x + half_w, width - 1)
+            let sum = sums[lower + right]
+                .wrapping_sub(sums[lower + left])
+                .wrapping_add(sums[upper + left])
+                .wrapping_sub(sums[upper + right])
+            let mean = ((norm * sum.to_f32()).to_f64() + 0.5).to_u8()
+            let scaled = mean.to_f32() * scale_y * scale_x[x]
+            // Conversion saturates at 255 like Leptonica's explicit limit.
+            pixels.push(scaled.to_u8())
+        }
+    }
+    GrayImage { width: gray.width, height: gray.height, pixels: move pixels }
+}
+
+/// Splits one image axis into `count` tiles of `size` pixels, the last one taking the remainder.
+@derive(Copy)
+priv struct Tiling {
+    pub count: u64
+    pub size: u64
+    pub len: u64
+}
+
+/// Lays out up to `count` tiles of at least `min_size` pixels.
+priv fn Tiling.new(len: u32, count: u32, min_size: u32) -> Tiling {
+    let wanted = std.num.max(count, 1)
+    let n = if len / wanted < min_size { std.num.max(len / min_size, 1) } else { wanted }
+    Tiling { count: n.to_u64(), size: (len / n).to_u64(), len: len.to_u64() }
+}
+
+priv fn Tiling.start(tiling: Tiling, index: u64) -> u64 {
+    index * tiling.size
+}
+
+priv fn Tiling.end(tiling: Tiling, index: u64) -> u64 {
+    if index + 1 == tiling.count { tiling.len } else { (index + 1) * tiling.size }
+}
+
+/// Integral images of a tile's pixel values and squares, each with a zero first row and column.
+priv struct WindowSums {
+    pub stride: u64
+    pub values: Vec<u64>
+    pub squares: Vec<u64>
+}
+
+/// Rebuilds the sums for `tile` plus `margin` pixels on every side, mirroring at the image edges.
+priv fn WindowSums.load(mut sums: WindowSums, gray: GrayImage, tile: Area, margin: u64) {
+    let columns = [mirrored(x, margin, gray.width) for x in tile.x0..tile.x1 + 2 * margin]
+    let stride = columns.len() + 1
+    sums.stride = stride
+    sums.values.clear()
+    sums.squares.clear()
+    for _ in 0..stride {
+        sums.values.push(0)
+        sums.squares.push(0)
+    }
+    for y in tile.y0..tile.y1 + 2 * margin {
+        let row = gray.row(mirrored(y, margin, gray.height).to_u32())
+        let above = sums.values.len() - stride
+        sums.values.push(0)
+        sums.squares.push(0)
+        let value_sum: u64 = 0
+        let square_sum: u64 = 0
+        for i in 0..columns.len() {
+            let v = row[columns[i]].to_u64()
+            value_sum += v
+            square_sum += v * v
+            sums.values.push(sums.values[above + i + 1] + value_sum)
+            sums.squares.push(sums.squares[above + i + 1] + square_sum)
+        }
+    }
+}
+
+/// Maps position `at - margin` into `0..len`, reflecting positions beyond either end.
+@inline
+priv fn mirrored(at: u64, margin: u64, len: u32) -> u64 {
+    if at < margin {
+        return margin - at - 1
+    }
+    let i = at - margin
+    if i < len.to_u64() { i } else { 2 * len.to_u64() - 1 - i }
+}
+
+/// Sum over the `window`-pixel square whose top-left corner is at `(x, y)` of an integral image.
+@inline
+priv fn window_sum(sums: Vec<u64>, stride: u64, x: u64, y: u64, window: u64) -> u64 {
+    let upper = y * stride + x
+    let lower = (y + window) * stride + x
+    sums[lower + window] + sums[upper] - sums[lower] - sums[upper + window]
+}
+
+priv fn sauvola_tile(
+    mut out: BinaryImage,
+    gray: GrayImage,
+    tile: Area,
+    sums: WindowSums,
+    window: u64,
+    factor: f32,
+) {
+    // Leptonica keeps the mean's scale in f32 and the mean square's in f64; the rounding of
+    // both, and the truncations below, decide pixels that sit right at the threshold.
+    let square_norm = 1.0f64 / (window.to_f32() * window.to_f32()).to_f64()
+    let mean_norm = square_norm.to_f32()
+    let k = factor.to_f64()
+    for y in tile.y0..tile.y1 {
+        let row = gray.row(y.to_u32())
+        let dst_row = y * out.wpl.to_u64()
+        for x in tile.x0..tile.x1 {
+            let sum = window_sum(sums.values, sums.stride, x - tile.x0, y - tile.y0, window)
+            let square_sum = window_sum(sums.squares, sums.stride, x - tile.x0, y - tile.y0, window)
+            let mean = (mean_norm * sum.to_f32()).to_i32()
+            let mean_square = (square_norm * square_sum.to_f64() + 0.5).to_i32()
+            let deviation = (mean_square - mean * mean).to_f32().sqrt()
+            let limit = (mean.to_f64() * (1.0 - k * (1.0 - deviation.to_f64() / 128.0))).to_i32()
+            // Leptonica stores the limit in a byte, so a negative one (`factor > 1`) wraps.
+            if row[x] < limit.to_u8() {
+                set_bit(mut out.words, dst_row, x)
+            }
+        }
+    }
+}
+
+/// Inclusive integral image. Sums wrap in very large images; differences of them stay exact.
+priv fn running_sums(gray: GrayImage) -> Vec<u32> {
+    let width = gray.width.to_u64()
+    let sums: Vec<u32> = Vec.with_capacity(gray.pixels.len())
+    for y in 0..gray.height {
+        let row = gray.row(y)
+        let row_sum: u32 = 0
+        for x in 0..width {
+            row_sum = row_sum.wrapping_add(row[x].to_u32())
+            let above = if y == 0 { 0u32 } else { sums[sums.len() - width] }
+            sums.push(row_sum.wrapping_add(above))
+        }
+    }
+    sums
+}
+
+/// How much `blockconv` scales up a value whose window is cut off by either end of an axis.
+priv fn edge_scale(at: u64, len: u64, half: u64) -> f32 {
+    let covered = if at <= half {
+        half + at
+    } else if at >= len - half {
+        half + len - at
+    } else {
+        return 1.0f32
+    }
+    (2 * half + 1).to_f32() / covered.to_f32()
+}
+
+/// Adds every `step`-th value from `first` on to `counts`.
+priv fn count_values(mut counts: Vec<u64>, values: [u8], first: u64, step: u64) {
+    let i = first
+    while i < values.len() {
+        let v = values[i].to_u64()
+        counts[v] = counts[v] + 1
+        i += step
+    }
+}
+
+/// Runs Tesseract's `OtsuThreshold` over interleaved samples, one split per channel.
+priv fn otsu_channels(samples: [u8], channels: u64) -> Vec<OtsuThreshold> {
+    let splits: Vec<OtsuThreshold> = []
+    let any_clear = false
+    // Of the channels without a convincing side, the most lopsided one stands in if none has one.
+    let best_channel: u64 = 0
+    let best_side: InkSide = .Dark
+    let best_distance: u64 = 0
+    for c in 0..channels {
+        let counts: Vec<u64> = Vec.filled(256, 0u64)
+        count_values(mut counts, samples, c, channels)
+        let .Some(split) = best_split(counts) else {
+            splits.push(OtsuThreshold { threshold: -1, ink: .Unclear })
+            continue
+        }
+        // Ink covers a small part of a page, so the class holding under a quarter of it is ink.
+        let share = split.dark_count.to_f64()
+        let total = split.total.to_f64()
+        let ink: InkSide = if share > total * 0.75 {
+            .Light
+        } else if share < total * 0.25 {
+            .Dark
+        } else {
+            .Unclear
+        }
+        splits.push(OtsuThreshold { threshold: split.threshold, ink })
+        if ink != .Unclear {
+            any_clear = true
+            continue
+        }
+        let is_dark = share < total * 0.5
+        let distance = if is_dark { split.total - split.dark_count } else { split.dark_count }
+        if distance > best_distance {
+            best_distance = distance
+            best_channel = c
+            best_side = if is_dark { .Dark } else { .Light }
+        }
+    }
+    if !any_clear {
+        splits[best_channel].ink = best_side
+    }
+    splits
+}
+
+/// The histogram split that maximizes the variance between its two classes.
+@derive(Copy)
+priv struct HistogramSplit {
+    /// Highest value in the dark class.
+    pub threshold: i32
+    pub dark_count: u64
+    pub total: u64
+}
+
+/// Tesseract's `OtsuStats`. `.None` means that every sample has the same value.
+priv fn best_split(counts: Vec<u64>) -> Option<HistogramSplit> {
+    let total: u64 = 0
+    let moment = 0.0f64
+    for i in 0..counts.len() {
+        total += counts[i]
+        moment += i.to_f64() * counts[i].to_f64()
+    }
+    let best: Option<HistogramSplit> = .None
+    let best_score = 0.0f64
+    let dark_count: u64 = 0
+    let dark_moment = 0.0f64
+    for t in 0..counts.len() - 1 {
+        dark_count += counts[t]
+        dark_moment += t.to_f64() * counts[t].to_f64()
+        if dark_count == 0 {
+            continue
+        }
+        let light_count = total - dark_count
+        if light_count == 0 {
+            break
+        }
+        let dark_mean = dark_moment / dark_count.to_f64()
+        let light_mean = (moment - dark_moment) / light_count.to_f64()
+        let gap = light_mean - dark_mean
+        let score = gap * (gap * dark_count.to_f64() * light_count.to_f64())
+        if best is .None || score > best_score {
+            best_score = score
+            best = .Some(HistogramSplit { threshold: t.to_i32(), dark_count, total })
+        }
+    }
+    best
+}
+
+/// Leptonica's `numaSplitDistribution`: the tile threshold below which pixels are foreground.
+/// It computes in `f32` with running averages, as the reference does, to land on the same bin.
+priv fn split_histogram(counts: Vec<u64>, score_fraction: f32) -> u8 {
+    let n = counts.len()
+    let total = 0.0f32
+    let moment = 0.0f32
+    for i in 0..n {
+        total += counts[i].to_f32()
+        moment += i.to_f32() * counts[i].to_f32()
+    }
+    let norm = 4.0f32 / ((n - 1).to_f32() * (n - 1).to_f32())
+    let low_mean = 0.0f32
+    let high_mean = moment / total
+    let low_count = 0.0f32
+    let high_count = total
+    let best = n / 2
+    let best_score = 0.0f32
+    let scores: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let count = counts[i].to_f32()
+        let new_low = low_count + count
+        if new_low != 0.0f32 {
+            low_mean = (low_count * low_mean + i.to_f32() * count) / new_low
+        }
+        let new_high = high_count - count
+        if new_high != 0.0f32 {
+            high_mean = (high_count * high_mean - i.to_f32() * count) / new_high
+        }
+        low_count = new_low
+        high_count = new_high
+        let share = low_count / total
+        let gap = high_mean - low_mean
+        let score = norm * (share * (1.0f32 - share)) * gap * gap
+        scores.push(score)
+        if score > best_score {
+            best_score = score
+            best = i
+        }
+    }
+
+    // Look for the emptiest bin among the neighbors that score almost as well.
+    let floor = (1.0f32 - score_fraction) * best_score
+    let first = best
+    while first > 0 && !(scores[first - 1] < floor) {
+        first -= 1
+    }
+    let last = best
+    while last + 1 < n && !(scores[last + 1] < floor) {
+        last += 1
+    }
+    let emptiest = first
+    for i in first + 1..last + 1 {
+        if counts[i] < counts[emptiest] {
+            emptiest = i
+        }
+    }
+    std.num.min(emptiest + 1, 255).to_u8()
+}
