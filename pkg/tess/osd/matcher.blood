@@ -1,0 +1,543 @@
+namespace tess.osd
+
+/// Weight of the normalization penalty in the class pruner (`classify_class_pruner_multiplier`).
+priv const PRUNER_NORM_WEIGHT: i32 = 15
+
+/// Share of the best count, in 256ths, that keeps a class (`classify_class_pruner_threshold`).
+priv const PRUNER_THRESHOLD: i32 = 229
+
+/// Damping of the missing-feature penalty (`classify_cp_cutoff_strength`).
+priv const CUTOFF_STRENGTH: i32 = 7
+
+/// Weight of the normalization penalty against the outline length
+/// (`classify_integer_matcher_multiplier`).
+priv const MATCHER_NORM_WEIGHT: i32 = 10
+
+/// Rating lost per feature that no configuration explains (`tessedit_class_miss_scale`).
+priv const MISS_PENALTY: f64 = 0.00390625
+
+/// Matches this far behind the best one are dropped (`matcher_bad_match_pad`).
+priv const BAD_MATCH_PAD: f64 = 0.15
+
+/// Outline length, in features, of an average noise component (`matcher_avg_noise_size`).
+priv const AVERAGE_NOISE_LENGTH: f32 = 12.0
+
+/// Certainty of a complete mismatch (`certainty_scale`).
+priv const CERTAINTY_SCALE: f64 = 20.0
+
+/// Matches reported per component (`MAX_MATCHES`).
+priv const MAX_CHOICES: u64 = 10
+
+/// Distance at which a normalization mismatch costs half the rating
+/// (`classify_norm_adj_midpoint`).
+priv const NORM_MIDPOINT: f32 = 32.0
+
+/// Weight of a width mismatch against height and position (`kWidthErrorWeighting`).
+priv const WIDTH_ERROR_WEIGHT: f32 = 0.125
+
+/// Entries in the similarity table, and the distance that halves the evidence.
+priv const SIMILARITY_ENTRIES: u64 = 512
+priv const SIMILARITY_CENTRE: f32 = 0.0075
+
+/// Largest distance the similarity table distinguishes before squaring.
+priv const MAX_DISTANCE: i32 = 16_383
+
+/// Evidence slots per proto (`MAX_PROTO_INDEX`).
+priv const PROTO_EVIDENCE_SLOTS: u64 = 24
+
+/// Unichar id of the space, which stands for noise (`UNICHAR_SPACE`).
+priv const SPACE_ID: u32 = 0
+
+/// Characters of which at most two punctuation marks and one digit are reported, as the
+/// space-separated lists `RemoveExtraPuncs` searches.
+priv const PUNCTUATION_LIST: str = ". , ; : / ` ~ ' - = \\ | \" ! _ ^"
+priv const DIGIT_LIST: str = "0 1 2 3 4 5 6 7 8 9"
+
+/// Classification result (`BLOB_CHOICE`): certainty runs from 0 (perfect) down to -20.
+@derive(Copy, Eq, Show)
+pub struct CharChoice {
+    pub unichar_id: u32
+    pub certainty: f32
+    /// True if the best matching configuration belongs to a blackletter font.
+    pub is_fraktur: bool
+}
+
+/// How a class counts towards the punctuation and digit limits.
+@derive(Copy, Eq, Show)
+priv enum ClassKind {
+    Letter
+    Punctuation
+    Digit
+}
+
+/// Pre-trained data for the static classifier: templates, expected feature counts,
+/// normalization prototypes, and the character properties that restrict matches.
+pub struct StaticClassifier {
+    priv templates: IntTemplates
+    priv cutoffs: Vec<u16>
+    priv norm_protos: Vec<NormProto>
+    priv kinds: Vec<ClassKind>
+    priv fragments: Vec<bool>
+    priv similarity: Vec<u8>
+}
+
+/// Combines parsed template tables, checking that they describe the same classes.
+pub fn StaticClassifier.new(
+    move templates: IntTemplates,
+    move cutoffs: Vec<u16>,
+    move norm_protos: Vec<NormProto>,
+    unicharset: tess.data.Unicharset,
+) -> StaticClassifier fails { Error } {
+    let num_classes = templates.num_classes()
+    if num_classes > unicharset.len() {
+        fail .MalformedTemplates { reason: "more classes than characters" }
+    }
+    if cutoffs.len() != unicharset.len() {
+        fail .MalformedCutoffs { reason: "cutoff table does not cover the unicharset" }
+    }
+    for proto in norm_protos {
+        if proto.class_id.to_u64() >= unicharset.len() {
+            fail .MalformedNormProto { reason: "prototype for an unknown character" }
+        }
+    }
+    let kinds: Vec<ClassKind> = Vec.with_capacity(num_classes)
+    let fragments: Vec<bool> = Vec.with_capacity(num_classes)
+    for id in 0..num_classes {
+        let text = unicharset.text_of(id.to_u32()) ?? ""
+        kinds.push(if PUNCTUATION_LIST.contains(text) {
+            .Punctuation
+        } else if DIGIT_LIST.contains(text) {
+            .Digit
+        } else {
+            .Letter
+        })
+        fragments.push(is_fragment(text))
+    }
+    StaticClassifier { templates, cutoffs, norm_protos, kinds, fragments, similarity: similarity_table() }
+}
+
+/// Borrows the integer templates.
+pub fn StaticClassifier.templates(c: StaticClassifier) -> view IntTemplates {
+    c.templates
+}
+
+/// Borrows the expected feature count of each class.
+pub fn StaticClassifier.cutoffs(c: StaticClassifier) -> [u16] {
+    c.cutoffs.view_of()
+}
+
+/// Borrows the character normalization prototypes.
+pub fn StaticClassifier.norm_protos(c: StaticClassifier) -> [NormProto] {
+    c.norm_protos.view_of()
+}
+
+/// Working buffers reused from one component to the next.
+pub struct MatchScratch {
+    priv norm_distances: Vec<f32>
+    priv norm_factors: Vec<u8>
+    priv class_counts: Vec<i32>
+    priv shortlist: Vec<u64>
+    priv feature_evidence: Vec<u8>
+    priv config_sums: Vec<i32>
+    priv proto_evidence: Vec<u8>
+    priv ratings: Vec<ClassRating>
+}
+
+/// Empty working buffers.
+pub fn MatchScratch.new() -> MatchScratch {
+    MatchScratch {
+        norm_distances: []
+        norm_factors: []
+        class_counts: []
+        shortlist: []
+        feature_evidence: Vec.filled(MAX_CONFIGS, 0u8)
+        config_sums: Vec.filled(MAX_CONFIGS, 0i32)
+        proto_evidence: Vec.filled(MAX_PROTO_SETS * PROTOS_PER_SET * PROTO_EVIDENCE_SLOTS, 0u8)
+        ratings: []
+    }
+}
+
+/// Outcome of matching one class against all features (`UnicharRating`).
+@derive(Copy)
+priv struct ClassMatch {
+    rating: f32
+    feature_misses: i32
+    best_config: Option<u64>
+}
+
+@derive(Copy)
+priv struct ClassRating {
+    id: u64
+    rating: f32
+    best_config: Option<u64>
+}
+
+/// Classifies one component and fills `choices` with its best matches, best first
+/// (`Classify::AdaptiveClassifier` with character normalization and no adapted templates).
+pub fn StaticClassifier.classify(
+    c: StaticClassifier,
+    blob: BlobFeatures,
+    mut scratch: MatchScratch,
+    mut choices: Vec<CharChoice>,
+) {
+    choices.clear()
+    if blob.features.is_empty() {
+        return
+    }
+    norm_factors(c, blob.norm, mut scratch)
+    prune_classes(c, blob.features, mut scratch)
+
+    // The matcher and the final certainty measure the outline length on separate roundings.
+    let match_length = ((blob.norm.length.to_f64() * LENGTH_COMPRESSION).to_f32() * 20.0f32 + 0.5f32).to_i32()
+    let blob_length = (blob.outline_length.to_f64() / FEATURE_LENGTH + 0.5).to_i32()
+
+    scratch.ratings.clear()
+    let best = 0.0f32
+    for i in 0..scratch.shortlist.len() {
+        let id = scratch.shortlist[i]
+        let found = match_class(c, id, blob.features, mut scratch)
+        let rating = corrected_rating(found, match_length, scratch.norm_factors[id])
+        if rating.to_f64() + BAD_MATCH_PAD < best.to_f64() {
+            continue
+        }
+        scratch.ratings.push(ClassRating { id, rating, best_config: found.best_config })
+        best = std.num.max(best, rating)
+    }
+    if scratch.ratings.is_empty() {
+        choices.push(CharChoice {
+            unichar_id: SPACE_ID
+            certainty: certainty_of(noise_rating(blob_length), blob_length)
+            is_fraktur: false
+        })
+        return
+    }
+
+    let threshold = (best.to_f64() - BAD_MATCH_PAD).to_f32()
+    scratch.ratings.retain { r => r.rating >= threshold && r.rating.to_f64() + BAD_MATCH_PAD >= best.to_f64() }
+    scratch.ratings.sort_by { a, b =>
+        if a.rating > b.rating {
+            .Less
+        } else if a.rating < b.rating {
+            .Greater
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+
+    let num_punctuation: u64 = 0
+    let num_digits: u64 = 0
+    for r in scratch.ratings {
+        if choices.len() == MAX_CHOICES {
+            break
+        }
+        match c.kinds[r.id] {
+            .Punctuation => {
+                num_punctuation += 1
+                if num_punctuation > 2 { continue }
+            }
+            .Digit => {
+                num_digits += 1
+                if num_digits > 1 { continue }
+            }
+            .Letter => {}
+        }
+        let font_id: Option<u32> = .None
+        if r.best_config is .Some(config) {
+            font_id = font_of_config(c.templates, r.id, config)
+        }
+        choices.push(CharChoice {
+            unichar_id: r.id.to_u32()
+            certainty: certainty_of(r.rating, blob_length)
+            is_fraktur: if font_id is .Some(font) { is_fraktur_font(c.templates, font) } else { false }
+        })
+    }
+}
+
+/// Rating of a component that matches nothing, better the smaller it is (`ClassifyAsNoise`).
+priv fn noise_rating(blob_length: i32) -> f32 {
+    let size = blob_length.to_f32() / AVERAGE_NOISE_LENGTH
+    let square = size * size
+    1.0f32 - square / (1.0f32 + square)
+}
+
+/// Converts a rating to a certainty (`ConvertMatchesToChoices`).
+priv fn certainty_of(rating: f32, blob_length: i32) -> f32 {
+    if blob_length == 0 {
+        return (-CERTAINTY_SCALE).to_f32()
+    }
+    ((1.0f32 - rating).to_f64() * -CERTAINTY_SCALE).to_f32()
+}
+
+/// Penalizes a match for position, size, and unexplained features (`ComputeCorrectedRating`).
+priv fn corrected_rating(found: ClassMatch, blob_length: i32, norm_factor: u8) -> f32 {
+    let error = (1.0 - found.rating.to_f64()).to_f32()
+    let divisor = (blob_length + MATCHER_NORM_WEIGHT).to_f32()
+    let penalty = (MATCHER_NORM_WEIGHT * norm_factor.to_i32()).to_f32() / 256.0f32
+    let corrected = (error * blob_length.to_f32() + penalty) / divisor
+    let rating = 1.0 - (corrected.to_f64() + MISS_PENALTY * found.feature_misses.to_f64())
+    std.num.max(rating, 0.0).to_f32()
+}
+
+/// Computes how far the component's size and position are from what each class expects, in
+/// 256ths (`ComputeIntCharNormArray`).
+priv fn norm_factors(c: StaticClassifier, norm: NormFeature, mut scratch: MatchScratch) {
+    let num_classes = c.cutoffs.len()
+    scratch.norm_distances.clear()
+    for _ in 0..num_classes {
+        scratch.norm_distances.push(std.f32.MAX)
+    }
+    for proto in c.norm_protos {
+        let id = proto.class_id.to_u64()
+        let distance = norm_distance(norm, proto)
+        if distance < scratch.norm_distances[id] {
+            scratch.norm_distances[id] = distance
+        }
+    }
+    scratch.norm_factors.clear()
+    for distance in scratch.norm_distances {
+        // A class without prototypes never fits.
+        let mismatch = if distance == std.f32.MAX { 1.0f32 } else { 1.0f32 - norm_evidence(distance) }
+        scratch.norm_factors.push(std.num.clamp((256.0f32 * mismatch).to_i32(), 0, 255).to_u8())
+    }
+}
+
+/// Weighted squared distance from one prototype (`ComputeNormMatch`); the outline length is unused.
+priv fn norm_distance(norm: NormFeature, proto: NormProto) -> f32 {
+    let dy = norm.y - proto.mean[0]
+    let dx_axis = norm.rx - proto.mean[2]
+    let dy_axis = norm.ry - proto.mean[3]
+    let distance = dy * dy * proto.weight[0]
+    distance += dx_axis * dx_axis * proto.weight[2]
+    distance += dy_axis * dy_axis * proto.weight[3] * WIDTH_ERROR_WEIGHT
+    distance
+}
+
+priv fn norm_evidence(distance: f32) -> f32 {
+    let scaled = distance / NORM_MIDPOINT
+    1.0f32 / (1.0f32 + scaled * scaled)
+}
+
+/// Shortlists the classes whose pruner weights agree best with the features
+/// (`Classify::PruneClasses`).
+priv fn prune_classes(c: StaticClassifier, features: Vec<IntFeature>, mut scratch: MatchScratch) {
+    count_pruner_weights(c.templates, features, mut scratch.class_counts)
+    let num_features = features.len().to_i32()
+    let max_count: i32 = 0
+    for id in 0..c.templates.num_classes() {
+        if c.fragments[id] {
+            scratch.class_counts[id] = 0
+            continue
+        }
+        let count = scratch.class_counts[id]
+        let expected = c.cutoffs[id].to_i32()
+        if num_features < expected {
+            let deficit = (expected - num_features).to_i64()
+            let damping = (num_features * CUTOFF_STRENGTH).to_i64() + deficit
+            count -= (count.to_i64() * deficit / damping).to_i32()
+        }
+        count -= (PRUNER_NORM_WEIGHT * scratch.norm_factors[id].to_i32()) >> 8
+        scratch.class_counts[id] = count
+        max_count = std.num.max(max_count, count)
+    }
+    let threshold = std.num.max((max_count * PRUNER_THRESHOLD) >> 8, 1)
+    scratch.shortlist.clear()
+    for id in 0..c.templates.num_classes() {
+        if scratch.class_counts[id] >= threshold {
+            scratch.shortlist.push(id)
+        }
+    }
+}
+
+/// Sums each class's two-bit pruner weights over all features (`ClassPruner::ComputeScores`).
+priv fn count_pruner_weights(t: IntTemplates, features: Vec<IntFeature>, mut counts: Vec<i32>) {
+    let num_words = t.num_pruners * WORDS_PER_PRUNER
+    counts.clear()
+    for _ in 0..num_words * 16 {
+        counts.push(0)
+    }
+    for feature in features {
+        let cell = pruner_cell(feature)
+        let words = t.pruner_words.view_of()[cell * num_words..(cell + 1) * num_words]
+        for i in 0..num_words {
+            let word = words[i]
+            for slot in 0..16u64 {
+                counts[i * 16 + slot] += (word & 3).to_i32()
+                word >>= 2
+            }
+        }
+    }
+}
+
+/// Index of the pruner cell holding a feature.
+priv fn pruner_cell(feature: IntFeature) -> u64 {
+    let x = (feature.x.to_u64() * PRUNER_BUCKETS) >> 8
+    let y = (feature.y.to_u64() * PRUNER_BUCKETS) >> 8
+    let theta = (feature.theta.to_u64() * PRUNER_BUCKETS) >> 8
+    (x * PRUNER_BUCKETS + y) * PRUNER_BUCKETS + theta
+}
+
+/// Matches every feature against every proto of one class and rates its best configuration
+/// (`IntegerMatcher::Match`).
+priv fn match_class(
+    c: StaticClassifier,
+    id: u64,
+    features: Vec<IntFeature>,
+    mut scratch: MatchScratch,
+) -> ClassMatch {
+    let class = c.templates.classes[id]
+    for i in 0..class.num_configs {
+        scratch.config_sums[i] = 0
+    }
+    for i in 0..class.num_protos * PROTO_EVIDENCE_SLOTS {
+        scratch.proto_evidence[i] = 0
+    }
+
+    let feature_misses: i32 = 0
+    for feature in features {
+        if add_feature_evidence(c, class, feature, mut scratch) == 0 {
+            feature_misses += 1
+        }
+    }
+    add_proto_evidence(c.templates, class, mut scratch)
+
+    let best: i32 = 0
+    let best_config: Option<u64> = .None
+    for i in 0..class.num_configs {
+        let length = c.templates.config_lengths[class.first_config + i].to_i64()
+        let rating = (scratch.config_sums[i].to_i64() * 256 / (features.len().to_i64() + length)).to_i32()
+        if rating > best {
+            best = rating
+            best_config = .Some(i)
+        }
+    }
+    ClassMatch { rating: best.to_f32() / 65_536.0f32, feature_misses, best_config }
+}
+
+/// Adds one feature's evidence to the configurations and protos it supports and returns its
+/// evidence summed over configurations (`UpdateTablesForFeature`).
+priv fn add_feature_evidence(c: StaticClassifier, class: IntClass, feature: IntFeature, mut scratch: MatchScratch) -> i32 {
+    for i in 0..class.num_configs {
+        scratch.feature_evidence[i] = 0
+    }
+    let t = c.templates
+    let x_word = (feature.x.to_u64() >> 2) * 2
+    let y_word = 128 + (feature.y.to_u64() >> 2) * 2
+    let theta_word = 256 + (feature.theta.to_u64() >> 2) * 2
+    for half_set in 0..class.num_proto_sets * 2 {
+        let set = class.first_set + half_set / 2
+        let base = set * PROTO_PRUNER_WORDS + half_set % 2
+        let candidates = t.proto_pruners[base + x_word]
+            & t.proto_pruners[base + y_word]
+            & t.proto_pruners[base + theta_word]
+        while candidates != 0 {
+            let bit = candidates.trailing_zeros().to_u64()
+            candidates &= candidates - 1
+            let index = half_set * 32 + bit
+            let at = class.first_set * PROTOS_PER_SET + index
+            let proto = t.protos[at]
+            let evidence = c.similarity[proto_distance(proto, feature)]
+            if evidence == 0 {
+                continue
+            }
+            let configs = proto.configs
+            while configs != 0 {
+                let config = configs.trailing_zeros().to_u64()
+                configs &= configs - 1
+                if evidence > scratch.feature_evidence[config] {
+                    scratch.feature_evidence[config] = evidence
+                }
+            }
+            // Keep the proto's strongest evidence, one slot per unit of its length.
+            let slots = std.num.min(t.proto_lengths[at].to_u64(), PROTO_EVIDENCE_SLOTS)
+            let first_slot = index * PROTO_EVIDENCE_SLOTS
+            for slot in first_slot..first_slot + slots {
+                let held = scratch.proto_evidence[slot]
+                if evidence > held {
+                    scratch.proto_evidence[slot] = evidence
+                    evidence = held
+                }
+                if evidence == 0 {
+                    break
+                }
+            }
+        }
+    }
+    let total: i32 = 0
+    for i in 0..class.num_configs {
+        let evidence = scratch.feature_evidence[i].to_i32()
+        total += evidence
+        scratch.config_sums[i] += evidence
+    }
+    total
+}
+
+/// Similarity table index for the distance between a feature and a proto in position and angle.
+/// Distances past the end of the table map to its last entry, which holds no evidence.
+priv fn proto_distance(proto: IntProto, feature: IntFeature) -> u64 {
+    let offset = proto.a.to_i32() * (feature.x.to_i32() - 128) * 2
+        - proto.b.to_i32() * (feature.y.to_i32() - 128)
+        + proto.c.to_i32() * 512
+    let turn = (feature.theta.to_i32() - proto.angle.to_i32()).to_i8().to_i32() * 256
+    let across = std.num.min(magnitude(offset), MAX_DISTANCE)
+    let around = std.num.min(magnitude(turn), MAX_DISTANCE)
+    std.num.min(((across * across + around * around) >> 18).to_u64(), SIMILARITY_ENTRIES)
+}
+
+/// Absolute value by complement, which is one less for negative numbers, as Tesseract computes it.
+priv fn magnitude(v: i32) -> i32 {
+    if v < 0 { -v - 1 } else { v }
+}
+
+/// Evidence for each squared distance, plus a final zero for everything farther away.
+priv fn similarity_table() -> Vec<u8> {
+    let table: Vec<u8> = Vec.with_capacity(SIMILARITY_ENTRIES + 1)
+    for i in 0..SIMILARITY_ENTRIES {
+        let distance = (i << 18).to_f64() / 65_536.0 / 65_536.0 / SIMILARITY_CENTRE.to_f64()
+        table.push((255.0 / (distance * distance + 1.0) + 0.5).to_u8())
+    }
+    table.push(0)
+    table
+}
+
+/// Adds each proto's accumulated evidence to its configurations (`UpdateSumOfProtoEvidences`).
+priv fn add_proto_evidence(t: IntTemplates, class: IntClass, mut scratch: MatchScratch) {
+    for index in 0..class.num_protos {
+        let at = class.first_set * PROTOS_PER_SET + index
+        let slots = std.num.min(t.proto_lengths[at].to_u64(), PROTO_EVIDENCE_SLOTS)
+        let first_slot = index * PROTO_EVIDENCE_SLOTS
+        let total: i32 = 0
+        for slot in first_slot..first_slot + slots {
+            total += scratch.proto_evidence[slot].to_i32()
+        }
+        let configs = t.protos[at].configs
+        while configs != 0 {
+            let config = configs.trailing_zeros().to_u64()
+            configs &= configs - 1
+            scratch.config_sums[config] += total
+        }
+    }
+}
+
+/// True if `text` names a piece of a character, written `|text|position|total`
+/// (`CHAR_FRAGMENT::parse_from_string`).
+priv fn is_fragment(text: str) -> bool {
+    let b: [u8] = text
+    if b.len() < 6 || b[0] != '|' {
+        return false
+    }
+    let body = text[1..b.len()].clone()
+    let parts = std.text.split(body, "|")
+    if parts.len() == 3 {
+        return !parts[0].is_empty() && is_number(parts[1]) && is_number(parts[2])
+    }
+    // Naturally separate pieces use `n` instead of the last bar.
+    if parts.len() != 2 || parts[0].is_empty() {
+        return false
+    }
+    let numbers = std.text.split(parts[1], "n")
+    numbers.len() == 2 && is_number(numbers[0]) && is_number(numbers[1])
+}
+
+priv fn is_number(text: str) -> bool {
+    parse_count(text, std.u32.MAX.to_u64()).is_some()
+}

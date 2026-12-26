@@ -1,0 +1,883 @@
+namespace tess.osd
+
+/// Shortest traced loop kept as an outline (`MINEDGELENGTH`).
+priv const MIN_OUTLINE_STEPS: u64 = 8
+
+/// Loops longer than this are discarded (`C_OUTLINE::kMaxOutlineLength`).
+priv const MAX_OUTLINE_STEPS: u64 = 16_000
+
+/// Side in pixels of the buckets that order outlines on the page (`BUCKETSIZE`).
+priv const OUTLINE_BUCKET: i32 = 16
+
+/// Holes a component may have before it counts as noise (`edges_children_count_limit`).
+priv const MAX_NESTED_OUTLINES: i32 = 45
+
+/// Weight of an outline nested two deep (`edges_children_per_grandchild`).
+priv const GRANDCHILD_WEIGHT: i32 = 10
+
+/// Area fractions that tell a box around text from a character (`edges_boxarea`, `edges_childarea`).
+priv const BOX_AREA_FRACTION: f64 = 0.875
+priv const CHILD_AREA_FRACTION: f64 = 0.5
+
+/// Components lower than this are noise (`textord_max_noise_size`).
+priv const MAX_NOISE_HEIGHT: i32 = 7
+
+/// Components filling more of their box than this are set aside (`textord_noise_area_ratio`).
+priv const NOISE_AREA_RATIO: f64 = 0.7
+
+/// Percentile of component heights taken as the x-height (`textord_initialx_ile`).
+priv const X_HEIGHT_PERCENTILE: f64 = 0.75
+
+/// Widest component kept, in x-heights (`textord_width_limit`).
+priv const MAX_WIDTH_X_HEIGHTS: f64 = 8.0
+
+/// Tallest component kept, in x-heights: a descender, an x-height, and two ascenders.
+priv const MAX_HEIGHT_X_HEIGHTS: f64 = 2.5
+
+/// Heights at or above this share one histogram bucket (`MAX_NEAREST_DIST - 1`).
+priv const MAX_HEIGHT_BUCKET: u64 = 599
+
+/// Longest side ratio of a component whose orientation is unambiguous (`kSizeRatioToReject`).
+priv const MAX_SIDE_RATIO: f32 = 2.0
+
+/// Lowest component worth classifying (`kMinAcceptableBlobHeight`).
+priv const MIN_CHARACTER_HEIGHT: i32 = 10
+
+/// Direction vectors of chain codes 0..3: left, down, right, up.
+priv const STEP_X: [i32; 4] = [-1, 0, 1, 0]
+priv const STEP_Y: [i32; 4] = [0, -1, 0, 1]
+
+/// Winding number reported for a point that lies on the outline itself (`INTERSECTING`).
+priv const ON_OUTLINE: i32 = 32_767
+
+/// Link value meaning "no edge" or "no outline".
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Pixel-corner position with `y` growing upwards from the bottom of the page.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+}
+
+/// Bounding box in bottom-left coordinates (`TBOX`); `right` and `top` are exclusive pixel edges.
+@derive(Copy, Eq, Show)
+pub struct BlobBox {
+    pub left: i32
+    pub bottom: i32
+    pub right: i32
+    pub top: i32
+}
+
+/// Width of the box in pixels.
+pub fn BlobBox.width(b: BlobBox) -> i32 {
+    b.right - b.left
+}
+
+/// Height of the box in pixels.
+pub fn BlobBox.height(b: BlobBox) -> i32 {
+    b.top - b.bottom
+}
+
+/// Smallest box around both `a` and `b`.
+pub fn BlobBox.union(a: BlobBox, b: BlobBox) -> BlobBox {
+    BlobBox {
+        left: std.num.min(a.left, b.left)
+        bottom: std.num.min(a.bottom, b.bottom)
+        right: std.num.max(a.right, b.right)
+        top: std.num.max(a.top, b.top)
+    }
+}
+
+priv fn box_area(b: BlobBox) -> i64 {
+    b.width().to_i64() * b.height().to_i64()
+}
+
+priv fn boxes_touch(a: BlobBox, b: BlobBox) -> bool {
+    a.left <= b.right && a.right >= b.left && a.bottom <= b.top && a.top >= b.bottom
+}
+
+/// Closed loop of unit steps along pixel edges (`C_OUTLINE`).
+/// Each step is a chain code: 0 left, 1 down, 2 right, 3 up. Outlines around ink run
+/// anticlockwise and outlines around holes run clockwise.
+@derive(Eq, Show)
+pub struct BlobOutline {
+    priv start: Point
+    priv steps: Vec<u8>
+    priv bounds: BlobBox
+}
+
+/// Builds an outline from its first corner and chain codes, checking that the loop closes and
+/// never doubles back on itself.
+pub fn BlobOutline.new(start: Point, move steps: Vec<u8>) -> BlobOutline fails { Error } {
+    let n = steps.len()
+    if n < 4 || n > MAX_OUTLINE_STEPS {
+        fail .MalformedOutline { reason: "outline length out of range" }
+    }
+    let bounds = BlobBox { left: start.x, bottom: start.y, right: start.x, top: start.y }
+    let at = start
+    let last = steps[n - 1]
+    for step in steps {
+        if step > 3 {
+            fail .MalformedOutline { reason: "chain code above 3" }
+        }
+        if (step + 2) % 4 == last {
+            fail .MalformedOutline { reason: "outline doubles back on itself" }
+        }
+        last = step
+        at = stepped(at, step)
+        bounds = bounds.union(BlobBox { left: at.x, bottom: at.y, right: at.x, top: at.y })
+    }
+    if at != start {
+        fail .MalformedOutline { reason: "outline is not closed" }
+    }
+    BlobOutline { start, steps, bounds }
+}
+
+/// First corner of the outline.
+pub fn BlobOutline.start(o: BlobOutline) -> Point {
+    o.start
+}
+
+/// Borrows the chain codes in order from the start corner.
+pub fn BlobOutline.steps(o: BlobOutline) -> [u8] {
+    o.steps.view_of()
+}
+
+/// Bounding box of the outline.
+pub fn BlobOutline.bounds(o: BlobOutline) -> BlobBox {
+    o.bounds
+}
+
+/// Signed area inside the outline: positive when it runs anticlockwise.
+pub fn BlobOutline.area(o: BlobOutline) -> i64 {
+    let total: i64 = 0
+    let y = o.start.y
+    for step in o.steps {
+        match step {
+            0 => { total += y.to_i64() }
+            1 => { y -= 1 }
+            2 => { total -= y.to_i64() }
+            _ => { y += 1 }
+        }
+    }
+    total
+}
+
+/// Connected component of a page: its box and every outline, each outer outline followed by the
+/// holes and islands inside it (`C_BLOB` flattened in `TBLOB` order).
+@derive(Eq, Show)
+pub struct OsdBlob {
+    pub box: BlobBox
+    pub outlines: Vec<BlobOutline>
+}
+
+/// Builds a component from its outlines, outer outline first. If that one runs clockwise, all of
+/// them are reversed, as Tesseract does for light text on a dark ground.
+pub fn OsdBlob.new(move outlines: Vec<BlobOutline>) -> OsdBlob fails { Error } {
+    if outlines.is_empty() {
+        fail .MalformedOutline { reason: "component without outlines" }
+    }
+    if outlines[0].area() < 0 {
+        for outline in mut outlines {
+            reverse_outline(mut outline)
+        }
+    }
+    let box = outlines[0].bounds
+    for outline in outlines {
+        box = box.union(outline.bounds)
+    }
+    OsdBlob { box, outlines }
+}
+
+/// True if the component is big and square enough for its orientation to mean something, the
+/// filter `os_detect` applies before sampling a page.
+pub fn OsdBlob.is_character_sized(blob: OsdBlob) -> bool {
+    let width = blob.box.width()
+    let height = blob.box.height()
+    if width == 0 || height < MIN_CHARACTER_HEIGHT {
+        return false
+    }
+    let tall = height.to_f32() / width.to_f32()
+    let wide = 1.0f32 / tall
+    std.num.max(tall, wide) <= MAX_SIDE_RATIO
+}
+
+/// Binarizes a page with Otsu's threshold and returns its components in the order Tesseract
+/// keeps them, without noise and oversized shapes (`Textord::find_components`).
+/// Rule lines and photo regions are not removed: that belongs to page layout.
+pub fn extract_blobs(img: tess.img.GrayImage) -> Vec<OsdBlob> {
+    let ink = binarized(img)
+    let outlines = trace_outlines(ink, img.width.to_u64(), img.height.to_u64())
+    let components = nest_outlines(mut outlines, img.width.to_i32(), img.height.to_i32())
+
+    // `orientation_and_script_detection` filters twice, and the second pass can move components again.
+    let kept: Vec<u64> = Vec.from_fn(components.len()) { i => i }
+    let small: Vec<u64> = []
+    filter_noise(components, mut kept, mut small)
+    filter_noise(components, mut kept, mut small)
+
+    let blobs: Vec<OsdBlob> = Vec.with_capacity(kept.len())
+    for id in kept {
+        let parts: Vec<BlobOutline> = Vec.with_capacity(components[id].outlines.len())
+        for index in components[id].outlines {
+            let start = outlines[index].start
+            let bounds = outlines[index].bounds
+            let steps = std.mem.take(mut outlines[index].steps)
+            parts.push(BlobOutline { start, steps, bounds })
+        }
+        blobs.push(OsdBlob { box: components[id].box, outlines: move parts })
+    }
+    blobs
+}
+
+/// Marks ink pixels with Tesseract's Otsu threshold (`OtsuThreshold`), whichever side of it is
+/// the minority.
+priv fn binarized(img: tess.img.GrayImage) -> Vec<bool> {
+    let histogram: [i64; 256] = [0; 256]
+    let total: i64 = 0
+    let weighted_total = 0.0f64
+    for p in img.pixels {
+        histogram[p.to_u64()] += 1
+    }
+    for i in 0..256u64 {
+        total += histogram[i]
+        weighted_total += i.to_f64() * histogram[i].to_f64()
+    }
+
+    let threshold: Option<u64> = .None
+    let best_variance = 0.0f64
+    let dark_count: i64 = 0
+    let below: i64 = 0
+    let weighted_below = 0.0f64
+    for t in 0..255u64 {
+        below += histogram[t]
+        weighted_below += t.to_f64() * histogram[t].to_f64()
+        if below == 0 {
+            continue
+        }
+        let above = total - below
+        if above == 0 {
+            break
+        }
+        let spread = (weighted_total - weighted_below) / above.to_f64() - weighted_below / below.to_f64()
+        let variance = spread * (spread * below.to_f64() * above.to_f64())
+        if threshold.is_none() || variance > best_variance {
+            best_variance = variance
+            threshold = .Some(t)
+            dark_count = below
+        }
+    }
+
+    let .Some(split) = threshold else {
+        return Vec.filled(img.pixels.len(), false)
+    }
+    let ink_is_dark = dark_count.to_f64() < total.to_f64() * 0.5
+    [(p.to_u64() > split) != ink_is_dark for p in img.pixels]
+}
+
+/// One pixel edge of an outline being traced (`CRACKEDGE`), linked into a ring.
+@derive(Copy)
+priv struct Crack {
+    x: i32
+    y: i32
+    dir: u8
+    prev: u64
+    next: u64
+}
+
+/// Outline tracer state: the crack arena with its free list, and the finished loops.
+priv struct Tracer {
+    cracks: Vec<Crack>
+    free: u64
+    outlines: Vec<BlobOutline>
+}
+
+/// Traces every outline between ink and background from the top row down (`block_edges`).
+/// Ink connects diagonally; background does not.
+priv fn trace_outlines(ink: Vec<bool>, width: u64, height: u64) -> Vec<BlobOutline> {
+    let t = Tracer { cracks: [], free: NONE, outlines: [] }
+    let pending: Vec<u64> = Vec.filled(width + 1, NONE)
+    let blank: Vec<bool> = Vec.filled(width, false)
+    for row in 0..height {
+        trace_row(mut t, mut pending, ink.view_of()[row * width..(row + 1) * width], (height - 1 - row).to_i32())
+    }
+    trace_row(mut t, mut pending, blank, -1)
+    let Tracer { outlines, .. } = move t
+    outlines
+}
+
+/// Advances every open outline by one pixel row (`line_edges`).
+/// `pending[x]` holds the vertical edge that reaches this row at column `x`.
+priv fn trace_row(mut t: Tracer, mut pending: Vec<u64>, row: [bool], y: i32) {
+    let upper = false
+    let prev = false
+    let current = NONE
+    let width = row.len()
+    for col in 0..width {
+        let x = col.to_i32()
+        let pixel = row[col]
+        let above = pending[col]
+        if above == NONE {
+            if pixel != prev {
+                current = add_vertical(mut t, prev, current, x, y)
+                pending[col] = current
+                prev = pixel
+            }
+            current = if pixel != upper { add_horizontal(mut t, pixel, current, x, y) } else { NONE }
+            continue
+        }
+        upper = !upper
+        if pixel == prev {
+            if pixel == upper {
+                join_cracks(mut t, current, above)
+                current = NONE
+            } else {
+                current = add_horizontal(mut t, pixel, above, x, y)
+            }
+            pending[col] = NONE
+            continue
+        }
+        if pixel == upper {
+            pending[col] = add_vertical(mut t, prev, above, x, y)
+        } else if !pixel {
+            join_cracks(mut t, current, above)
+            current = add_horizontal(mut t, pixel, NONE, x, y)
+            pending[col] = add_vertical(mut t, prev, current, x, y)
+        } else {
+            let next = add_horizontal(mut t, pixel, above, x, y)
+            pending[col] = add_vertical(mut t, prev, current, x, y)
+            current = next
+        }
+        prev = pixel
+    }
+    // Close the row against the background to the right of the page.
+    let above = pending[width]
+    if current != NONE {
+        if above != NONE {
+            join_cracks(mut t, current, above)
+            pending[width] = NONE
+        } else {
+            pending[width] = add_vertical(mut t, prev, current, width.to_i32(), y)
+        }
+    } else if above != NONE {
+        pending[width] = add_vertical(mut t, prev, above, width.to_i32(), y)
+    }
+}
+
+/// Adds the edge between pixel `(x, y)` and the one above it, with ink kept on the left.
+priv fn add_horizontal(mut t: Tracer, ink_below: bool, join: u64, x: i32, y: i32) -> u64 {
+    if ink_below {
+        add_crack(mut t, join, x + 1, y + 1, 0u8)
+    } else {
+        add_crack(mut t, join, x, y + 1, 2u8)
+    }
+}
+
+/// Adds the edge between pixel `(x, y)` and the one to its left, with ink kept on the left.
+priv fn add_vertical(mut t: Tracer, ink_left: bool, join: u64, x: i32, y: i32) -> u64 {
+    if ink_left {
+        add_crack(mut t, join, x, y, 3u8)
+    } else {
+        add_crack(mut t, join, x, y + 1, 1u8)
+    }
+}
+
+/// Adds one crack and links it before or after `join`, whichever end it meets.
+priv fn add_crack(mut t: Tracer, join: u64, x: i32, y: i32, dir: u8) -> u64 {
+    let id = t.free
+    if id != NONE {
+        t.free = t.cracks[id].next
+    } else {
+        id = t.cracks.len()
+        t.cracks.push(Crack { x, y, dir, prev: id, next: id })
+    }
+    let prev = id
+    let next = id
+    if join != NONE {
+        let end = stepped(Point { x, y }, dir)
+        if end.x == t.cracks[join].x && end.y == t.cracks[join].y {
+            prev = t.cracks[join].prev
+            next = join
+        } else {
+            prev = join
+            next = t.cracks[join].next
+        }
+    }
+    t.cracks[id] = Crack { x, y, dir, prev, next }
+    t.cracks[prev].next = id
+    t.cracks[next].prev = id
+    id
+}
+
+/// Joins two outline ends that meet, emitting the outline when that closes a loop (`join_edges`).
+priv fn join_cracks(mut t: Tracer, a: u64, b: u64) {
+    let first = a
+    let second = b
+    let end = stepped(Point { x: t.cracks[a].x, y: t.cracks[a].y }, t.cracks[a].dir)
+    if end.x != t.cracks[b].x || end.y != t.cracks[b].y {
+        first = b
+        second = a
+    }
+    if t.cracks[first].next == second {
+        finish_outline(mut t, first)
+        let last = t.cracks[first].prev
+        t.cracks[last].next = t.free
+        t.free = first
+        return
+    }
+    let first_next = t.cracks[first].next
+    let second_prev = t.cracks[second].prev
+    t.cracks[second_prev].next = first_next
+    t.cracks[first_next].prev = second_prev
+    t.cracks[first].next = second
+    t.cracks[second].prev = first
+}
+
+/// Turns a closed ring of cracks into an outline starting at its top-left corner, unless it is
+/// too short or too long to matter (`complete_edge`).
+priv fn finish_outline(mut t: Tracer, first: u64) {
+    let length: u64 = 0
+    let turns: i32 = 0
+    let last_dir = t.cracks[t.cracks[first].prev].dir
+    let corner = first
+    let bounds = BlobBox {
+        left: t.cracks[first].x
+        bottom: t.cracks[first].y
+        right: t.cracks[first].x
+        top: t.cracks[first].y
+    }
+    let id = first
+    while true {
+        let c = t.cracks[id]
+        length += 1
+        if length > MAX_OUTLINE_STEPS {
+            return
+        }
+        turns += turn_between(last_dir, c.dir)
+        last_dir = c.dir
+        if c.y > bounds.top || (c.y == bounds.top && c.x < t.cracks[corner].x) {
+            corner = id
+        }
+        bounds = bounds.union(BlobBox { left: c.x, bottom: c.y, right: c.x, top: c.y })
+        id = c.next
+        if id == first {
+            break
+        }
+    }
+    if length < MIN_OUTLINE_STEPS || (turns != 4 && turns != -4) {
+        return
+    }
+    let steps: Vec<u8> = Vec.with_capacity(length)
+    let at = corner
+    for _ in 0..length {
+        steps.push(t.cracks[at].dir)
+        at = t.cracks[at].next
+    }
+    let start = Point { x: t.cracks[corner].x, y: t.cracks[corner].y }
+    t.outlines.push(BlobOutline { start, steps: move steps, bounds })
+}
+
+/// Quarter turns from chain code `from` to `to`: 1 anticlockwise, -1 clockwise.
+priv fn turn_between(from: u8, to: u8) -> i32 {
+    match (to + 4 - from) % 4 {
+        1 => 1
+        2 => 2
+        3 => -1
+        _ => 0
+    }
+}
+
+priv fn stepped(p: Point, dir: u8) -> Point {
+    Point { x: p.x + STEP_X[dir.to_u64()], y: p.y + STEP_Y[dir.to_u64()] }
+}
+
+/// True if `inner` lies inside `outer` (`C_OUTLINE::operator<`).
+priv fn is_inside(inner: BlobOutline, outer: BlobOutline) -> bool {
+    if !boxes_touch(inner.bounds, outer.bounds) {
+        return false
+    }
+    let at = inner.start
+    for step in inner.steps {
+        let winding = winding_number(outer, at)
+        if winding != ON_OUTLINE {
+            return winding != 0
+        }
+        at = stepped(at, step)
+    }
+    // Every corner of `inner` touches `outer`, so test the other way round.
+    at = outer.start
+    for step in outer.steps {
+        let winding = winding_number(inner, at)
+        if winding != ON_OUTLINE {
+            return winding == 0
+        }
+        at = stepped(at, step)
+    }
+    true
+}
+
+/// Number of times the outline winds around `p`, or `ON_OUTLINE` if it passes through it.
+priv fn winding_number(o: BlobOutline, p: Point) -> i32 {
+    let count: i32 = 0
+    let x = o.start.x - p.x
+    let y = o.start.y - p.y
+    for step in o.steps {
+        match step {
+            0 => { x -= 1 }
+            1 => {
+                if y == 1 {
+                    if x == 0 { return ON_OUTLINE }
+                    if x > 0 { count -= 1 }
+                }
+                y -= 1
+            }
+            2 => { x += 1 }
+            _ => {
+                if y == 0 {
+                    if x == 0 { return ON_OUTLINE }
+                    if x > 0 { count += 1 }
+                }
+                y += 1
+            }
+        }
+    }
+    count
+}
+
+/// Component under construction: its outlines in output order plus the measurements the noise
+/// filter needs.
+priv struct Component {
+    box: BlobBox
+    /// Ink area of the outer outline and everything nested in it (`C_OUTLINE::area`).
+    area: i64
+    outlines: Vec<u64>
+}
+
+/// Outlines grouped by the 16-pixel bucket holding their bottom-left corner (`OL_BUCKETS`).
+priv struct Buckets {
+    columns: u64
+    lists: Vec<Vec<u64>>
+}
+
+@derive(Copy)
+priv struct BucketRange {
+    first_col: u64
+    last_col: u64
+    first_row: u64
+    last_row: u64
+}
+
+priv fn buckets_under(b: BlobBox) -> BucketRange {
+    BucketRange {
+        first_col: (b.left / OUTLINE_BUCKET).to_u64()
+        last_col: (b.right / OUTLINE_BUCKET).to_u64()
+        first_row: (b.bottom / OUTLINE_BUCKET).to_u64()
+        last_row: (b.top / OUTLINE_BUCKET).to_u64()
+    }
+}
+
+/// Groups outlines into components (`outlines_to_blobs`), reversing the outlines of components
+/// that run clockwise.
+priv fn nest_outlines(mut outlines: Vec<BlobOutline>, width: i32, height: i32) -> Vec<Component> {
+    let columns = (width / OUTLINE_BUCKET + 1).to_u64()
+    let rows = (height / OUTLINE_BUCKET + 1).to_u64()
+    let buckets = Buckets { columns, lists: Vec.from_fn(columns * rows) { _ => [] } }
+    for i in 0..outlines.len() {
+        let at = buckets_under(outlines[i].bounds)
+        buckets.lists[at.first_row * columns + at.first_col].push(i)
+    }
+
+    let components: Vec<Component> = []
+    for bucket in 0..buckets.lists.len() {
+        while !buckets.lists[bucket].is_empty() {
+            let outer = take_outermost(outlines, mut buckets.lists[bucket])
+            let nested = count_nested(outlines, buckets, outer, MAX_NESTED_OUTLINES)
+            let is_character = nested <= MAX_NESTED_OUTLINES
+            let family: Vec<u64> = [outer]
+            if is_character && nested > 0 {
+                take_nested(outlines, mut buckets, outer, mut family)
+            }
+            add_components(mut outlines, family, is_character, mut components)
+        }
+    }
+    components
+}
+
+/// Removes and returns the outline that contains the others it overlaps in the bucket.
+priv fn take_outermost(outlines: Vec<BlobOutline>, mut list: Vec<u64>) -> u64 {
+    let outermost: u64 = 0
+    for i in 1..list.len() {
+        if is_inside(outlines[list[outermost]], outlines[list[i]]) {
+            outermost = i
+        }
+    }
+    let id = list[outermost]
+    list.retain { other => other != id }
+    id
+}
+
+/// Counts the outlines inside `outer`, weighting deeper nesting, and returns more than `limit`
+/// when `outer` looks like a frame around text (`OL_BUCKETS::count_children`).
+priv fn count_nested(outlines: Vec<BlobOutline>, buckets: Buckets, outer: u64, limit: i32) -> i32 {
+    let children: i32 = 0
+    let grandchildren: i32 = 0
+    let bounds = outlines[outer].bounds
+    let frame_area = (box_area(bounds).to_f64() * BOX_AREA_FRACTION).to_f32()
+    let may_be_frame = outlines[outer].area().abs().to_f32() >= frame_area
+    let range = buckets_under(bounds)
+    for row in range.first_row..=range.last_row {
+        for col in range.first_col..=range.last_col {
+            for id in buckets.lists[row * buckets.columns + col] {
+                if id == outer || !is_inside(outlines[id], outlines[outer]) {
+                    continue
+                }
+                children += 1
+                if children <= limit {
+                    let room = (limit - children) / GRANDCHILD_WEIGHT
+                    grandchildren += if room > 0 {
+                        count_nested(outlines, buckets, id, room) * GRANDCHILD_WEIGHT
+                    } else {
+                        count_nested(outlines, buckets, id, 1)
+                    }
+                }
+                if children + grandchildren > limit {
+                    return children + grandchildren
+                }
+                let child_area = outlines[id].area().abs().to_f64()
+                if may_be_frame && child_area < box_area(outlines[id].bounds).to_f64() * CHILD_AREA_FRACTION {
+                    return limit + 1
+                }
+            }
+        }
+    }
+    children + grandchildren
+}
+
+/// Moves every outline inside `outer` from the buckets to `family` (`extract_children`).
+priv fn take_nested(outlines: Vec<BlobOutline>, mut buckets: Buckets, outer: u64, mut family: Vec<u64>) {
+    let range = buckets_under(outlines[outer].bounds)
+    for row in range.first_row..=range.last_row {
+        for col in range.first_col..=range.last_col {
+            let at = row * buckets.columns + col
+            let taken = [id for id in buckets.lists[at] if is_inside(outlines[id], outlines[outer])]
+            if taken.is_empty() {
+                continue
+            }
+            buckets.lists[at].retain { id => !taken.contains(id) }
+            for id in taken {
+                family.push(id)
+            }
+        }
+    }
+}
+
+/// Outline with the outlines directly inside it.
+priv struct Nested {
+    id: u64
+    children: Vec<Nested>
+}
+
+/// Arranges one family of outlines by containment and adds the components that qualify as
+/// characters (`C_BLOB::ConstructBlobsFromOutlines`).
+priv fn add_components(
+    mut outlines: Vec<BlobOutline>,
+    family: Vec<u64>,
+    is_character: bool,
+    mut components: Vec<Component>,
+) {
+    if !is_character {
+        return
+    }
+    let roots: Vec<Nested> = []
+    for id in family {
+        place_outline(outlines, mut roots, id)
+    }
+    // A root whose child runs the same way lost an outline in between, so its children stand alone.
+    roots.reverse()
+    while roots.try_pop() is .Some(root) {
+        if !is_legally_nested(outlines, root) {
+            let Nested { children, .. } = move root
+            children.reverse()
+            for child in move children {
+                roots.push(move child)
+            }
+            continue
+        }
+        if outlines[root.id].area() < 0 {
+            reverse_nested(mut outlines, root)
+        }
+        let ids: Vec<u64> = []
+        let area = flatten_nested(outlines, root, mut ids)
+        components.push(Component { box: outlines[root.id].bounds, area, outlines: move ids })
+    }
+}
+
+/// Inserts outline `id` at its place in the containment tree (`position_outline`).
+priv fn place_outline(outlines: Vec<BlobOutline>, mut siblings: Vec<Nested>, id: u64) {
+    for i in 0..siblings.len() {
+        if is_inside(outlines[siblings[i].id], outlines[id]) {
+            // `id` takes this sibling's place and adopts it and any later sibling inside `id`.
+            let node = Nested { id, children: [] }
+            let rest: Vec<Nested> = []
+            while siblings.len() > i {
+                if siblings.try_pop() is .Some(sibling) {
+                    rest.push(move sibling)
+                }
+            }
+            let outside: Vec<Nested> = []
+            while rest.try_pop() is .Some(sibling) {
+                if is_inside(outlines[sibling.id], outlines[id]) {
+                    node.children.push(move sibling)
+                } else {
+                    outside.push(move sibling)
+                }
+            }
+            siblings.push(move node)
+            for sibling in move outside {
+                siblings.push(move sibling)
+            }
+            return
+        }
+        if is_inside(outlines[id], outlines[siblings[i].id]) {
+            place_outline(outlines, mut siblings[i].children, id)
+            return
+        }
+    }
+    siblings.push(Nested { id, children: [] })
+}
+
+/// True if each outline runs the opposite way to the one around it (`IsLegallyNested`).
+priv fn is_legally_nested(outlines: Vec<BlobOutline>, node: Nested) -> bool {
+    let area = outlines[node.id].area()
+    for child in node.children {
+        if outlines[child.id].area() * area > 0 || !is_legally_nested(outlines, child) {
+            return false
+        }
+    }
+    true
+}
+
+/// Walks an outline the other way round from the same corner (`C_OUTLINE::reverse`).
+priv fn reverse_outline(mut outline: BlobOutline) {
+    outline.steps.reverse()
+    for step in mut outline.steps {
+        step = (step + 2) % 4
+    }
+}
+
+/// Reverses an outline and everything inside it.
+priv fn reverse_nested(mut outlines: Vec<BlobOutline>, node: Nested) {
+    reverse_outline(mut outlines[node.id])
+    for child in node.children {
+        reverse_nested(mut outlines, child)
+    }
+}
+
+/// Appends an outline and its descendants in depth-first order and returns their summed area.
+priv fn flatten_nested(outlines: Vec<BlobOutline>, node: Nested, mut ids: Vec<u64>) -> i64 {
+    ids.push(node.id)
+    let area = outlines[node.id].area()
+    for child in node.children {
+        area += flatten_nested(outlines, child, mut ids)
+    }
+    area
+}
+
+/// Drops noise and oversized components from `kept` (`Textord::filter_noise_blobs`), reproducing
+/// the order in which its list iterators put solid components back.
+/// `small` carries the low components from one pass to the next.
+priv fn filter_noise(components: Vec<Component>, mut kept: Vec<u64>, mut small: Vec<u64>) {
+    let shaped: Vec<u64> = []
+    let solid: Vec<u64> = []
+    for id in kept {
+        let box = components[id].box
+        if box.height() < MAX_NOISE_HEIGHT {
+            continue
+        }
+        if components[id].area.to_f64() >= box_area(box).to_f64() * NOISE_AREA_RATIO {
+            solid.push(id)
+        } else {
+            shaped.push(id)
+        }
+    }
+    let x_height = height_percentile(components, shaped)
+    let max_height = (x_height.to_f64() * MAX_HEIGHT_X_HEIGHTS).ceil().to_f32()
+    let min_height = (x_height / 2.0f32).floor()
+    let max_width = (x_height.to_f64() * MAX_WIDTH_X_HEIGHTS).ceil().to_f32()
+
+    // Each list keeps its first element in front of everything the pass inserts.
+    insert_after_first(mut small, solid)
+    let restored: Vec<u64> = []
+    let low: Vec<u64> = []
+    for id in small {
+        let height = components[id].box.height().to_f32()
+        if height > max_height {
+            continue
+        }
+        if height >= min_height { restored.push(id) } else { low.push(id) }
+    }
+    insert_after_first(mut shaped, restored)
+
+    // Tesseract starts this scan at the component it restored last, wrapping around.
+    let scan_start: u64 = if restored.is_empty() {
+        0
+    } else if shaped.len() > restored.len() {
+        restored.len()
+    } else {
+        restored.len() - 1
+    }
+    let newly_low: Vec<u64> = []
+    for i in 0..shaped.len() {
+        let id = shaped[(scan_start + i) % shaped.len()]
+        if components[id].box.height().to_f32() < min_height {
+            newly_low.push(id)
+        }
+    }
+    shaped.retain { id =>
+        let height = components[id].box.height().to_f32()
+        height >= min_height && height <= max_height && components[id].box.width().to_f32() <= max_width
+    }
+    insert_after_first(mut low, newly_low)
+    kept = move shaped
+    small = move low
+}
+
+/// Inserts `added` after the first element of `list`, or fills an empty list with it.
+priv fn insert_after_first(mut list: Vec<u64>, added: Vec<u64>) {
+    if added.is_empty() {
+        return
+    }
+    let at: u64 = if list.is_empty() { 0 } else { 1 }
+    let merged: Vec<u64> = Vec.with_capacity(list.len() + added.len())
+    for i in 0..at {
+        merged.push(list[i])
+    }
+    for id in added {
+        merged.push(id)
+    }
+    for i in at..list.len() {
+        merged.push(list[i])
+    }
+    list = move merged
+}
+
+/// Interpolated 75th percentile of component heights (`STATS::ile`).
+priv fn height_percentile(components: Vec<Component>, ids: Vec<u64>) -> f32 {
+    if ids.is_empty() {
+        return 0.0f32
+    }
+    let counts: Vec<u64> = Vec.filled(MAX_HEIGHT_BUCKET + 1, 0u64)
+    for id in ids {
+        counts[std.num.min(components[id].box.height().to_u64(), MAX_HEIGHT_BUCKET)] += 1
+    }
+    let target = std.num.max(ids.len().to_f64() * X_HEIGHT_PERCENTILE, 1.0)
+    let sum: u64 = 0
+    for height in 0..=MAX_HEIGHT_BUCKET {
+        sum += counts[height]
+        if sum.to_f64() >= target {
+            return ((height + 1).to_f64() - (sum.to_f64() - target) / counts[height].to_f64()).to_f32()
+        }
+    }
+    MAX_HEIGHT_BUCKET.to_f32()
+}

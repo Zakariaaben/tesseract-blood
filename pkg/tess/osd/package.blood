@@ -1,0 +1,9 @@
+/// Tesseract orientation and script detection (OSD): the static legacy classifier in
+/// `osd.traineddata` run over page components in four rotations.
+Package {
+    name: "tess.osd"
+    src: "."
+    caps: []
+    deps: [Dep { name: "tess.data" }, Dep { name: "tess.img" }]
+    test_caps: [.Fs]
+}

@@ -1,0 +1,455 @@
+namespace tess.osd
+
+/// Buckets per axis in a class pruner table (`NUM_CP_BUCKETS`).
+priv const PRUNER_BUCKETS: u64 = 24
+
+/// Quantized `(x, y, theta)` cells in a class pruner table.
+priv const PRUNER_CELLS: u64 = 13_824
+
+/// Classes covered by one class pruner (`CLASSES_PER_CP`).
+priv const CLASSES_PER_PRUNER: u64 = 32
+
+/// `u32` words per pruner cell (`WERDS_PER_CP_VECTOR`), 16 two-bit class weights each.
+priv const WORDS_PER_PRUNER: u64 = 2
+
+/// Integer protos in one proto set (`PROTOS_PER_PROTO_SET`).
+priv const PROTOS_PER_SET: u64 = 64
+
+/// `u32` words in one proto pruner: 3 axes of 64 buckets holding 64 proto bits.
+priv const PROTO_PRUNER_WORDS: u64 = 384
+
+/// Proto sets a class may hold (`MAX_NUM_PROTO_SETS`).
+priv const MAX_PROTO_SETS: u64 = 8
+
+/// Configs a class may hold (`MAX_NUM_CONFIGS`), and the limit before format version 3.
+priv const MAX_CONFIGS: u64 = 64
+priv const OLD_MAX_CONFIGS: u64 = 32
+
+/// Class ids accepted by the legacy classifier (`MAX_NUM_CLASSES`).
+priv const MAX_CLASSES: u64 = 32_767
+
+/// Expected feature count of a class missing from `pffmtable` (`MAX_CUTOFF`).
+priv const MISSING_CUTOFF: u16 = 1000
+
+/// `FontInfo::properties` bit set for blackletter fonts.
+priv const FONT_FRAKTUR: u32 = 16
+
+/// Dimensions of a character normalization prototype: y, length, rx, ry.
+priv const NORM_PARAMS: u64 = 4
+
+/// One line-segment prototype in integer form (`INT_PROTO_STRUCT`).
+/// `configs` holds the first configuration word, the only one Tesseract matches against.
+@derive(Copy, Eq, Show)
+pub struct IntProto {
+    pub a: i8
+    pub b: u8
+    pub c: i8
+    pub angle: u8
+    pub configs: u32
+}
+
+/// Shape of one class in the flat template arenas (`INT_CLASS_STRUCT`).
+@derive(Copy, Eq, Show)
+pub struct IntClass {
+    pub num_protos: u64
+    pub num_proto_sets: u64
+    pub num_configs: u64
+    pub font_set_id: i32
+    /// Index of this class's first proto set in the template arenas.
+    priv first_set: u64
+    /// Index of this class's first configuration length.
+    priv first_config: u64
+}
+
+/// Pre-trained integer templates from `inttemp` (`INT_TEMPLATES_STRUCT` plus its font tables).
+/// Per-class arrays live in shared arenas, and the pruner tables are stored cell-first so
+/// one feature reads one contiguous run of words covering every class.
+pub struct IntTemplates {
+    priv version: u32
+    priv num_pruners: u64
+    priv pruner_words: Vec<u32>
+    priv classes: Vec<IntClass>
+    priv config_lengths: Vec<u16>
+    priv proto_lengths: Vec<u8>
+    priv proto_pruners: Vec<u32>
+    priv protos: Vec<IntProto>
+    priv font_properties: Vec<u32>
+    priv font_sets: Vec<Vec<i32>>
+}
+
+/// Character normalization prototype for one class (`PROTOTYPE` in `normproto`).
+/// Values are ordered y centre, outline length, x-axis radius, y-axis radius.
+@derive(Copy, Eq, Show)
+pub struct NormProto {
+    pub class_id: u32
+    pub mean: [f32; 4]
+    pub weight: [f32; 4]
+}
+
+/// Format version of the `inttemp` data.
+pub fn IntTemplates.version(t: IntTemplates) -> u32 {
+    t.version
+}
+
+/// Number of classes with templates.
+pub fn IntTemplates.num_classes(t: IntTemplates) -> u64 {
+    t.classes.len()
+}
+
+/// Number of class pruner tables, each covering 32 classes.
+pub fn IntTemplates.num_pruners(t: IntTemplates) -> u64 {
+    t.num_pruners
+}
+
+/// Total number of 64-proto sets across all classes.
+pub fn IntTemplates.num_proto_sets(t: IntTemplates) -> u64 {
+    t.proto_pruners.len() / PROTO_PRUNER_WORDS
+}
+
+/// Number of fonts named by the templates.
+pub fn IntTemplates.num_fonts(t: IntTemplates) -> u64 {
+    t.font_properties.len()
+}
+
+/// Number of font sets that map class configurations to fonts.
+pub fn IntTemplates.num_font_sets(t: IntTemplates) -> u64 {
+    t.font_sets.len()
+}
+
+/// Returns class `id`, or `.None` if it has no templates.
+pub fn IntTemplates.class(t: IntTemplates, id: u64) -> Option<IntClass> {
+    if id < t.classes.len() { .Some(t.classes[id]) } else { .None }
+}
+
+/// Two-bit weight of class `id` for features in cell `(x, y, theta)` of the pruner table.
+pub fn IntTemplates.pruner_weight(t: IntTemplates, id: u64, x: u64, y: u64, theta: u64) -> u32 {
+    let cell = (x * PRUNER_BUCKETS + y) * PRUNER_BUCKETS + theta
+    let word = t.pruner_words[cell * t.num_pruners * WORDS_PER_PRUNER + id / 16]
+    (word >> ((id % 16) * 2).to_u32()) & 3
+}
+
+/// Returns proto `index` of class `id`, or `.None` if either is out of range.
+pub fn IntTemplates.proto(t: IntTemplates, id: u64, index: u64) -> Option<IntProto> {
+    if id >= t.classes.len() || index >= t.classes[id].num_protos {
+        return .None
+    }
+    .Some(t.protos[t.classes[id].first_set * PROTOS_PER_SET + index])
+}
+
+/// Returns the font used by configuration `config` of class `id`, if the templates name one.
+priv fn font_of_config(t: IntTemplates, id: u64, config: u64) -> Option<u32> {
+    let set_id = t.classes[id].font_set_id
+    if set_id < 0 {
+        return .None
+    }
+    .Some(t.font_sets[set_id.to_u64()][config].to_u32())
+}
+
+/// True if font `font_id` is a blackletter font.
+priv fn is_fraktur_font(t: IntTemplates, font_id: u32) -> bool {
+    match t.font_properties.get_view(font_id.to_u64()) {
+        .Some(properties) => (properties & FONT_FRAKTUR) != 0
+        .None => false
+    }
+}
+
+/// Parses an `inttemp` component (`Classify::ReadIntTemplates`), format versions 2 and up.
+pub fn IntTemplates.parse(mut r: tess.data.Reader) -> IntTemplates fails { Error } {
+    let _ = take_u32(mut r)?
+    let marker = take_i32(mut r)?
+    let num_pruners = take_u32(mut r)?.to_u64()
+    if marker >= 0 {
+        fail .MalformedTemplates { reason: "inttemp predates versioned templates" }
+    }
+    let version = marker.to_i64().abs().to_u32()
+    if version < 2 {
+        fail .MalformedTemplates { reason: "inttemp version 1 is not supported" }
+    }
+    let num_classes = take_u32(mut r)?.to_u64()
+    if num_classes == 0 || num_classes > MAX_CLASSES {
+        fail .MalformedTemplates { reason: "class count out of range" }
+    }
+    if num_pruners * CLASSES_PER_PRUNER < num_classes || num_pruners > MAX_CLASSES / CLASSES_PER_PRUNER + 1 {
+        fail .MalformedTemplates { reason: "class pruner count does not match the class count" }
+    }
+
+    let t = IntTemplates {
+        version
+        num_pruners
+        pruner_words: parse_pruners(mut r, num_pruners)?
+        classes: Vec.with_capacity(num_classes)
+        config_lengths: []
+        proto_lengths: []
+        proto_pruners: []
+        protos: []
+        font_properties: []
+        font_sets: []
+    }
+    for _ in 0..num_classes {
+        parse_class(mut r, mut t)?
+    }
+    if version >= 4 {
+        parse_font_tables(mut r, mut t)?
+        for class in t.classes {
+            if class.num_configs == 0 || class.font_set_id < 0 {
+                continue
+            }
+            let set_id = class.font_set_id.to_u64()
+            if set_id >= t.font_sets.len() || t.font_sets[set_id].len() < class.num_configs {
+                fail .MalformedTemplates { reason: "class configuration without a font" }
+            }
+        }
+    }
+    t
+}
+
+/// Reads the class pruners, interleaving them so each cell's words for all classes are adjacent.
+priv fn parse_pruners(mut r: tess.data.Reader, num_pruners: u64) -> Vec<u32> fails { Error } {
+    let cell_words = num_pruners * WORDS_PER_PRUNER
+    let table_bytes = PRUNER_CELLS * WORDS_PER_PRUNER * 4
+    if num_pruners * table_bytes > r.remaining() {
+        fail .MalformedTemplates { reason: "truncated class pruners" }
+    }
+    let words: Vec<u32> = Vec.filled(PRUNER_CELLS * cell_words, 0u32)
+    for pruner in 0..num_pruners {
+        for cell in 0..PRUNER_CELLS {
+            let at = cell * cell_words + pruner * WORDS_PER_PRUNER
+            for word in 0..WORDS_PER_PRUNER {
+                words[at + word] = take_u32(mut r)?
+            }
+        }
+    }
+    words
+}
+
+priv fn parse_class(mut r: tess.data.Reader, mut t: IntTemplates) fails { Error } {
+    let num_protos = take_u16(mut r)?.to_u64()
+    let num_proto_sets = take_u8(mut r)?.to_u64()
+    let num_configs = take_u8(mut r)?.to_u64()
+    let config_limit = if t.version < 3 { OLD_MAX_CONFIGS } else { MAX_CONFIGS }
+    if num_proto_sets > MAX_PROTO_SETS || num_protos > num_proto_sets * PROTOS_PER_SET
+        || num_configs > config_limit
+    {
+        fail .MalformedTemplates { reason: "class sizes out of range" }
+    }
+
+    let first_config = t.config_lengths.len()
+    let stored_configs = if t.version < 4 { config_limit } else { num_configs }
+    for _ in 0..stored_configs {
+        t.config_lengths.push(take_u16(mut r)?)
+    }
+    let first_set = t.proto_lengths.len() / PROTOS_PER_SET
+    for _ in 0..num_proto_sets * PROTOS_PER_SET {
+        t.proto_lengths.push(take_u8(mut r)?)
+    }
+    for _ in 0..num_proto_sets {
+        for _ in 0..PROTO_PRUNER_WORDS {
+            t.proto_pruners.push(take_u32(mut r)?)
+        }
+        for _ in 0..PROTOS_PER_SET {
+            let a = take_u8(mut r)?.to_i8()
+            let b = take_u8(mut r)?
+            let c = take_u8(mut r)?.to_i8()
+            let angle = take_u8(mut r)?
+            let configs = take_u32(mut r)?
+            if t.version >= 3 {
+                let _ = take_u32(mut r)?
+            }
+            t.protos.push(IntProto { a, b, c, angle, configs })
+        }
+    }
+    let font_set_id = if t.version < 4 { -1i32 } else { take_i32(mut r)? }
+    t.classes.push(IntClass { num_protos, num_proto_sets, num_configs, font_set_id, first_set, first_config })
+}
+
+/// Reads the font names and properties, skips their spacing tables, and reads the font sets.
+priv fn parse_font_tables(mut r: tess.data.Reader, mut t: IntTemplates) fails { Error } {
+    let num_fonts = take_table_size(mut r)?
+    for _ in 0..num_fonts {
+        let name_len = take_u32(mut r)?.to_u64()
+        skip_bytes(mut r, name_len)?
+        t.font_properties.push(take_u32(mut r)?)
+    }
+    if t.version >= 5 {
+        let num_spacings = take_table_size(mut r)?
+        for _ in 0..num_spacings {
+            let num_entries = take_u32(mut r)?
+            for _ in 0..num_entries {
+                skip_bytes(mut r, 4)?
+                if take_i32(mut r)? > 0 {
+                    let num_ids = take_u32(mut r)?.to_u64()
+                    skip_bytes(mut r, num_ids * 4)?
+                    let num_gaps = take_u32(mut r)?.to_u64()
+                    skip_bytes(mut r, num_gaps * 2)?
+                }
+            }
+        }
+    }
+    let num_sets = take_table_size(mut r)?
+    for _ in 0..num_sets {
+        let fonts = try { r.next_i32_vec()? } catch { e => fail .Data(e) }
+        t.font_sets.push(move fonts)
+    }
+}
+
+/// Reads the reserved and used sizes that head a serialized `GenericVector`.
+priv fn take_table_size(mut r: tess.data.Reader) -> u64 fails { Error } {
+    let reserved = take_i32(mut r)?
+    let used = take_i32(mut r)?
+    if used < 0 || used > reserved || used.to_u64() > r.remaining() {
+        fail .MalformedTemplates { reason: "font table size out of range" }
+    }
+    used.to_u64()
+}
+
+/// Parses `pffmtable` (`Classify::ReadNewCutoffs`): the expected number of features of each class,
+/// indexed by class id.
+pub fn parse_cutoffs(bytes: [u8], unicharset: tess.data.Unicharset) -> Vec<u16> fails { Error } {
+    let cutoffs: Vec<u16> = Vec.filled(unicharset.len(), MISSING_CUTOFF)
+    let r = tess.data.Reader.new(bytes)
+    while next_line(mut r)? is .Some(line) {
+        let tokens = std.text.split_whitespace(line)
+        if tokens.len() < 2 {
+            break
+        }
+        let .Some(id) = class_id_of(unicharset, tokens[0]) else {
+            fail .MalformedCutoffs { reason: "class is not in the unicharset" }
+        }
+        let .Some(cutoff) = parse_count(tokens[1], std.u16.MAX.to_u64()) else {
+            fail .MalformedCutoffs { reason: "invalid feature count" }
+        }
+        cutoffs[id.to_u64()] = cutoff.to_u16()
+    }
+    cutoffs
+}
+
+/// Parses `normproto` (`Classify::ReadNormProtos`) into one flat list of prototypes.
+pub fn parse_norm_protos(bytes: [u8], unicharset: tess.data.Unicharset) -> Vec<NormProto> fails { Error } {
+    let r = tess.data.Reader.new(bytes)
+    let .Some(head) = next_line(mut r)? else {
+        fail .MalformedNormProto { reason: "empty normproto" }
+    }
+    let .Some(num_params) = parse_count(head.trim(), NORM_PARAMS) else {
+        fail .MalformedNormProto { reason: "invalid parameter count" }
+    }
+    if num_params != NORM_PARAMS {
+        fail .MalformedNormProto { reason: "expected four normalization parameters" }
+    }
+    for _ in 0..NORM_PARAMS {
+        let .Some(range) = next_line(mut r)? else {
+            fail .MalformedNormProto { reason: "missing parameter description" }
+        }
+        if std.text.split_whitespace(range).len() != 4 {
+            fail .MalformedNormProto { reason: "invalid parameter description" }
+        }
+    }
+
+    let protos: Vec<NormProto> = Vec.with_capacity(unicharset.len())
+    while next_line(mut r)? is .Some(line) {
+        let tokens = std.text.split_whitespace(line)
+        if tokens.is_empty() {
+            continue
+        }
+        if tokens.len() != 2 {
+            fail .MalformedNormProto { reason: "expected a class and its prototype count" }
+        }
+        let .Some(count) = parse_count(tokens[1], bytes.len()) else {
+            fail .MalformedNormProto { reason: "invalid prototype count" }
+        }
+        let class_id = unicharset.id_of(tokens[0])
+        for _ in 0..count {
+            let (mean, weight) = parse_norm_proto(mut r)?
+            // Tesseract also reads past prototypes of characters outside the unicharset.
+            if class_id is .Some(id) {
+                protos.push(NormProto { class_id: id, mean, weight })
+            }
+        }
+    }
+    protos
+}
+
+/// Reads one elliptical prototype and returns its mean and inverse variance.
+priv fn parse_norm_proto(mut r: tess.data.Reader) -> ([f32; 4], [f32; 4]) fails { Error } {
+    let .Some(style) = next_line(mut r)? else {
+        fail .MalformedNormProto { reason: "missing prototype" }
+    }
+    let tokens = std.text.split_whitespace(style)
+    if tokens.len() != 3 || !tokens[1].starts_with("e") {
+        fail .MalformedNormProto { reason: "expected an elliptical prototype" }
+    }
+    let mean = parse_norm_params(mut r)?
+    let weight = parse_norm_params(mut r)?
+    for i in 0..NORM_PARAMS {
+        if weight[i] <= 0.0f32 {
+            fail .MalformedNormProto { reason: "prototype variance must be positive" }
+        }
+        weight[i] = 1.0f32 / weight[i]
+    }
+    (mean, weight)
+}
+
+priv fn parse_norm_params(mut r: tess.data.Reader) -> [f32; 4] fails { Error } {
+    let .Some(line) = next_line(mut r)? else {
+        fail .MalformedNormProto { reason: "missing prototype parameters" }
+    }
+    let tokens = std.text.split_whitespace(line)
+    if tokens.len() != NORM_PARAMS {
+        fail .MalformedNormProto { reason: "expected four prototype parameters" }
+    }
+    let params: [f32; 4] = [0.0f32; 4]
+    for i in 0..NORM_PARAMS {
+        params[i] = try {
+            std.num.parse_f64(tokens[i])?.to_f32()
+        } catch {
+            std.Malformed { .. } => fail .MalformedNormProto { reason: "invalid prototype parameter" }
+        }
+    }
+    params
+}
+
+/// Looks up a class by the text used in `pffmtable`, where `NULL` stands for the space.
+priv fn class_id_of(unicharset: tess.data.Unicharset, text: str) -> Option<u32> {
+    if text == "NULL" { unicharset.id_of(" ") } else { unicharset.id_of(text) }
+}
+
+/// Parses a decimal count no larger than `max`.
+priv fn parse_count(text: str, max: u64) -> Option<u64> {
+    try {
+        let count = std.num.parse_u64(text)?
+        if count <= max { .Some(count) } else { .None }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn next_line(mut r: tess.data.Reader) -> Option<str> fails { Error } {
+    let at = r.pos()
+    match r.next_line_bytes() {
+        .Some(raw) => try {
+            .Some(std.text.from_utf8_slice(raw)?)
+        } catch {
+            std.Malformed { .. } => fail .Data(.InvalidUtf8 { at })
+        }
+        .None => .None
+    }
+}
+
+priv fn take_u8(mut r: tess.data.Reader) -> u8 fails { Error } {
+    try { r.next_u8()? } catch { e => fail .Data(e) }
+}
+
+priv fn take_u16(mut r: tess.data.Reader) -> u16 fails { Error } {
+    try { r.next_u16()? } catch { e => fail .Data(e) }
+}
+
+priv fn take_u32(mut r: tess.data.Reader) -> u32 fails { Error } {
+    try { r.next_u32()? } catch { e => fail .Data(e) }
+}
+
+priv fn take_i32(mut r: tess.data.Reader) -> i32 fails { Error } {
+    try { r.next_i32()? } catch { e => fail .Data(e) }
+}
+
+priv fn skip_bytes(mut r: tess.data.Reader, count: u64) fails { Error } {
+    try { r.skip(count)? } catch { e => fail .Data(e) }
+}

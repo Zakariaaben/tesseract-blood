@@ -1,0 +1,421 @@
+namespace tess.osd
+
+/// Components sampled from a page at most: five times `min_characters_to_try`.
+priv const MAX_SAMPLES: u64 = 250
+
+/// Fewest components that give a reliable answer: half of `min_characters_to_try`.
+priv const MIN_SAMPLES: u64 = 25
+
+/// Script ids that can hold a score (`kMaxNumberOfScripts`).
+priv const MAX_SCRIPTS: u64 = 120
+
+/// Lead over the runner-up at which script confidence is 1 (`kScriptAcceptRatio`).
+priv const SCRIPT_ACCEPT_RATIO: f32 = 1.3
+
+/// Scripts within this certainty of the best one make a character ambiguous
+/// (`kNonAmbiguousMargin`).
+priv const AMBIGUITY_MARGIN: f32 = 1.0
+
+/// How much a Han character counts towards Korean and Japanese.
+priv const HAN_IN_KOREAN: f32 = 0.7
+priv const HAN_IN_JAPANESE: f32 = 0.3
+
+/// Orientation and script of a page, as `tesseract --psm 0` reports them.
+///
+/// `orientation_id` counts the quarter turns anticlockwise that make the text upright, and
+/// `orientation_deg` is that angle (Tesseract's "Orientation in degrees"). Tesseract's "Rotate"
+/// line is the same correction measured clockwise: see `OsdResult.rotate_deg`.
+@derive(Eq, Show)
+pub struct OsdResult {
+    pub orientation_deg: u32
+    pub orientation_id: u32
+    /// Log-likelihood lead of the best orientation over the second best.
+    pub orientation_conf: f32
+    pub script_id: u32
+    pub script_name: str
+    /// Lead of the best script over the second best; above 1 is a confident answer.
+    pub script_conf: f32
+    pub blobs_evaluated: u64
+}
+
+/// Clockwise rotation in degrees that makes the page upright (Tesseract's "Rotate" line).
+pub fn OsdResult.rotate_deg(result: OsdResult) -> u32 {
+    (360 - result.orientation_deg) % 360
+}
+
+/// Loaded `osd.traineddata`: the static classifier and the script table it votes with.
+pub struct OsdModel {
+    priv classifier: StaticClassifier
+    priv scripts: ScriptTable
+}
+
+/// Loads the unicharset, `inttemp`, `pffmtable`, and `normproto` components of a traineddata
+/// file.
+pub fn OsdModel.from_tessdata(td: tess.data.Tessdata) -> OsdModel fails { Error } {
+    if !td.has_component(.Inttemp) || !td.has_component(.Pffmtable) || !td.has_component(.Normproto) {
+        fail .MissingTemplates
+    }
+    if td.has_component(.ShapeTable) {
+        // Shape tables renumber the classes; no OSD model has one.
+        fail .MalformedTemplates { reason: "templates indexed by shape are not OSD templates" }
+    }
+    let unicharset = try {
+        tess.data.Unicharset.parse(component(td, .Unicharset)?)?
+    } catch {
+        e => fail .Data(e)
+    }
+    let reader = try { td.reader(.Inttemp)? } catch { e => fail .Data(e) }
+    let templates = IntTemplates.parse(mut reader)?
+    let cutoffs = parse_cutoffs(td.component(.Pffmtable) ?? b"", unicharset)?
+    let norm_protos = parse_norm_protos(td.component(.Normproto) ?? b"", unicharset)?
+    OsdModel {
+        classifier: StaticClassifier.new(move templates, move cutoffs, move norm_protos, unicharset)?
+        scripts: ScriptTable.new(unicharset)
+    }
+}
+
+/// Borrows the classifier and its template tables.
+pub fn OsdModel.classifier(model: OsdModel) -> view StaticClassifier {
+    model.classifier
+}
+
+/// Detects the orientation and script of a page image (`orientation_and_script_detection`).
+/// Rule lines and photos count as components here; run page layout first and use
+/// `OsdModel.detect_blobs` for pages that contain them.
+pub fn OsdModel.detect_gray(model: OsdModel, img: tess.img.GrayImage) -> OsdResult fails { Error } {
+    let blobs = extract_blobs(img)
+    blobs.retain { blob => blob.is_character_sized() }
+    model.detect_blobs(blobs)?
+}
+
+/// Detects orientation and script from character components (`os_detect_blobs`), sampling at most
+/// 250 of them spread over the list. Order matters: it decides which ones are sampled.
+pub fn OsdModel.detect_blobs(model: OsdModel, blobs: [OsdBlob]) -> OsdResult fails { Error } {
+    let num_samples = std.num.min(blobs.len(), MAX_SAMPLES)
+    if num_samples < MIN_SAMPLES {
+        fail .TooFewCharacters { found: blobs.len() }
+    }
+    let scores = Scores.new(model.scripts.names.len())
+    let scratch = MatchScratch.new()
+    let upright = BlobPolygon.new()
+    let features = BlobFeatures.new()
+    let choices: [Vec<CharChoice>; 4] = [[], [], [], []]
+    let sequence = QrSequence.new(blobs.len())
+    // Tesseract tests for an early stop after each component, but its test never succeeds.
+    for _ in 0..num_samples {
+        let .Some(index) = sequence.next() else { break }
+        let polygon = BlobPolygon.from_blob(blobs[index])
+        for turns in 0..4u32 {
+            let slot = turns.to_u64()
+            choices[slot].clear()
+            if polygon.normalize_into(turns, mut upright) && upright.extract_into(mut features) {
+                model.classifier.classify(features, mut scratch, mut choices[slot])
+            }
+        }
+        scores.add_orientation(choices)
+        for turns in 0..4u64 {
+            scores.add_script(turns, choices[turns], model.scripts)
+        }
+    }
+
+    let (orientation, orientation_conf) = scores.best_orientation()
+    let (script_id, script_conf) = scores.best_script(orientation, model.scripts)
+    OsdResult {
+        orientation_deg: orientation.to_u32() * 90
+        orientation_id: orientation.to_u32()
+        orientation_conf
+        script_id: script_id.to_u32()
+        script_name: model.scripts.names[script_id].clone()
+        script_conf
+        blobs_evaluated: num_samples
+    }
+}
+
+/// Van der Corput sequence that visits every index below `len` once, far apart at first
+/// (`QRSequenceGenerator`).
+@derive(Copy)
+pub struct QrSequence {
+    priv len: u64
+    priv num_bits: u32
+    priv counter: u64
+}
+
+/// Starts the sequence over the indices `0..len`.
+pub fn QrSequence.new(len: u64) -> QrSequence {
+    let num_bits: u32 = 0
+    while (1u64 << num_bits) < len {
+        num_bits += 1
+    }
+    QrSequence { len, num_bits, counter: 0 }
+}
+
+/// Returns the next index, or `.None` once all have been visited.
+pub fn QrSequence.next(mut s: QrSequence) -> Option<u64> {
+    while s.counter < (1u64 << s.num_bits) {
+        let forward = s.counter
+        s.counter += 1
+        let reversed: u64 = 0
+        for _ in 0..s.num_bits {
+            reversed = (reversed << 1) | (forward & 1)
+            forward >>= 1
+        }
+        if reversed < s.len {
+            return .Some(reversed)
+        }
+    }
+    .None
+}
+
+/// Script names by id, extended with the pseudo-scripts OSD reports.
+pub struct ScriptTable {
+    priv names: Vec<str>
+    /// Script of each unichar.
+    priv of_unichar: Vec<u32>
+    /// True for unichars written with one ASCII byte, and for those starting with a digit.
+    priv is_single_byte: Vec<bool>
+    priv starts_with_digit: Vec<bool>
+    priv katakana: u64
+    priv hiragana: u64
+    priv han: u64
+    priv hangul: u64
+    priv latin: u64
+    priv fraktur: u64
+    priv japanese: u64
+    priv korean: u64
+}
+
+/// Builds the table in the order `ScriptDetector` adds missing scripts.
+pub fn ScriptTable.new(unicharset: tess.data.Unicharset) -> ScriptTable {
+    let of_unichar: Vec<u32> = Vec.with_capacity(unicharset.len())
+    let is_single_byte: Vec<bool> = Vec.with_capacity(unicharset.len())
+    let starts_with_digit: Vec<bool> = Vec.with_capacity(unicharset.len())
+    let num_scripts: u32 = 1
+    for id in 0..unicharset.len() {
+        let script = if unicharset.entry(id.to_u32()) is .Some(entry) { entry.script_id } else { 0 }
+        num_scripts = std.num.max(num_scripts, script + 1)
+        of_unichar.push(script)
+        let text = unicharset.text_of(id.to_u32()) ?? ""
+        is_single_byte.push(text.len() == 1)
+        starts_with_digit.push(!text.is_empty() && text.byte(0) >= '0' && text.byte(0) <= '9')
+    }
+    let names: Vec<str> = [unicharset.script_name(id) for id in 0..num_scripts]
+    let katakana = intern_name(mut names, "Katakana")
+    let hiragana = intern_name(mut names, "Hiragana")
+    let han = intern_name(mut names, "Han")
+    let hangul = intern_name(mut names, "Hangul")
+    let latin = intern_name(mut names, "Latin")
+    let fraktur = intern_name(mut names, "Fraktur")
+    let japanese = intern_name(mut names, "Japanese")
+    let korean = intern_name(mut names, "Korean")
+    ScriptTable {
+        names
+        of_unichar
+        is_single_byte
+        starts_with_digit
+        katakana
+        hiragana
+        han
+        hangul
+        latin
+        fraktur
+        japanese
+        korean
+    }
+}
+
+/// Number of scripts, including the pseudo-scripts.
+pub fn ScriptTable.len(s: ScriptTable) -> u64 {
+    s.names.len()
+}
+
+/// Id of the script called `name`, or `.None`.
+pub fn ScriptTable.id_of(s: ScriptTable, name: str) -> Option<u64> {
+    s.names.find_index { known => known == name }
+}
+
+priv fn intern_name(mut names: Vec<str>, name: str) -> u64 {
+    if names.find_index({ known => known == name }) is .Some(id) {
+        return id
+    }
+    names.push(name.clone())
+    names.len() - 1
+}
+
+/// Evidence collected so far for each orientation and for each script in it (`OSResults`).
+pub struct Scores {
+    priv orientations: [f32; 4]
+    priv num_scripts: u64
+    /// Script votes, `num_scripts` per orientation.
+    priv scripts: Vec<f32>
+}
+
+/// Scores with no evidence yet.
+pub fn Scores.new(num_scripts: u64) -> Scores {
+    let tracked = std.num.max(std.num.min(num_scripts, MAX_SCRIPTS), 3)
+    Scores { orientations: [0.0f32; 4], num_scripts: tracked, scripts: Vec.filled(tracked * 4, 0.0f32) }
+}
+
+/// Accumulated log-likelihood of each orientation.
+pub fn Scores.orientations(s: Scores) -> [f32; 4] {
+    s.orientations
+}
+
+/// Votes for `script_id` with the page turned by `orientation` quarter turns.
+pub fn Scores.script_votes(s: Scores, orientation: u64, script_id: u64) -> f32 {
+    s.scripts[orientation * s.num_scripts + script_id]
+}
+
+/// Adds one component's evidence for the page orientation: how well its best match in each
+/// orientation compares with the others (`OrientationDetector::detect_blob`).
+pub fn Scores.add_orientation(mut s: Scores, choices: [Vec<CharChoice>; 4]) {
+    let blob_scores: [f32; 4] = [0.0f32; 4]
+    let total = 0.0f32
+    for i in 0..4u64 {
+        if !choices[i].is_empty() {
+            blob_scores[i] = (1.0 + 0.05 * choices[i][0].certainty.to_f64()).to_f32()
+            total += blob_scores[i]
+        }
+    }
+    if total == 0.0f32 {
+        return
+    }
+    // An orientation without a match gets the worst score of the others.
+    let worst = 0.0f32
+    let num_good: u64 = 0
+    for score in blob_scores {
+        if score > 0.0f32 {
+            num_good += 1
+            if worst == 0.0f32 || score < worst {
+                worst = score
+            }
+        }
+    }
+    if num_good == 1 {
+        worst /= 2.0f32
+    }
+    for i in 0..4u64 {
+        if blob_scores[i] == 0.0f32 {
+            blob_scores[i] = worst
+            total += worst
+        }
+    }
+    for i in 0..4u64 {
+        s.orientations[i] += std.f32.ln(blob_scores[i] / total)
+    }
+}
+
+/// Adds one component's vote for a script in one orientation, unless its best matches come from
+/// different scripts (`ScriptDetector::detect_blob`).
+pub fn Scores.add_script(mut s: Scores, orientation: u64, choices: Vec<CharChoice>, table: ScriptTable) {
+    let seen: Vec<u64> = []
+    let num_close: u64 = 0
+    let best = CharChoice { unichar_id: 0, certainty: 0.0, is_fraktur: false }
+    let best_script: u64 = 0
+    for choice in choices {
+        let script = table.of_unichar[choice.unichar_id.to_u64()].to_u64()
+        if script >= s.num_scripts || seen.contains(script) {
+            continue
+        }
+        if seen.is_empty() {
+            best = choice
+            best_script = script
+            num_close = 1
+        } else if -choice.certainty < -best.certainty + AMBIGUITY_MARGIN {
+            num_close += 1
+        }
+        seen.push(script)
+        // Digits look like single Latin letters, so they end the search.
+        if table.is_single_byte[best.unichar_id.to_u64()] && table.starts_with_digit[choice.unichar_id.to_u64()] {
+            break
+        }
+        if num_close >= 2 {
+            break
+        }
+    }
+    if num_close != 1 {
+        return
+    }
+    let base = orientation * s.num_scripts
+    if best_script == table.latin && best.is_fraktur {
+        s.add_votes(base + table.fraktur, 1.0)
+        return
+    }
+    s.add_votes(base + best_script, 1.0)
+    if best_script == table.katakana || best_script == table.hiragana {
+        s.add_votes(base + table.japanese, 1.0)
+    }
+    if best_script == table.hangul {
+        s.add_votes(base + table.korean, 1.0)
+    }
+    if best_script == table.han {
+        s.add_votes(base + table.korean, HAN_IN_KOREAN)
+        s.add_votes(base + table.japanese, HAN_IN_JAPANESE)
+    }
+}
+
+priv fn Scores.add_votes(mut s: Scores, slot: u64, votes: f32) {
+    if slot < s.scripts.len() {
+        s.scripts[slot] += votes
+    }
+}
+
+/// Best orientation and its lead over the second best (`OSResults::update_best_orientation`).
+pub fn Scores.best_orientation(s: Scores) -> (u64, f32) {
+    let best: u64 = if s.orientations[0] < s.orientations[1] { 1 } else { 0 }
+    let first = s.orientations[best]
+    let second = s.orientations[1 - best]
+    for i in 2..4u64 {
+        if s.orientations[i] > first {
+            second = first
+            first = s.orientations[i]
+            best = i
+        } else if s.orientations[i] > second {
+            second = s.orientations[i]
+        }
+    }
+    (best, first - second)
+}
+
+/// Best real script for an orientation and its confidence (`OSResults::get_best_script` and
+/// `OSResults::update_best_script`). Confidence also weighs the votes for `Common` characters.
+pub fn Scores.best_script(s: Scores, orientation: u64, table: ScriptTable) -> (u64, f32) {
+    let first = 0.0f32
+    let second = 0.0f32
+    for id in 1..s.num_scripts {
+        let votes = s.script_votes(orientation, id)
+        if votes > first {
+            second = first
+            first = votes
+        } else if votes > second {
+            second = votes
+        }
+    }
+    let confidence = if second == 0.0f32 {
+        2.0f32
+    } else {
+        (((first / second).to_f64() - 1.0) / (SCRIPT_ACCEPT_RATIO.to_f64() - 1.0)).to_f32()
+    }
+
+    let best: Option<u64> = .None
+    for id in 0..std.num.min(s.num_scripts, table.names.len()) {
+        if table.names[id] == "Common" || table.names[id] == "NULL" {
+            continue
+        }
+        let leads = match best {
+            .Some(leader) => s.script_votes(orientation, id) > s.script_votes(orientation, leader)
+            .None => true
+        }
+        if leads {
+            best = .Some(id)
+        }
+    }
+    (best ?? 0, confidence)
+}
+
+/// Borrows a component that must be present.
+priv fn component(td: tess.data.Tessdata, kind: tess.data.ComponentKind) -> [u8] fails { tess.data.Error } {
+    let .Some(bytes) = td.component(kind) else {
+        fail .MissingComponent { kind }
+    }
+    bytes
+}

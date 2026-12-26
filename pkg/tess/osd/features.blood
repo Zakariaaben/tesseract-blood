@@ -1,0 +1,675 @@
+namespace tess.osd
+
+/// Height given to a component before classification (`kBlnXHeight`).
+priv const NORMAL_HEIGHT: f32 = 128.0
+
+/// Baseline of a normalized component (`kBlnBaselineOffset`).
+priv const NORMAL_BASELINE: i32 = 64
+
+/// Outline length covered by one feature (`kStandardFeatureLength`).
+priv const FEATURE_LENGTH: f64 = 12.8
+
+/// Standard deviation of outline positions after character normalization.
+priv const NORMAL_SPREAD: f32 = 51.2
+
+/// Centre of the byte-sized feature space.
+priv const FEATURE_CENTRE: f32 = 128.0
+
+/// Scale from normalized pixels to normalization feature units (`MF_SCALE_FACTOR`).
+priv const NORM_SCALE: f32 = 0.00390625
+
+/// Divisor that brings outline lengths into the range of the other normalization features
+/// (`LENGTH_COMPRESSION`).
+priv const LENGTH_COMPRESSION: f64 = 10.0
+
+/// Features beyond this do not fit the matcher's counters (`INT16_MAX`).
+priv const MAX_FEATURES: u64 = 32_767
+
+/// Runs of at least this many equal steps keep both ends as polygon corners.
+priv const LONG_RUN: i32 = 8
+
+/// Longest stretch of outline replaced by one polygon side.
+priv const MAX_SIDE_STEPS: i64 = 126
+
+/// Polygon tolerances (`par1`, `par2`, `fixed_dist`) and the least box areas they apply to.
+priv const PEAK_TOLERANCE: i64 = 20
+priv const MEAN_TOLERANCE: i64 = 30
+priv const MIN_CORNER_AREA: i64 = 450
+priv const MIN_SIDE_AREA: i64 = 1200
+
+/// Squares at least this big are divided before scaling, to stay inside 32 bits.
+priv const LARGE_SQUARE: i64 = 8_388_352
+
+/// Classifier feature: a short outline segment in byte coordinates (`INT_FEATURE_STRUCT`).
+/// `theta` counts 256ths of a turn anticlockwise from pointing left.
+@derive(Copy, Eq, Show)
+pub struct IntFeature {
+    pub x: u8
+    pub y: u8
+    pub theta: u8
+    pub cp_misses: i8
+}
+
+/// Size and position of a component relative to its text line (`ExtractCharNormFeatures`).
+@derive(Copy, Eq, Show)
+pub struct NormFeature {
+    /// Height of the centre of mass above the baseline.
+    pub y: f32
+    /// Total outline length.
+    pub length: f32
+    /// Radius of gyration about the horizontal axis.
+    pub rx: f32
+    /// Radius of gyration about the vertical axis.
+    pub ry: f32
+}
+
+/// Everything the classifier needs to know about one component in one orientation.
+@derive(Eq, Show)
+pub struct BlobFeatures {
+    pub features: Vec<IntFeature>
+    pub norm: NormFeature
+    pub outline_length: i32
+}
+
+/// Empty feature set, ready to be filled by `BlobPolygon.extract_into`.
+pub fn BlobFeatures.new() -> BlobFeatures {
+    BlobFeatures {
+        features: []
+        norm: NormFeature { y: 0.0, length: 0.0, rx: 0.0, ry: 0.0 }
+        outline_length: 0
+    }
+}
+
+/// Polygonal approximation of a component (`TBLOB`): the corners of all outlines back to back,
+/// with `ends[i]` one past the last corner of outline `i`.
+@derive(Eq, Show)
+pub struct BlobPolygon {
+    pub points: Vec<Point>
+    pub ends: Vec<u64>
+    pub box: BlobBox
+}
+
+/// Empty polygon, ready to be filled by `BlobPolygon.normalize_into`.
+pub fn BlobPolygon.new() -> BlobPolygon {
+    BlobPolygon { points: [], ends: [], box: BlobBox { left: 0, bottom: 0, right: 0, top: 0 } }
+}
+
+/// Approximates every outline of a component (`TBLOB::PolygonalCopy`).
+pub fn BlobPolygon.from_blob(blob: OsdBlob) -> BlobPolygon {
+    let polygon = BlobPolygon.new()
+    for outline in blob.outlines {
+        approximate_outline(outline, mut polygon.points)
+        polygon.ends.push(polygon.points.len())
+    }
+    polygon.box = bounds_of(polygon.points)
+    polygon
+}
+
+/// Rotates the component by `turns` quarter turns anticlockwise and scales it so its new height
+/// is 128 and its foot rests at y = 64, writing the result to `out` (`os_detect_blob`).
+/// Returns false, leaving `out` empty, if the component has no extent to scale.
+pub fn BlobPolygon.normalize_into(p: BlobPolygon, turns: u32, mut out: BlobPolygon) -> bool {
+    out.points.clear()
+    out.ends.clear()
+    let width = p.box.width()
+    let height = p.box.height()
+    if width <= 0 || height <= 0 {
+        return false
+    }
+    // The origin is the middle of the side that ends up at the bottom.
+    let middle_x = (p.box.left + p.box.right).to_f32() / 2.0f32
+    let middle_y = (p.box.bottom + p.box.top).to_f32() / 2.0f32
+    let quarter = turns % 4
+    let (origin_x, origin_y, extent) = match quarter {
+        0 => (middle_x, p.box.bottom.to_f32(), height)
+        1 => (p.box.left.to_f32(), middle_y, width)
+        2 => (middle_x, p.box.top.to_f32(), height)
+        _ => (p.box.right.to_f32(), middle_y, width)
+    }
+    let scale = NORMAL_HEIGHT / extent.to_f32()
+    let shift_x = rounded(origin_x)
+    let shift_y = rounded(origin_y)
+    for point in p.points {
+        let x = scaled(point.x - shift_x, scale)
+        let y = scaled(point.y - shift_y, scale)
+        let turned = match quarter {
+            0 => Point { x, y }
+            1 => Point { x: -y, y: x }
+            2 => Point { x: -x, y: -y }
+            _ => Point { x: y, y: -x }
+        }
+        out.points.push(Point { x: turned.x, y: turned.y + NORMAL_BASELINE })
+    }
+    for end in p.ends {
+        out.ends.push(end)
+    }
+    out.box = bounds_of(out.points)
+    true
+}
+
+/// Extracts character-normalized features from an already normalized polygon
+/// (`Classify::ExtractFeatures`). Returns false if there is nothing to classify.
+pub fn BlobPolygon.extract_into(p: BlobPolygon, mut out: BlobFeatures) -> bool {
+    out.features.clear()
+    if p.points.is_empty() {
+        return false
+    }
+    let moments = outline_moments(p)
+    let centre_x = moments.mean_x() + p.box.left.to_f32()
+    let centre_y = moments.mean_y() + p.box.bottom.to_f32()
+    let spread_x = std.num.max(moments.variance_x(), 1.0).sqrt().to_f32()
+    let spread_y = std.num.max(moments.variance_y(), 1.0).sqrt().to_f32()
+    let scale_x = NORMAL_SPREAD / spread_x
+    let scale_y = NORMAL_SPREAD / spread_y
+
+    out.outline_length = (moments.weight + 0.5).to_i32()
+    out.norm = NormFeature {
+        y: NORM_SCALE * (rounded(centre_y) - NORMAL_BASELINE).to_f32()
+        length: ((NORM_SCALE * out.outline_length.to_f32()).to_f64() / LENGTH_COMPRESSION).to_f32()
+        rx: NORM_SCALE * rounded(spread_y).to_f32()
+        ry: NORM_SCALE * rounded(spread_x).to_f32()
+    }
+
+    let first: u64 = 0
+    for end in p.ends {
+        for i in first..end {
+            let from = p.points[i]
+            let to = p.points[if i + 1 < end { i + 1 } else { first }]
+            push_side_features(
+                (from.x.to_f32() - centre_x) * scale_x + FEATURE_CENTRE,
+                (from.y.to_f32() - centre_y) * scale_y + FEATURE_CENTRE,
+                (to.x.to_f32() - centre_x) * scale_x + FEATURE_CENTRE,
+                (to.y.to_f32() - centre_y) * scale_y + FEATURE_CENTRE,
+                mut out.features,
+            )
+        }
+        first = end
+    }
+    !out.features.is_empty() && out.features.len() <= MAX_FEATURES
+}
+
+/// Splits one polygon side into evenly spaced features (`ComputeFeatures`).
+priv fn push_side_features(x0: f32, y0: f32, x1: f32, y1: f32, mut features: Vec<IntFeature>) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx == 0.0f32 && dy == 0.0f32 {
+        return
+    }
+    let count = ((dx * dx + dy * dy).sqrt().to_f64() / FEATURE_LENGTH + 0.5).to_i32()
+    if count == 0 {
+        return
+    }
+    let theta = direction_of(dx, dy)
+    let step = 1.0 / count.to_f64()
+    let along = step / 2.0
+    for _ in 0..count {
+        features.push(IntFeature {
+            x: clamped_byte(x0 + dx * along.to_f32())
+            y: clamped_byte(y0 + dy * along.to_f32())
+            theta
+            cp_misses: 0
+        })
+        along += step
+    }
+}
+
+/// Direction of a vector in 256ths of a turn anticlockwise from pointing left
+/// (`FCOORD::to_direction`).
+priv fn direction_of(dx: f32, dy: f32) -> u8 {
+    let angle = std.f32.atan2(dy, dx).to_f64() + std.f64.PI
+    let units = angle * 128.0 / std.f64.PI
+    let whole = if units >= 0.0 { (units + 0.5).to_i32() } else { -(0.5 - units).to_i32() }
+    (whole & 255).to_u8()
+}
+
+priv fn clamped_byte(v: f32) -> u8 {
+    std.num.clamp((v.to_f64() + 0.5).to_i32(), 0, 255).to_u8()
+}
+
+/// Rounds half away from zero (`IntCastRounded`).
+priv fn rounded(v: f32) -> i32 {
+    if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { -(0.5f32 - v).to_i32() }
+}
+
+priv fn scaled(v: i32, scale: f32) -> i32 {
+    ((v.to_f32() * scale).to_f64() + 0.5).floor().to_i32()
+}
+
+priv fn bounds_of(points: Vec<Point>) -> BlobBox {
+    if points.is_empty() {
+        return BlobBox { left: 0, bottom: 0, right: 0, top: 0 }
+    }
+    let p = points[0]
+    let bounds = BlobBox { left: p.x, bottom: p.y, right: p.x, top: p.y }
+    for q in points {
+        bounds = bounds.union(BlobBox { left: q.x, bottom: q.y, right: q.x, top: q.y })
+    }
+    bounds
+}
+
+/// Weighted first and second moments of outline positions (`LLSQ`).
+@derive(Copy)
+priv struct Moments {
+    weight: f64
+    x: f64
+    y: f64
+    xx: f64
+    yy: f64
+}
+
+priv fn Moments.add(mut m: Moments, x: f64, y: f64, weight: f64) {
+    m.weight += weight
+    m.x += x * weight
+    m.y += y * weight
+    m.xx += x * x * weight
+    m.yy += y * y * weight
+}
+
+priv fn Moments.mean_x(m: Moments) -> f32 {
+    if m.weight > 0.0 { (m.x / m.weight).to_f32() } else { 0.0f32 }
+}
+
+priv fn Moments.mean_y(m: Moments) -> f32 {
+    if m.weight > 0.0 { (m.y / m.weight).to_f32() } else { 0.0f32 }
+}
+
+priv fn Moments.variance_x(m: Moments) -> f64 {
+    if m.weight > 0.0 { (m.xx - m.x * m.x / m.weight) / m.weight } else { 0.0 }
+}
+
+priv fn Moments.variance_y(m: Moments) -> f64 {
+    if m.weight > 0.0 { (m.yy - m.y * m.y / m.weight) / m.weight } else { 0.0 }
+}
+
+/// Moments of all polygon sides relative to the bottom-left of the box (`TBLOB::ComputeMoments`).
+priv fn outline_moments(p: BlobPolygon) -> Moments {
+    let moments = Moments { weight: 0.0, x: 0.0, y: 0.0, xx: 0.0, yy: 0.0 }
+    let first: u64 = 0
+    for end in p.ends {
+        for i in first..end {
+            let from = p.points[if i + 1 < end { i + 1 } else { first }]
+            let to = p.points[i]
+            add_side_moments(
+                mut moments,
+                Point { x: from.x - p.box.left, y: from.y - p.box.bottom },
+                Point { x: to.x - p.box.left, y: to.y - p.box.bottom },
+            )
+        }
+        first = end
+    }
+    moments
+}
+
+/// Samples a side at the middle of every unit step in x and in y (`SegmentLLSQ`).
+priv fn add_side_moments(mut m: Moments, from: Point, to: Point) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    if dx == 0 && dy == 0 {
+        return
+    }
+    let step_x = dx.to_f32()
+    let step_y = dy.to_f32()
+    let weight = ((step_x * step_x + step_y * step_y).sqrt() / (dx.abs() + dy.abs()).to_f32()).to_f64()
+    let x0 = from.x.to_f64()
+    let y0 = from.y.to_f64()
+    for x in std.num.min(from.x, to.x)..std.num.max(from.x, to.x) {
+        let at = x.to_f64() + 0.5
+        m.add(at, y0 + dy.to_f64() * (at - x0) / dx.to_f64(), weight)
+    }
+    for y in std.num.min(from.y, to.y)..std.num.max(from.y, to.y) {
+        let at = y.to_f64() + 0.5
+        m.add(x0 + dx.to_f64() * (at - y0) / dy.to_f64(), at, weight)
+    }
+}
+
+/// Run of equal steps along an outline (`EDGEPT`), linked into a ring.
+/// `run` wraps at 256 as Tesseract's byte counter does. `dir` is an eighth of a turn, 0..7.
+@derive(Copy)
+priv struct EdgeRun {
+    x: i32
+    y: i32
+    dx: i32
+    dy: i32
+    run: i32
+    dir: i32
+    is_corner: bool
+    prev: u64
+    next: u64
+}
+
+/// Appends the polygon that approximates `outline` to `points` (`ApproximateOutline`).
+/// Two diagonally touching pixels traced clockwise give a polygon of two corners, both kept.
+priv fn approximate_outline(outline: BlobOutline, mut points: Vec<Point>) {
+    let runs = edge_runs(outline)
+    let height = outline.bounds().height().to_i64()
+    mark_corners(mut runs, height * height)
+    let first = refine_sides(mut runs, height * height)
+    let at = first
+    while true {
+        if runs[at].is_corner {
+            points.push(Point { x: runs[at].x, y: runs[at].y })
+        }
+        at = runs[at].next
+        if at == first {
+            break
+        }
+    }
+}
+
+/// Merges equal steps into runs, turning each clockwise corner into a diagonal step
+/// (`edgesteps_to_edgepts`).
+priv fn edge_runs(outline: BlobOutline) -> Vec<EdgeRun> {
+    let steps = outline.steps()
+    let n = steps.len()
+    let runs: Vec<EdgeRun> = []
+    let at = outline.start()
+    // Directions count eighths of a turn while merging: even for steps, odd for diagonals.
+    let run_dir: u32 = 0
+    let run_step = Point { x: 0, y: 0 }
+    let count: i32 = 0
+    let i: u64 = 0
+    while i < n {
+        let dir = steps[i].to_u32() * 2
+        let step = stepped(Point { x: 0, y: 0 }, steps[i])
+        let taken: u64 = 1
+        if i + 1 < n && steps[i + 1] == (steps[i] + 3) % 4 {
+            dir = (dir + 7) % 8
+            step = stepped(step, steps[i + 1])
+            taken = 2
+        }
+        if count > 0 && dir != run_dir {
+            push_run(mut runs, mut at, run_step, run_dir, count)
+            count = 0
+        }
+        run_dir = dir
+        run_step = step
+        count += 1
+        i += taken
+    }
+    push_run(mut runs, mut at, run_step, run_dir, count)
+    let last = runs.len() - 1
+    runs[0].prev = last
+    runs[last].next = 0
+    runs
+}
+
+priv fn push_run(mut runs: Vec<EdgeRun>, mut at: Point, step: Point, dir: u32, count: i32) {
+    let id = runs.len()
+    let dx = step.x * count
+    let dy = step.y * count
+    runs.push(EdgeRun {
+        x: at.x
+        y: at.y
+        dx
+        dy
+        run: count & 255
+        dir: ((12 - dir) % 8).to_i32()
+        is_corner: false
+        prev: if id > 0 { id - 1 } else { 0 }
+        next: id + 1
+    })
+    at = Point { x: at.x + dx, y: at.y + dy }
+}
+
+/// True if directions `a` and `b` differ by at most an eighth of a turn.
+priv fn is_gentle(a: i32, b: i32) -> bool {
+    ((a - b + 1) & 7) < 3
+}
+
+/// Picks the runs that start at a real bend of the outline (`fix2`).
+priv fn mark_corners(mut runs: Vec<EdgeRun>, area: i64) {
+    let n = runs.len()
+    let at: u64 = 0
+    for _ in 0..n {
+        let prev_dir = runs[runs[at].prev].dir
+        let across = (prev_dir - runs[runs[at].next].dir) & 7
+        if !is_gentle(runs[at].dir, prev_dir) || across == 2 || across == 6 {
+            break
+        }
+        at = runs[at].next
+    }
+    let loop_start = at
+    runs[at].is_corner = true
+    // One lap reaches the start again; the bound only guards against skipping over it forever.
+    for _ in 0..2 * n {
+        let line = at
+        let dir1 = runs[at].dir
+        let sum1 = runs[at].run
+        at = runs[at].next
+        let dir2 = runs[at].dir
+        let sum2 = runs[at].run
+        let is_done = false
+        if is_gentle(dir1, dir2) {
+            while runs[runs[at].prev].dir == runs[runs[at].next].dir {
+                at = runs[at].next
+                if runs[at].dir == dir1 {
+                    sum1 = (sum1 + runs[at].run) & 255
+                } else {
+                    sum2 = (sum2 + runs[at].run) & 255
+                }
+            }
+            is_done = at == loop_start
+            let before = runs[line].prev
+            if sum1 + sum2 > 2 && runs[before].dir == dir2 && (runs[before].run > runs[line].run || sum2 > sum1) {
+                line = before
+                runs[line].is_corner = true
+            }
+            let is_sharp = !is_gentle(runs[runs[at].next].dir, runs[at].dir)
+            let ends_first = runs[at].dir == dir1 && sum1 >= sum2
+            let ends_second = runs[at].dir == dir2 && sum2 >= sum1
+            let grows = runs[runs[at].prev].run < runs[at].run
+            if is_sharp || ends_first || ((grows || ends_second) && runs[line].next != at) {
+                at = runs[at].next
+            }
+        }
+        runs[at].is_corner = true
+        if is_done || at == loop_start {
+            break
+        }
+    }
+
+    for i in 0..n {
+        if runs[i].run >= LONG_RUN {
+            runs[i].is_corner = true
+            runs[runs[i].next].is_corner = true
+        }
+    }
+    for i in 0..n {
+        clear_single_step(mut runs, i)
+    }
+    drop_close_corners(mut runs, area)
+}
+
+/// Clears a pair of corners around a single step that merely shifts a straight line sideways.
+priv fn clear_single_step(mut runs: Vec<EdgeRun>, at: u64) {
+    let prev = runs[at].prev
+    let next = runs[at].next
+    let after = runs[next].next
+    if runs[at].is_corner && runs[at].run == 1 && runs[next].is_corner
+        && !runs[prev].is_corner && !runs[after].is_corner
+        && runs[prev].dir == runs[next].dir
+        && runs[runs[prev].prev].dir == runs[after].dir
+        && is_gentle(runs[prev].dir, runs[at].dir)
+    {
+        runs[at].is_corner = false
+        runs[next].is_corner = false
+    }
+}
+
+/// Drops one of each pair of corners that are too close for the size of the outline.
+priv fn drop_close_corners(mut runs: Vec<EdgeRun>, area: i64) {
+    let min_gap = std.num.max(area, MIN_CORNER_AREA) * 400 / 44_000
+    let corners: u64 = 0
+    for run in runs {
+        if run.is_corner {
+            corners += 1
+        }
+    }
+    if corners <= 3 {
+        return
+    }
+    let first: u64 = if runs[0].is_corner { 0 } else { next_corner(runs, 0) }
+    let a = first
+    let b = next_corner(runs, a)
+    let c = next_corner(runs, b)
+    let d = next_corner(runs, c)
+    let stop = c
+    let is_done = false
+    while true {
+        if corners <= 3 {
+            break
+        }
+        if gap_between(runs[b], runs[c]) <= min_gap {
+            if gap_between(runs[a], runs[b]) > gap_between(runs[c], runs[d]) {
+                runs[c].is_corner = false
+            } else {
+                runs[b].is_corner = false
+                b = c
+            }
+            corners -= 1
+        } else {
+            a = b
+            b = c
+        }
+        c = d
+        let at = runs[d].next
+        while !runs[at].is_corner {
+            if at == stop {
+                is_done = true
+            }
+            at = runs[at].next
+        }
+        d = at
+        if c == stop || is_done {
+            break
+        }
+    }
+}
+
+priv fn next_corner(runs: Vec<EdgeRun>, from: u64) -> u64 {
+    let at = runs[from].next
+    while !runs[at].is_corner {
+        at = runs[at].next
+    }
+    at
+}
+
+priv fn gap_between(a: EdgeRun, b: EdgeRun) -> i64 {
+    let dx = (a.x - b.x).to_i64()
+    let dy = (a.y - b.y).to_i64()
+    dx * dx + dy * dy
+}
+
+/// Adds corners until every side stays close to the outline, and returns the run where the
+/// polygon starts (`poly2`).
+priv fn refine_sides(mut runs: Vec<EdgeRun>, square_height: i64) -> u64 {
+    let area = std.num.max(square_height, MIN_SIDE_AREA)
+    let start: u64 = NONE
+    let at: u64 = 0
+    while true {
+        if runs[at].is_corner && !runs[runs[at].next].is_corner {
+            start = at
+            break
+        }
+        at = runs[at].next
+        if at == 0 {
+            break
+        }
+    }
+    if start == NONE {
+        if runs[0].is_corner {
+            // Every run already starts at a corner.
+            return 0
+        }
+        runs[0].is_corner = true
+        start = 0
+    }
+    // Halving the tolerance ends at zero, where every run becomes a corner.
+    while true {
+        at = start
+        while true {
+            let side = at
+            let steps: i64 = 0
+            while true {
+                steps += runs[at].run.to_i64()
+                at = runs[at].next
+                if runs[at].is_corner || at == start || steps >= MAX_SIDE_STEPS {
+                    break
+                }
+            }
+            split_side(mut runs, side, at, area)
+            while runs[runs[at].next].is_corner && at != start {
+                at = runs[at].next
+            }
+            if at == start {
+                break
+            }
+        }
+        let corners: u64 = 0
+        for run in runs {
+            if run.is_corner {
+                corners += 1
+            }
+        }
+        if corners >= 3 || corners == runs.len() {
+            break
+        }
+        area /= 2
+    }
+    start
+}
+
+/// Makes the point farthest from the side `first..last` a corner while the side fits badly,
+/// then does the same for both halves (`cutline`).
+priv fn split_side(mut runs: Vec<EdgeRun>, first: u64, last: u64, area: i64) {
+    let at = runs[first].next
+    if at == last {
+        return
+    }
+    let side_x = (runs[last].x - runs[first].x).to_i64()
+    let side_y = (runs[last].y - runs[first].y).to_i64()
+    if side_x == 0 && side_y == 0 {
+        let before = runs[first].prev
+        side_x = -runs[before].dx.to_i64()
+        side_y = -runs[before].dy.to_i64()
+    }
+    let square = side_x * side_x + side_y * side_y
+    if square == 0 {
+        return
+    }
+
+    let x = runs[first].dx.to_i64()
+    let y = runs[first].dy.to_i64()
+    let farthest = at
+    let peak: i64 = 0
+    let sum: i64 = 0
+    let count: i64 = 0
+    while true {
+        let offset = x * side_y - y * side_x
+        let error = offset * offset
+        sum += error
+        count += 1
+        if error > peak {
+            peak = error
+            farthest = at
+        }
+        x += runs[at].dx.to_i64()
+        y += runs[at].dy.to_i64()
+        at = runs[at].next
+        if at == last {
+            break
+        }
+    }
+
+    // Squared distances in 256ths of a pixel, rounded in the order Tesseract rounds them.
+    let peak_error = if peak < LARGE_SQUARE { peak * 256 / square } else { peak / square * 256 }
+    let mean_error = if sum < LARGE_SQUARE { sum * 256 / (square * count) } else { sum / square * 256 / count }
+    let reach = std.num.max(side_x.abs(), side_y.abs())
+    if peak_error * PEAK_TOLERANCE >= 10 * area || mean_error * MEAN_TOLERANCE >= 10 * area
+        || reach >= MAX_SIDE_STEPS
+    {
+        runs[farthest].is_corner = true
+        split_side(mut runs, first, farthest, area)
+        split_side(mut runs, farthest, last, area)
+    }
+}

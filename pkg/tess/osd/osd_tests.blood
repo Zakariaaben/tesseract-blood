@@ -1,0 +1,715 @@
+namespace tess.osd
+
+/// Traces every outline of a drawing in which `#` is ink and anything else is paper.
+priv fn outlines_of(rows: [str]) -> Vec<BlobOutline> {
+    let width = rows[0].len()
+    let ink: Vec<bool> = Vec.with_capacity(width * rows.len())
+    for row in rows {
+        for i in 0..width {
+            ink.push(row.byte(i) == '#')
+        }
+    }
+    trace_outlines(ink, width, rows.len())
+}
+
+/// Fills a rectangle of a page with ink.
+priv fn fill(mut img: tess.img.GrayImage, x: u32, y: u32, width: u32, height: u32) {
+    for row in y..y + height {
+        for col in x..x + width {
+            img.set_pixel(col, row, 0u8)
+        }
+    }
+}
+
+priv fn choice(unichar_id: u32, certainty: f32) -> CharChoice {
+    CharChoice { unichar_id, certainty, is_fraktur: false }
+}
+
+priv fn assert_near(got: f32, want: f32, tolerance: f32) {
+    assert (got - want).abs() <= tolerance
+}
+
+/// Small character set covering every script the detector treats specially.
+priv fn sample_unicharset() -> tess.data.Unicharset fails { tess.data.Error } {
+    let text = """
+        9
+        NULL 0 Common 0
+        a 3 Latin 1
+        ب 1 Arabic 2
+        한 1 Hangul 3
+        中 1 Han 4
+        カ 1 Katakana 5
+        あ 1 Hiragana 6
+        7 8 Common 7
+        b 3 Latin 8
+        """
+    tess.data.Unicharset.parse(text)?
+}
+
+test "sampling sequence visits every index once, far apart first" {
+    let eight = QrSequence.new(8)
+    for want in [0u64, 4, 2, 6, 1, 5, 3, 7] {
+        assert eight.next() is .Some(got) && got == want
+    }
+    assert eight.next().is_none()
+
+    // Reversed counters past the end are skipped.
+    let five = QrSequence.new(5)
+    for want in [0u64, 4, 2, 1, 3] {
+        assert five.next() is .Some(got) && got == want
+    }
+    assert five.next().is_none()
+
+    let one = QrSequence.new(1)
+    assert one.next() is .Some(only) && only == 0
+    assert one.next().is_none()
+    let none = QrSequence.new(0)
+    assert none.next().is_none()
+
+    for len in 1..300u64 {
+        let seen: Vec<bool> = Vec.filled(len, false)
+        let sequence = QrSequence.new(len)
+        for _ in 0..len {
+            let .Some(index) = sequence.next() else { break }
+            assert !seen[index]
+            seen[index] = true
+        }
+        assert !seen.contains(false)
+        assert sequence.next().is_none()
+    }
+}
+
+test "orientation evidence fills gaps with the worst score and normalizes" {
+    // Certainties -2 and -10 score 0.9 and 0.5; the two empty orientations take 0.5.
+    let scores = Scores.new(12)
+    let choices: [Vec<CharChoice>; 4] = [[choice(1, -2.0)], [choice(1, -10.0)], [], []]
+    scores.add_orientation(choices)
+    let after = scores.orientations()
+    assert_near(after[0], -0.980829, 1.0e-5)
+    assert_near(after[1], -1.568616, 1.0e-5)
+    assert_near(after[2], -1.568616, 1.0e-5)
+    assert_near(after[3], -1.568616, 1.0e-5)
+    let (best, lead) = scores.best_orientation()
+    assert best == 0
+    assert_near(lead, 0.587787, 1.0e-5)
+
+    // With a single match the others take half its score.
+    let single = Scores.new(12)
+    let one: [Vec<CharChoice>; 4] = [[], [], [choice(1, -4.0)], []]
+    single.add_orientation(one)
+    assert_near(single.orientations()[2], -0.916291, 1.0e-5)
+    assert_near(single.orientations()[0], -1.609438, 1.0e-5)
+    let (upside_down, _) = single.best_orientation()
+    assert upside_down == 2
+
+    // A component that matches nothing in any orientation is no evidence.
+    let silent = Scores.new(12)
+    let nothing: [Vec<CharChoice>; 4] = [[], [], [], []]
+    silent.add_orientation(nothing)
+    let worst: [Vec<CharChoice>; 4] = [[choice(0, -20.0)], [], [], []]
+    silent.add_orientation(worst)
+    assert silent.orientations() == [0.0f32; 4]
+}
+
+test "script votes go to unambiguous characters and pseudo-scripts" {
+    let table = ScriptTable.new(sample_unicharset()?)
+    let latin = table.id_of("Latin") ?? 0
+    let arabic = table.id_of("Arabic") ?? 0
+    let japanese = table.id_of("Japanese") ?? 0
+    let korean = table.id_of("Korean") ?? 0
+    let fraktur = table.id_of("Fraktur") ?? 0
+    let common = table.id_of("Common") ?? 0
+    assert table.id_of("NULL") is .Some(null_id) && null_id == 0
+    assert table.id_of("Klingon").is_none()
+
+    let scores = Scores.new(table.len())
+    // Two Latin letters agree, and Arabic is more than one unit of certainty behind.
+    scores.add_script(1, [choice(1, -2.0), choice(8, -2.5), choice(2, -3.0)], table)
+    assert scores.script_votes(1, latin) == 1.0f32
+    assert scores.script_votes(0, latin) == 0.0f32
+    // Arabic within one unit makes the character ambiguous.
+    scores.add_script(1, [choice(1, -2.0), choice(2, -2.9)], table)
+    assert scores.script_votes(1, latin) == 1.0f32 && scores.script_votes(1, arabic) == 0.0f32
+    // A digit right behind a single-byte letter makes it ambiguous too.
+    scores.add_script(1, [choice(1, -2.0), choice(7, -2.1), choice(2, -9.0)], table)
+    assert scores.script_votes(1, latin) == 1.0f32
+    // A digit on its own votes for Common and ends the search before a close letter.
+    scores.add_script(1, [choice(7, -2.0), choice(1, -2.1)], table)
+    assert scores.script_votes(1, common) == 1.0f32
+    scores.add_script(1, [], table)
+
+    // Blackletter Latin counts as Fraktur only.
+    let blackletter = CharChoice { unichar_id: 1, certainty: -1.0, is_fraktur: true }
+    scores.add_script(1, [blackletter], table)
+    assert scores.script_votes(1, fraktur) == 1.0f32 && scores.script_votes(1, latin) == 1.0f32
+
+    let asian = Scores.new(table.len())
+    for id in 3..7u32 {
+        asian.add_script(0, [choice(id, -1.0)], table)
+    }
+    // Hangul 1 + Han 0.7 for Korean; kana 2 + Han 0.3 for Japanese.
+    assert_near(asian.script_votes(0, korean), 1.7, 1.0e-6)
+    assert_near(asian.script_votes(0, japanese), 2.3, 1.0e-6)
+    let (best, confidence) = asian.best_script(0, table)
+    assert best == japanese
+    // (2.3 / 1.7 - 1) / 0.3
+    assert_near(confidence, 1.176470, 1.0e-4)
+}
+
+test "best script ignores Common for the name but not for the confidence" {
+    let table = ScriptTable.new(sample_unicharset()?)
+    let scores = Scores.new(table.len())
+    for _ in 0..2 {
+        scores.add_script(3, [choice(1, -1.0)], table)
+    }
+    let (only, lone_confidence) = scores.best_script(3, table)
+    assert table.id_of("Latin") is .Some(latin) && only == latin
+    assert lone_confidence == 2.0f32
+    for _ in 0..4 {
+        scores.add_script(3, [choice(7, -1.0)], table)
+    }
+    let (best, confidence) = scores.best_script(3, table)
+    assert best == only
+    // Common leads Latin four to two.
+    assert_near(confidence, 3.333333, 1.0e-4)
+}
+
+test "traces ink anticlockwise and holes clockwise from the top left" {
+    let rows = [
+        "........",
+        ".#####..",
+        ".#...#..",
+        ".#...#..",
+        ".#...#..",
+        ".#####..",
+        "........",
+    ]
+    let outlines = outlines_of(rows)
+    assert outlines.len() == 2
+    // The hole closes on an earlier row than the ink around it.
+    let hole = outlines[0]
+    assert hole.start() == Point { x: 2, y: 5 }
+    assert hole.bounds() == BlobBox { left: 2, bottom: 2, right: 5, top: 5 }
+    assert hole.area() == -9
+    let ink = outlines[1]
+    assert ink.start() == Point { x: 1, y: 6 }
+    assert ink.bounds() == BlobBox { left: 1, bottom: 1, right: 6, top: 6 }
+    assert ink.area() == 25
+    assert ink.steps().len() == 20
+    assert ink.steps()[0] == 1
+    assert is_inside(hole, ink) && !is_inside(ink, hole)
+
+    // Traced outlines pass the checks made on outlines from other packages.
+    for outline in outlines {
+        assert BlobOutline.new(outline.start(), outline.steps().to_vec())? == outline
+    }
+}
+
+test "ink connects diagonally and paper does not" {
+    let stairs = ["......", ".##...", ".##...", "...##.", "...##.", "......"]
+    let ink = outlines_of(stairs)
+    assert ink.len() == 1
+    assert ink[0].area() == 8
+    // The same shape cut out of ink leaves two separate holes.
+    let cut = ["######", "#..###", "#..###", "###..#", "###..#", "######"]
+    let paper = outlines_of(cut)
+    let holes: u64 = 0
+    for outline in paper {
+        if outline.area() < 0 {
+            holes += 1
+        }
+    }
+    assert paper.len() == 3 && holes == 2
+}
+
+test "small loops are dropped and page edges close outlines" {
+    // Loops below eight steps are noise: single pixels and pairs.
+    assert outlines_of(["......", ".#..#.", "....#.", "......"]).is_empty()
+    // Ink touching all four edges still gives one closed outline.
+    let full = outlines_of(["##.#", "####", "####"])
+    assert full.len() == 1
+    assert full[0].bounds() == BlobBox { left: 0, bottom: 0, right: 4, top: 3 }
+    assert full[0].area() == 11
+    // A uniform page has no ink at all, whatever its shade.
+    for shade in [0u8, 128u8, 255u8] {
+        assert extract_blobs(tess.img.GrayImage.filled(9, 9, shade)?).is_empty()
+    }
+    assert extract_blobs(tess.img.GrayImage.filled(1, 1, 0u8)?).is_empty()
+}
+
+test "components keep their holes and islands together" {
+    // A ring with an island in its hole, next to an L.
+    let img = tess.img.GrayImage.filled(80, 40, 255u8)?
+    fill(mut img, 5, 5, 30, 30)
+    for y in 9..31u32 {
+        for x in 9..31u32 {
+            img.set_pixel(x, y, 255u8)
+        }
+    }
+    fill(mut img, 17, 17, 6, 6)
+    fill(mut img, 45, 5, 4, 25)
+    fill(mut img, 45, 26, 20, 4)
+
+    let blobs = extract_blobs(img)
+    assert blobs.len() == 2
+    let ring = blobs[0]
+    assert ring.box == BlobBox { left: 5, bottom: 5, right: 35, top: 35 }
+    assert ring.outlines.len() == 3
+    assert ring.outlines[0].area() == 900
+    assert ring.outlines[1].area() == -484
+    assert ring.outlines[2].area() == 36
+    assert ring.is_character_sized()
+    let corner = blobs[1]
+    assert corner.box == BlobBox { left: 45, bottom: 10, right: 65, top: 35 }
+    assert corner.outlines.len() == 1
+
+    // Light text on a dark page gives the same components.
+    assert extract_blobs(img.inverted()) == blobs
+}
+
+test "size filter keeps squarish components of ten pixels or more" {
+    let sized = solid_blob(12, 12)?
+    assert sized.is_character_sized()
+    assert solid_blob(20, 10)?.is_character_sized()
+    assert !solid_blob(21, 10)?.is_character_sized()
+    assert !solid_blob(10, 21)?.is_character_sized()
+    assert !solid_blob(9, 9)?.is_character_sized()
+}
+
+/// Solid rectangular component of the given size, built from chain codes.
+priv fn solid_blob(width: u64, height: u64) -> OsdBlob fails { Error } {
+    let steps: Vec<u8> = []
+    for _ in 0..height { steps.push(1) }
+    for _ in 0..width { steps.push(2) }
+    for _ in 0..height { steps.push(3) }
+    for _ in 0..width { steps.push(0) }
+    OsdBlob.new([BlobOutline.new(Point { x: 100, y: 200 }, move steps)?])?
+}
+
+test "components supplied clockwise are turned anticlockwise" {
+    let upright = solid_blob(12, 16)?
+    let steps = upright.outlines[0].steps().to_vec()
+    steps.reverse()
+    for step in mut steps {
+        step = (step + 2) % 4
+    }
+    let clockwise = BlobOutline.new(upright.outlines[0].start(), move steps)?
+    assert clockwise.area() == -192
+    assert OsdBlob.new([move clockwise])? == upright
+}
+
+test "rejects outlines that are not closed loops" {
+    let at = Point { x: 0, y: 0 }
+    let open = try BlobOutline.new(at, [1, 2, 3, 3])
+    assert open is .Err(.MalformedOutline { .. })
+    let doubled = try BlobOutline.new(at, [1, 3, 1, 3])
+    assert doubled is .Err(.MalformedOutline { .. })
+    let bad_code = try BlobOutline.new(at, [1, 2, 3, 4])
+    assert bad_code is .Err(.MalformedOutline { .. })
+    let short = try BlobOutline.new(at, [])
+    assert short is .Err(.MalformedOutline { .. })
+    let empty = try OsdBlob.new([])
+    assert empty is .Err(.MalformedOutline { .. })
+}
+
+test "polygon of a rectangle turns and scales to the normal height" {
+    let polygon = BlobPolygon.from_blob(solid_blob(20, 40)?)
+    assert polygon.ends == [4u64]
+    assert polygon.points.len() == 4
+    assert polygon.box == BlobBox { left: 100, bottom: 160, right: 120, top: 200 }
+
+    let turned = BlobPolygon.new()
+    let features = BlobFeatures.new()
+    for turns in 0..4u32 {
+        assert polygon.normalize_into(turns, mut turned)
+        assert turned.box.bottom == 64 && turned.box.top == 192
+        // Turned on its side, the rectangle is twice as wide as it is high.
+        assert turned.box.width() == (if turns % 2 == 0 { 64 } else { 256 })
+        assert turned.box.left == -turned.box.right
+
+        assert turned.extract_into(mut features)
+        assert features.outline_length == 2 * (turned.box.width() + 128)
+        // The centre of mass is half the normal height above the baseline.
+        assert_near(features.norm.y, 0.25, 1.0e-6)
+        for feature in features.features {
+            assert feature.theta % 64 == 0
+            assert feature.cp_misses == 0
+        }
+    }
+}
+
+test "a clockwise pair of diagonal pixels keeps its two polygon corners" {
+    // Tesseract reverses light components on dark ground, which turns the outline of an
+    // island of two diagonal pixels inside one into two diagonal sides.
+    let outer = solid_blob(20, 20)?.outlines[0].clone()
+    let pair = BlobOutline.new(Point { x: 108, y: 190 }, [2, 1, 2, 1, 0, 3, 0, 3])?
+    assert outer.area() > 0 && pair.area() == -2
+    let polygon = BlobPolygon.from_blob(OsdBlob.new([move outer, move pair])?)
+    assert polygon.ends == [4u64, 6]
+    assert polygon.points[4] == Point { x: 108, y: 190 }
+    assert polygon.points[5] == Point { x: 110, y: 188 }
+}
+
+test "flat components have no orientation to classify" {
+    let line = BlobPolygon {
+        points: [Point { x: 3, y: 5 }, Point { x: 9, y: 5 }]
+        ends: [2]
+        box: BlobBox { left: 3, bottom: 5, right: 9, top: 5 }
+    }
+    let turned = BlobPolygon.new()
+    assert !line.normalize_into(0, mut turned)
+    assert turned.points.is_empty()
+    let features = BlobFeatures.new()
+    assert !turned.extract_into(mut features)
+    assert features.features.is_empty()
+}
+
+test "random pages give closed, consistent outlines" (seed: u64) {
+    // Sparse, balanced, and dense ink, on pages down to a single row or column.
+    let state = seed * 7919 + 12_345
+    for (width, height, density) in [(37u32, 29u32, 3u64), (24, 24, 5), (40, 17, 8), (33, 1, 5), (1, 33, 5)] {
+        let img = tess.img.GrayImage.filled(width, height, 255u8)?
+        for y in 0..height {
+            for x in 0..width {
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                if (state >> 16) % 10 < density {
+                    img.set_pixel(x, y, 0u8)
+                }
+            }
+        }
+        for outline in trace_outlines(binarized(img), width.to_u64(), height.to_u64()) {
+            assert BlobOutline.new(outline.start(), outline.steps().to_vec())? == outline
+            assert outline.area() != 0
+        }
+        let turned = BlobPolygon.new()
+        let features = BlobFeatures.new()
+        for blob in extract_blobs(img) {
+            let polygon = BlobPolygon.from_blob(blob)
+            assert polygon.ends.len() == blob.outlines.len()
+            for turns in 0..4u32 {
+                if polygon.normalize_into(turns, mut turned) {
+                    assert turned.extract_into(mut features)
+                }
+            }
+        }
+    }
+}
+
+test "recognizes character fragments by name" {
+    assert is_fragment("|m|0|2") && is_fragment("|മാ|1|2") && is_fragment("|Broken|0|1")
+    assert is_fragment("|m|1n2")
+    for text in ["", "|", "||||||", "|||0|2", "|m|0|", "|m|0|2x", "m|0|2|", "abcdef", "|m|x|2", "|m|0n"] {
+        assert !is_fragment(text)
+    }
+}
+
+test "similarity evidence falls from certain to none" {
+    let table = similarity_table()
+    assert table.len() == SIMILARITY_ENTRIES + 1
+    assert table[0] == 255
+    for i in 1..table.len() {
+        assert table[i] <= table[i - 1]
+    }
+    assert table[SIMILARITY_ENTRIES] == 0
+    // A feature lying on a proto at the same angle is a perfect match.
+    let proto = IntProto { a: 0, b: 127, c: 0, angle: 64, configs: 1 }
+    let on = IntFeature { x: 90, y: 128, theta: 64, cp_misses: 0 }
+    assert proto_distance(proto, on) == 0
+    let far = IntFeature { x: 90, y: 255, theta: 192, cp_misses: 0 }
+    assert proto_distance(proto, far) == SIMILARITY_ENTRIES
+}
+
+/// Byte buffer that writes in either byte order.
+priv struct Packer {
+    bytes: std.bytes.Bytes
+    is_big: bool
+}
+
+priv fn Packer.word(mut p: Packer, v: u32) {
+    if p.is_big { p.bytes.push_u32_be(v) } else { p.bytes.push_u32_le(v) }
+}
+
+priv fn Packer.half(mut p: Packer, v: u16) {
+    if p.is_big { p.bytes.push_u16_be(v) } else { p.bytes.push_u16_le(v) }
+}
+
+/// Builds an `inttemp` with one class of one proto and one blackletter font.
+priv fn tiny_inttemp(is_big: bool, font_set_id: u32) -> Vec<u8> {
+    let p = Packer { bytes: std.bytes.Bytes.new(), is_big }
+    p.word(1)
+    p.word(0xFFFF_FFFB)
+    p.word(1)
+    p.word(1)
+    for i in 0..PRUNER_CELLS * WORDS_PER_PRUNER {
+        p.word(if i == 2 * (24 + 5) { 3 } else { 0 })
+    }
+    p.half(1)
+    p.bytes.push_byte(1)
+    p.bytes.push_byte(1)
+    p.half(7)
+    for i in 0..PROTOS_PER_SET {
+        p.bytes.push_byte(if i == 0 { 7u8 } else { 0u8 })
+    }
+    for _ in 0..PROTO_PRUNER_WORDS {
+        p.word(1)
+    }
+    for i in 0..PROTOS_PER_SET {
+        let b: u8 = if i == 0 { 200 } else { 0 }
+        p.bytes.push_byte(b)
+        p.bytes.push_byte(b)
+        p.bytes.push_byte(b)
+        p.bytes.push_byte(b)
+        p.word(1)
+        p.word(0)
+    }
+    p.word(font_set_id)
+    // One font with its properties, one spacing record with kerning, and one font set.
+    p.word(1)
+    p.word(1)
+    p.word(4)
+    p.bytes.push_str("Font")
+    p.word(16)
+    p.word(1)
+    p.word(1)
+    p.word(1)
+    p.half(3)
+    p.half(4)
+    p.word(1)
+    p.word(1)
+    p.word(9)
+    p.word(1)
+    p.half(2)
+    p.word(1)
+    p.word(1)
+    p.word(1)
+    p.word(0)
+    std.bytes.Bytes.into_vec(move p.bytes)
+}
+
+test "reads integer templates in both byte orders" {
+    for is_big in [false, true] {
+        let bytes = tiny_inttemp(is_big, 0)
+        let r = tess.data.Reader.with_endian(bytes, is_big)
+        let t = IntTemplates.parse(mut r)?
+        assert r.is_empty()
+        assert t.version() == 5 && t.num_classes() == 1 && t.num_pruners() == 1
+        assert t.num_proto_sets() == 1 && t.num_fonts() == 1 && t.num_font_sets() == 1
+        assert t.pruner_weight(0, 0, 1, 5) == 3 && t.pruner_weight(0, 0, 1, 6) == 0
+        assert t.class(0) is .Some(class) && class.num_protos == 1 && class.num_configs == 1
+        assert t.class(1).is_none()
+        assert t.proto(0, 0) is .Some(proto)
+            && proto == IntProto { a: -56, b: 200, c: -56, angle: 200, configs: 1 }
+        assert t.proto(0, 1).is_none()
+        assert font_of_config(t, 0, 0) is .Some(font) && is_fraktur_font(t, font)
+        assert !is_fraktur_font(t, 5)
+    }
+}
+
+test "rejects malformed integer templates" {
+    let good = tiny_inttemp(false, 0)
+    // Cut inside the header, the pruners, the class, and each font table.
+    for keep in [0u64, 3, 11, 15, 16, 5000, 110_608, 110_611, 110_700, good.len() - 40, good.len() - 20, good.len() - 1] {
+        let r = tess.data.Reader.new(good.view_of()[0..keep])
+        let res = try IntTemplates.parse(mut r)
+        assert res.is_err()
+    }
+
+    // The class's font set does not exist.
+    let lost_font = tiny_inttemp(false, 3)
+    let lost_reader = tess.data.Reader.new(lost_font)
+    let lost = try IntTemplates.parse(mut lost_reader)
+    assert lost is .Err(.MalformedTemplates { .. })
+
+    // Old unversioned file, no classes, too many classes, and too few pruners.
+    for (version, pruners, classes) in [(7u32, 1u32, 1u32), (0xFFFF_FFFB, 1, 0), (0xFFFF_FFFB, 1, 40_000), (0xFFFF_FFFB, 1, 33)] {
+        let head = std.bytes.Bytes.new()
+        head.push_u32_le(1)
+        head.push_u32_le(version)
+        head.push_u32_le(pruners)
+        head.push_u32_le(classes)
+        let r = tess.data.Reader.new(head)
+        let res = try IntTemplates.parse(mut r)
+        assert res is .Err(.MalformedTemplates { .. })
+    }
+
+    // More protos than the class's proto sets can hold.
+    let crowded = tiny_inttemp(false, 0)
+    crowded[110_608] = 65
+    let crowded_reader = tess.data.Reader.new(crowded)
+    let full = try IntTemplates.parse(mut crowded_reader)
+    assert full is .Err(.MalformedTemplates { .. })
+}
+
+test "reads cutoffs and rejects malformed ones" {
+    let u = sample_unicharset()?
+    let cutoffs = parse_cutoffs("NULL 3\na 41\nب 99\n", u)?
+    assert cutoffs.len() == u.len()
+    assert cutoffs[0] == 3 && cutoffs[1] == 41 && cutoffs[2] == 99
+    // Characters without an entry never pass the pruner on size alone.
+    assert cutoffs[3] == 1000
+    for text in ["zz 4\n", "a many\n", "a 70000\n", "a -1\n"] {
+        let res = try parse_cutoffs(text, u)
+        assert res is .Err(.MalformedCutoffs { .. })
+    }
+    let bad_text = try parse_cutoffs([0x61u8, 0xFF, 0x20, 0x31], u)
+    assert bad_text is .Err(.Data(.InvalidUtf8 { .. }))
+}
+
+test "reads normalization prototypes and rejects malformed ones" {
+    let u = sample_unicharset()?
+    let head = "4\nlinear essential -0.25 0.75\nlinear non-essential 0 1\nlinear non-essential 0 1\nlinear non-essential 0 1\n"
+    let proto = "significant elliptical 1\n\t 0.5 0.25 0.125 0.0625\n\t 0.0001 0.5 0.25 0.125\n"
+    // Prototypes of unknown characters are read and skipped.
+    let protos = parse_norm_protos("$head\nzz 1\n${proto}a 2\n$proto${proto}\nب 1\n$proto", u)?
+    assert protos.len() == 3
+    assert protos[0].class_id == 1 && protos[1].class_id == 1 && protos[2].class_id == 2
+    assert protos[0].mean == [0.5f32, 0.25, 0.125, 0.0625]
+    assert protos[0].weight[1] == 2.0f32 && protos[0].weight[3] == 8.0f32
+
+    let bad = [
+        "",
+        "3\n",
+        "four\n",
+        "4\nlinear essential 0 1\n",
+        "4\nlinear essential 0\nx\nx\nx\n",
+        "${head}a\n",
+        "${head}a x\n",
+        "${head}a 1\n",
+        "${head}a 1\nsignificant spherical 1\n 1 1 1 1\n 1\n",
+        "${head}a 1\nsignificant elliptical 1\n 1 1 1\n 1 1 1 1\n",
+        "${head}a 1\nsignificant elliptical 1\n 1 1 1 x\n 1 1 1 1\n",
+        "${head}a 1\nsignificant elliptical 1\n 1 1 1 1\n 1 0 1 1\n",
+        "${head}a 1\nsignificant elliptical 1\n 1 1 1 1\n",
+    ]
+    for text in bad {
+        let res = try parse_norm_protos(text, u)
+        assert res is .Err(.MalformedNormProto { .. })
+    }
+}
+
+test "loads osd.traineddata with the same totals as Tesseract" {
+    provide { std.sys.Host } {
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
+        let model = OsdModel.from_tessdata(td)?
+        let c = model.classifier()
+        let t = c.templates()
+
+        // The reader accounts for every byte of the component.
+        let r = td.reader(.Inttemp)?
+        let again = IntTemplates.parse(mut r)?
+        assert r.is_empty() && again.version() == 4
+
+        // Totals printed by Tesseract 5.5.5 after `Classify::InitAdaptiveClassifier`.
+        assert t.num_classes() == 1767 && t.num_pruners() == 56 && t.num_proto_sets() == 1716
+        assert t.num_fonts() == 20 && t.num_font_sets() == 18
+        let num_protos: u64 = 0
+        let num_configs: u64 = 0
+        for class in t.classes {
+            num_protos += class.num_protos
+            num_configs += class.num_configs
+            // Only the first 32 configurations of a class can be matched.
+            assert class.num_configs <= 32
+        }
+        assert num_protos == 52_406 && num_configs == 1744
+
+        let config_lengths: u64 = 0
+        for length in t.config_lengths { config_lengths += length.to_u64() }
+        assert config_lengths == 171_322
+        let proto_lengths: u64 = 0
+        for length in t.proto_lengths { proto_lengths += length.to_u64() }
+        assert proto_lengths == 204_735
+        let pruner_bits: u64 = 0
+        for word in t.pruner_words { pruner_bits += word.popcount().to_u64() }
+        assert pruner_bits == 13_037_144
+        let proto_pruners: u64 = 0
+        for word in t.proto_pruners { proto_pruners += word.to_u64() }
+        assert proto_pruners == 164_923_696_646_491
+        let sum_a: i64 = 0
+        let sum_b: i64 = 0
+        let sum_c: i64 = 0
+        let sum_angle: i64 = 0
+        let sum_configs: u64 = 0
+        for proto in t.protos {
+            sum_a += proto.a.to_i64()
+            sum_b += proto.b.to_i64()
+            sum_c += proto.c.to_i64()
+            sum_angle += proto.angle.to_i64()
+            sum_configs += proto.configs.to_u64()
+        }
+        assert sum_a == -123_333 && sum_b == 8_389_699 && sum_c == -3532
+        assert sum_angle == 6_400_057 && sum_configs == 53_746
+
+        let cutoffs: u64 = 0
+        for cutoff in c.cutoffs() { cutoffs += cutoff.to_u64() }
+        assert cutoffs == 169_002
+        // One prototype for every class except the space and the 54 untrained characters.
+        assert c.norm_protos().len() == 1712
+
+        let fragments: u64 = 0
+        for is_piece in c.fragments {
+            if is_piece { fragments += 1 }
+        }
+        assert fragments == 84
+        assert model.scripts.id_of("Latin").is_some() && model.scripts.id_of("Fraktur").is_some()
+    }
+}
+
+/// Checks one page turned clockwise by each multiple of 90 degrees against the lines printed by
+/// `tesseract --psm 0` for the same image.
+priv fn check_page(model: OsdModel, page: tess.img.GrayImage, script: str, blobs: [u64; 4], orientation: [f32; 4], confidence: [f32; 4]) fails { Error } {
+    for quads in 0..4u32 {
+        let i = quads.to_u64()
+        let found = model.detect_gray(page.rotated_orth(quads))?
+        assert found.orientation_id == quads
+        assert found.orientation_deg == quads * 90
+        assert found.rotate_deg() == (360 - quads * 90) % 360
+        assert found.script_name == script
+        assert found.blobs_evaluated == blobs[i]
+        assert_near(found.orientation_conf, orientation[i], 0.0051)
+        assert_near(found.script_conf, confidence[i], 0.0051)
+    }
+}
+
+test "matches tesseract --psm 0 on a Latin page in every orientation" {
+    provide { std.sys.Host } {
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
+        let model = OsdModel.from_tessdata(td)?
+        let page = tess.img.GrayImage.decode(std.sys.Fs.read("pkg/tess/osd/testdata/latin.png")?)?
+        check_page(model, page, "Latin", [250, 250, 250, 250], [18.94, 22.00, 17.63, 24.38], [43.70, 26.67, 32.33, 27.00])?
+    }
+}
+
+test "matches tesseract --psm 0 on an Arabic page in every orientation" {
+    provide { std.sys.Host } {
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
+        let model = OsdModel.from_tessdata(td)?
+        let page = tess.img.GrayImage.decode(std.sys.Fs.read("pkg/tess/osd/testdata/arabic.png")?)?
+        check_page(model, page, "Arabic", [104, 41, 104, 41], [13.24, 4.20, 11.91, 4.27], [273.33, 90.00, 173.33, 86.67])?
+
+        // Components passed in directly give the same answer as the page they came from.
+        let blobs = extract_blobs(page)
+        blobs.retain { blob => blob.is_character_sized() }
+        assert model.detect_blobs(blobs)? == model.detect_gray(page)?
+
+        let few = extract_blobs(page)
+        few.truncate(24)
+        let res = try model.detect_blobs(few)
+        assert res is .Err(.TooFewCharacters { found: 24 })
+        let blank = try model.detect_gray(tess.img.GrayImage.filled(50, 50, 255u8)?)
+        assert blank is .Err(.TooFewCharacters { found: 0 })
+    }
+}
+
+test "refuses traineddata without usable OSD templates" {
+    provide { std.sys.Host } {
+        // The English model indexes its templates by shape instead of by character.
+        let eng = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?)?
+        let shaped = try OsdModel.from_tessdata(eng)
+        assert shaped is .Err(.MalformedTemplates { .. })
+    }
+    let slots: [Option<[u8]>; 24] = [.None; 24]
+    slots[tess.data.ComponentKind.Version.index()] = .Some(b"4.00")
+    let bare = tess.data.Tessdata.from_bytes(tess.data.serialize_traineddata(slots))?
+    let missing = try OsdModel.from_tessdata(bare)
+    assert missing is .Err(.MissingTemplates)
+}

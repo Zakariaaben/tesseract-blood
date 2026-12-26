@@ -1,0 +1,20 @@
+namespace tess.osd
+
+/// Errors returned while loading OSD templates or detecting orientation and script.
+@derive(Eq, Show)
+pub enum Error {
+    /// The traineddata container or its unicharset could not be read.
+    Data(tess.data.Error)
+    /// The traineddata has no `inttemp`, `pffmtable`, or `normproto` component.
+    MissingTemplates
+    /// The `inttemp` component is inconsistent.
+    MalformedTemplates { reason: str }
+    /// The `normproto` component is inconsistent.
+    MalformedNormProto { reason: str }
+    /// The `pffmtable` component is inconsistent.
+    MalformedCutoffs { reason: str }
+    /// An outline supplied by the caller is not a closed loop of unit steps.
+    MalformedOutline { reason: str }
+    /// The page has too few character-sized components to be reliable.
+    TooFewCharacters { found: u64 }
+}
