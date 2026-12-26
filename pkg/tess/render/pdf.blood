@@ -35,7 +35,7 @@ priv const MAX_BASELINE_SLOPE: f32 = 65536.0f32
 pub fn render_pdf(
     pages: [Page],
     images: [Option<tess.img.GrayImage>],
-    options: RenderOptions,
+    options: Options,
 ) -> Vec<u8> fails { Error } {
     if pages.is_empty() {
         fail .EmptyDocument
@@ -92,7 +92,7 @@ priv fn check_page(page: Page) fails { Error } {
     }
 }
 
-priv fn shows_image(images: [Option<tess.img.GrayImage>], i: u64, options: RenderOptions) -> bool {
+priv fn shows_image(images: [Option<tess.img.GrayImage>], i: u64, options: Options) -> bool {
     !options.text_only_pdf && images[i].is_some()
 }
 

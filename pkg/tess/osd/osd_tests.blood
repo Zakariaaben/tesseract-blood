@@ -277,13 +277,13 @@ test "size filter keeps squarish components of ten pixels or more" {
 }
 
 /// Solid rectangular component of the given size, built from chain codes.
-priv fn solid_blob(width: u64, height: u64) -> OsdBlob fails { Error } {
+priv fn solid_blob(width: u64, height: u64) -> Blob fails { Error } {
     let steps: Vec<u8> = []
     for _ in 0..height { steps.push(1) }
     for _ in 0..width { steps.push(2) }
     for _ in 0..height { steps.push(3) }
     for _ in 0..width { steps.push(0) }
-    OsdBlob.new([BlobOutline.new(Point { x: 100, y: 200 }, move steps)?])?
+    Blob.new([BlobOutline.new(Point { x: 100, y: 200 }, move steps)?])?
 }
 
 test "components supplied clockwise are turned anticlockwise" {
@@ -295,7 +295,7 @@ test "components supplied clockwise are turned anticlockwise" {
     }
     let clockwise = BlobOutline.new(upright.outlines[0].start(), move steps)?
     assert clockwise.area() == -192
-    assert OsdBlob.new([move clockwise])? == upright
+    assert Blob.new([move clockwise])? == upright
 }
 
 test "rejects outlines that are not closed loops" {
@@ -308,7 +308,7 @@ test "rejects outlines that are not closed loops" {
     assert bad_code is .Err(.MalformedOutline { .. })
     let short = try BlobOutline.new(at, [])
     assert short is .Err(.MalformedOutline { .. })
-    let empty = try OsdBlob.new([])
+    let empty = try Blob.new([])
     assert empty is .Err(.MalformedOutline { .. })
 }
 
@@ -344,7 +344,7 @@ test "a clockwise pair of diagonal pixels keeps its two polygon corners" {
     let outer = solid_blob(20, 20)?.outlines[0].clone()
     let pair = BlobOutline.new(Point { x: 108, y: 190 }, [2, 1, 2, 1, 0, 3, 0, 3])?
     assert outer.area() > 0 && pair.area() == -2
-    let polygon = BlobPolygon.from_blob(OsdBlob.new([move outer, move pair])?)
+    let polygon = BlobPolygon.from_blob(Blob.new([move outer, move pair])?)
     assert polygon.ends == [4u64, 6]
     assert polygon.points[4] == Point { x: 108, y: 190 }
     assert polygon.points[5] == Point { x: 110, y: 188 }
@@ -590,7 +590,7 @@ test "reads normalization prototypes and rejects malformed ones" {
 test "loads osd.traineddata with the same totals as Tesseract" {
     provide { std.sys.Host } {
         let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
-        let model = OsdModel.from_tessdata(td)?
+        let model = Model.from_tessdata(td)?
         let c = model.classifier()
         let t = c.templates()
 
@@ -656,7 +656,7 @@ test "loads osd.traineddata with the same totals as Tesseract" {
 
 /// Checks one page turned clockwise by each multiple of 90 degrees against the lines printed by
 /// `tesseract --psm 0` for the same image.
-priv fn check_page(model: OsdModel, page: tess.img.GrayImage, script: str, blobs: [u64; 4], orientation: [f32; 4], confidence: [f32; 4]) fails { Error } {
+priv fn check_page(model: Model, page: tess.img.GrayImage, script: str, blobs: [u64; 4], orientation: [f32; 4], confidence: [f32; 4]) fails { Error } {
     for quads in 0..4u32 {
         let i = quads.to_u64()
         let found = model.detect_gray(page.rotated_orth(quads))?
@@ -673,7 +673,7 @@ priv fn check_page(model: OsdModel, page: tess.img.GrayImage, script: str, blobs
 test "matches tesseract --psm 0 on a Latin page in every orientation" {
     provide { std.sys.Host } {
         let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
-        let model = OsdModel.from_tessdata(td)?
+        let model = Model.from_tessdata(td)?
         let page = tess.img.GrayImage.decode(std.sys.Fs.read("pkg/tess/osd/testdata/latin.png")?)?
         check_page(model, page, "Latin", [250, 250, 250, 250], [18.94, 22.00, 17.63, 24.38], [43.70, 26.67, 32.33, 27.00])?
     }
@@ -682,7 +682,7 @@ test "matches tesseract --psm 0 on a Latin page in every orientation" {
 test "matches tesseract --psm 0 on an Arabic page in every orientation" {
     provide { std.sys.Host } {
         let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
-        let model = OsdModel.from_tessdata(td)?
+        let model = Model.from_tessdata(td)?
         let page = tess.img.GrayImage.decode(std.sys.Fs.read("pkg/tess/osd/testdata/arabic.png")?)?
         check_page(model, page, "Arabic", [104, 41, 104, 41], [13.24, 4.20, 11.91, 4.27], [273.33, 90.00, 173.33, 86.67])?
 
@@ -704,12 +704,12 @@ test "refuses traineddata without usable OSD templates" {
     provide { std.sys.Host } {
         // The English model indexes its templates by shape instead of by character.
         let eng = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?)?
-        let shaped = try OsdModel.from_tessdata(eng)
+        let shaped = try Model.from_tessdata(eng)
         assert shaped is .Err(.MalformedTemplates { .. })
     }
     let slots: [Option<[u8]>; 24] = [.None; 24]
     slots[tess.data.ComponentKind.Version.index()] = .Some(b"4.00")
     let bare = tess.data.Tessdata.from_bytes(tess.data.serialize_traineddata(slots))?
-    let missing = try OsdModel.from_tessdata(bare)
+    let missing = try Model.from_tessdata(bare)
     assert missing is .Err(.MissingTemplates)
 }

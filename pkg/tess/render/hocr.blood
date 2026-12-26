@@ -14,7 +14,7 @@ priv struct HocrIds {
 ///
 /// Right-to-left paragraphs carry `dir='rtl'`, as do right-to-left lines inside left-to-right
 /// paragraphs. Words carry `dir` only where it differs from their surroundings.
-pub fn render_hocr(pages: [Page], options: RenderOptions) -> str {
+pub fn render_hocr(pages: [Page], options: Options) -> str {
     let out = ""
     out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"\n")
@@ -38,7 +38,7 @@ pub fn render_hocr(pages: [Page], options: RenderOptions) -> str {
     out
 }
 
-priv fn push_page_hocr(mut out: str, page: Page, options: RenderOptions) {
+priv fn push_page_hocr(mut out: str, page: Page, options: Options) {
     let index = page_index(page)
     let ids = HocrIds { page: index + 1 }
     out.push("  <div class='ocr_page' id='page_${ids.page}' title='image \"")
@@ -63,7 +63,7 @@ priv fn push_picture_hocr(mut out: str, class: str, mut ids: HocrIds, block: Blo
     ids.block += 1
 }
 
-priv fn push_block_hocr(mut out: str, page: Page, block: Block, options: RenderOptions, mut ids: HocrIds) {
+priv fn push_block_hocr(mut out: str, page: Page, block: Block, options: Options, mut ids: HocrIds) {
     if !block_has_words(block) {
         return
     }
@@ -97,7 +97,7 @@ priv fn push_block_hocr(mut out: str, page: Page, block: Block, options: RenderO
     ids.block += 1
 }
 
-priv fn push_line_hocr(mut out: str, line: Line, paragraph_is_ltr: bool, options: RenderOptions, mut ids: HocrIds) {
+priv fn push_line_hocr(mut out: str, line: Line, paragraph_is_ltr: bool, options: Options, mut ids: HocrIds) {
     if line.words.is_empty() {
         return
     }
@@ -135,7 +135,7 @@ priv fn push_word_hocr(
     word: Word,
     flow: WordFlow,
     context: Strong,
-    options: RenderOptions,
+    options: Options,
     mut ids: HocrIds,
 ) {
     out.push("\n      <span class='ocrx_word' id='word_${ids.page}_${ids.word}' title='")

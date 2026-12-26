@@ -762,7 +762,7 @@ test "LSTM box file matches C++ Tesseract" {
 }
 
 test "hOCR matches C++ Tesseract" {
-    let options = RenderOptions { title: "T <&\"'> é", creator: "tesseract 5.5.5", ..RenderOptions.default() }
+    let options = Options { title: "T <&\"'> é", creator: "tesseract 5.5.5", ..Options.default() }
     let expected: Vec<str> = [
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
         "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"",
@@ -856,7 +856,7 @@ test "hOCR matches C++ Tesseract" {
 }
 
 test "hOCR symbol boxes and font size match C++ Tesseract" {
-    let options = RenderOptions { hocr_font_info: true, hocr_char_boxes: true, ..RenderOptions.default() }
+    let options = Options { hocr_font_info: true, hocr_char_boxes: true, ..Options.default() }
     let expected: Vec<str> = [
         "     <span class='ocr_line' id='line_3_1' title=\"bbox 29 42 323 86; baseline 0 -15; x_size 28; x_descenders 7; x_ascenders 8\">",
         "      <span class='ocrx_word' id='word_3_1' title='bbox 249 42 323 86; x_wconf 96; x_fsize 29'>",
@@ -890,7 +890,7 @@ test "hOCR symbol boxes and font size match C++ Tesseract" {
 }
 
 test "ALTO matches C++ Tesseract" {
-    let options = RenderOptions { title: "T <&\"'> é", creator: "Tesseract 5.5.5", ..RenderOptions.default() }
+    let options = Options { title: "T <&\"'> é", creator: "Tesseract 5.5.5", ..Options.default() }
     let expected: Vec<str> = [
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
         "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v3#\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.loc.gov/standards/alto/ns-v3# http://www.loc.gov/alto/v3/alto-3-0.xsd\">",
@@ -997,7 +997,7 @@ test "ALTO matches C++ Tesseract" {
 
 test "PDF text layer matches C++ Tesseract" {
     let blank = [Option.Some(tess.img.GrayImage.filled(2, 2, 255u8)?) for _ in 0..3u64]
-    let file = parse_pdf(render_pdf(sample_pages(), blank, RenderOptions.default())?)?
+    let file = parse_pdf(render_pdf(sample_pages(), blank, Options.default())?)?
     let contents = [
         inflated_text(file, 10)?,
         inflated_text(file, 13)?,

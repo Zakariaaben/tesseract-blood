@@ -167,14 +167,14 @@ pub fn BlobOutline.area(o: BlobOutline) -> i64 {
 /// Connected component of a page: its box and every outline, each outer outline followed by the
 /// holes and islands inside it (`C_BLOB` flattened in `TBLOB` order).
 @derive(Eq, Show)
-pub struct OsdBlob {
+pub struct Blob {
     pub box: BlobBox
     pub outlines: Vec<BlobOutline>
 }
 
 /// Builds a component from its outlines, outer outline first. If that one runs clockwise, all of
 /// them are reversed, as Tesseract does for light text on a dark ground.
-pub fn OsdBlob.new(move outlines: Vec<BlobOutline>) -> OsdBlob fails { Error } {
+pub fn Blob.new(move outlines: Vec<BlobOutline>) -> Blob fails { Error } {
     if outlines.is_empty() {
         fail .MalformedOutline { reason: "component without outlines" }
     }
@@ -187,12 +187,12 @@ pub fn OsdBlob.new(move outlines: Vec<BlobOutline>) -> OsdBlob fails { Error } {
     for outline in outlines {
         box = box.union(outline.bounds)
     }
-    OsdBlob { box, outlines }
+    Blob { box, outlines }
 }
 
 /// True if the component is big and square enough for its orientation to mean something, the
 /// filter `os_detect` applies before sampling a page.
-pub fn OsdBlob.is_character_sized(blob: OsdBlob) -> bool {
+pub fn Blob.is_character_sized(blob: Blob) -> bool {
     let width = blob.box.width()
     let height = blob.box.height()
     if width == 0 || height < MIN_CHARACTER_HEIGHT {
@@ -206,10 +206,28 @@ pub fn OsdBlob.is_character_sized(blob: OsdBlob) -> bool {
 /// Binarizes a page with Otsu's threshold and returns its components in the order Tesseract
 /// keeps them, without noise and oversized shapes (`Textord::find_components`).
 /// Rule lines and photo regions are not removed: that belongs to page layout.
-pub fn extract_blobs(img: tess.img.GrayImage) -> Vec<OsdBlob> {
+pub fn extract_blobs(img: tess.img.GrayImage) -> Vec<Blob> {
     let ink = binarized(img)
-    let outlines = trace_outlines(ink, img.width.to_u64(), img.height.to_u64())
-    let components = nest_outlines(mut outlines, img.width.to_i32(), img.height.to_i32())
+    extract_blobs_from_mask(ink, img.width, img.height)
+}
+
+/// Extracts components from an already-binarized page (for example, after layout removes photos
+/// and rule lines), keeping Tesseract's component order and noise filter.
+pub fn extract_blobs_binary(bin: tess.img.BinaryImage) -> Vec<Blob> {
+    let w = bin.width.to_u64()
+    let h = bin.height.to_u64()
+    let ink: Vec<bool> = Vec.with_capacity(w * h)
+    for y in 0..bin.height {
+        for x in 0..bin.width {
+            ink.push(bin.pixel(x, y))
+        }
+    }
+    extract_blobs_from_mask(ink, bin.width, bin.height)
+}
+
+priv fn extract_blobs_from_mask(ink: Vec<bool>, width: u32, height: u32) -> Vec<Blob> {
+    let outlines = trace_outlines(ink, width.to_u64(), height.to_u64())
+    let components = nest_outlines(mut outlines, width.to_i32(), height.to_i32())
 
     // `orientation_and_script_detection` filters twice, and the second pass can move components again.
     let kept: Vec<u64> = Vec.from_fn(components.len()) { i => i }
@@ -217,7 +235,7 @@ pub fn extract_blobs(img: tess.img.GrayImage) -> Vec<OsdBlob> {
     filter_noise(components, mut kept, mut small)
     filter_noise(components, mut kept, mut small)
 
-    let blobs: Vec<OsdBlob> = Vec.with_capacity(kept.len())
+    let blobs: Vec<Blob> = Vec.with_capacity(kept.len())
     for id in kept {
         let parts: Vec<BlobOutline> = Vec.with_capacity(components[id].outlines.len())
         for index in components[id].outlines {
@@ -226,7 +244,7 @@ pub fn extract_blobs(img: tess.img.GrayImage) -> Vec<OsdBlob> {
             let steps = std.mem.take(mut outlines[index].steps)
             parts.push(BlobOutline { start, steps, bounds })
         }
-        blobs.push(OsdBlob { box: components[id].box, outlines: move parts })
+        blobs.push(Blob { box: components[id].box, outlines: move parts })
     }
     blobs
 }

@@ -95,7 +95,7 @@ pub fn BlobPolygon.new() -> BlobPolygon {
 }
 
 /// Approximates every outline of a component (`TBLOB::PolygonalCopy`).
-pub fn BlobPolygon.from_blob(blob: OsdBlob) -> BlobPolygon {
+pub fn BlobPolygon.from_blob(blob: Blob) -> BlobPolygon {
     let polygon = BlobPolygon.new()
     for outline in blob.outlines {
         approximate_outline(outline, mut polygon.points)

@@ -24,9 +24,9 @@ priv const HAN_IN_JAPANESE: f32 = 0.3
 ///
 /// `orientation_id` counts the quarter turns anticlockwise that make the text upright, and
 /// `orientation_deg` is that angle (Tesseract's "Orientation in degrees"). Tesseract's "Rotate"
-/// line is the same correction measured clockwise: see `OsdResult.rotate_deg`.
+/// line is the same correction measured clockwise: see `Detection.rotate_deg`.
 @derive(Eq, Show)
-pub struct OsdResult {
+pub struct Detection {
     pub orientation_deg: u32
     pub orientation_id: u32
     /// Log-likelihood lead of the best orientation over the second best.
@@ -39,19 +39,19 @@ pub struct OsdResult {
 }
 
 /// Clockwise rotation in degrees that makes the page upright (Tesseract's "Rotate" line).
-pub fn OsdResult.rotate_deg(result: OsdResult) -> u32 {
+pub fn Detection.rotate_deg(result: Detection) -> u32 {
     (360 - result.orientation_deg) % 360
 }
 
 /// Loaded `osd.traineddata`: the static classifier and the script table it votes with.
-pub struct OsdModel {
+pub struct Model {
     priv classifier: StaticClassifier
     priv scripts: ScriptTable
 }
 
 /// Loads the unicharset, `inttemp`, `pffmtable`, and `normproto` components of a traineddata
 /// file.
-pub fn OsdModel.from_tessdata(td: tess.data.Tessdata) -> OsdModel fails { Error } {
+pub fn Model.from_tessdata(td: tess.data.Tessdata) -> Model fails { Error } {
     if !td.has_component(.Inttemp) || !td.has_component(.Pffmtable) || !td.has_component(.Normproto) {
         fail .MissingTemplates
     }
@@ -68,29 +68,37 @@ pub fn OsdModel.from_tessdata(td: tess.data.Tessdata) -> OsdModel fails { Error 
     let templates = IntTemplates.parse(mut reader)?
     let cutoffs = parse_cutoffs(td.component(.Pffmtable) ?? b"", unicharset)?
     let norm_protos = parse_norm_protos(td.component(.Normproto) ?? b"", unicharset)?
-    OsdModel {
+    Model {
         classifier: StaticClassifier.new(move templates, move cutoffs, move norm_protos, unicharset)?
         scripts: ScriptTable.new(unicharset)
     }
 }
 
 /// Borrows the classifier and its template tables.
-pub fn OsdModel.classifier(model: OsdModel) -> view StaticClassifier {
+pub fn Model.classifier(model: Model) -> view StaticClassifier {
     model.classifier
 }
 
 /// Detects the orientation and script of a page image (`orientation_and_script_detection`).
 /// Rule lines and photos count as components here; run page layout first and use
-/// `OsdModel.detect_blobs` for pages that contain them.
-pub fn OsdModel.detect_gray(model: OsdModel, img: tess.img.GrayImage) -> OsdResult fails { Error } {
+/// `Model.detect_binary` or `Model.detect_blobs` for pages that contain them.
+pub fn Model.detect_gray(model: Model, img: tess.img.GrayImage) -> Detection fails { Error } {
     let blobs = extract_blobs(img)
+    blobs.retain { blob => blob.is_character_sized() }
+    model.detect_blobs(blobs)?
+}
+
+/// Detects the orientation and script of a binarized page image (e.g. after layout removes
+/// photos and rule lines).
+pub fn Model.detect_binary(model: Model, bin: tess.img.BinaryImage) -> Detection fails { Error } {
+    let blobs = extract_blobs_binary(bin)
     blobs.retain { blob => blob.is_character_sized() }
     model.detect_blobs(blobs)?
 }
 
 /// Detects orientation and script from character components (`os_detect_blobs`), sampling at most
 /// 250 of them spread over the list. Order matters: it decides which ones are sampled.
-pub fn OsdModel.detect_blobs(model: OsdModel, blobs: [OsdBlob]) -> OsdResult fails { Error } {
+pub fn Model.detect_blobs(model: Model, blobs: [Blob]) -> Detection fails { Error } {
     let num_samples = std.num.min(blobs.len(), MAX_SAMPLES)
     if num_samples < MIN_SAMPLES {
         fail .TooFewCharacters { found: blobs.len() }
@@ -120,7 +128,7 @@ pub fn OsdModel.detect_blobs(model: OsdModel, blobs: [OsdBlob]) -> OsdResult fai
 
     let (orientation, orientation_conf) = scores.best_orientation()
     let (script_id, script_conf) = scores.best_script(orientation, model.scripts)
-    OsdResult {
+    Detection {
         orientation_deg: orientation.to_u32() * 90
         orientation_id: orientation.to_u32()
         orientation_conf

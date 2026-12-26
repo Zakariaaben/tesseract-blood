@@ -14,7 +14,7 @@ priv struct AltoIds {
 ///
 /// The source file name is that of the first page. `options.creator` is split at its last space into
 /// the software name and version.
-pub fn render_alto(pages: [Page], options: RenderOptions) -> str {
+pub fn render_alto(pages: [Page], options: Options) -> str {
     let out = ""
     out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push("<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v3#\"")

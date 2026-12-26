@@ -190,13 +190,13 @@ test "documents without pages render as empty documents" {
     assert render_text(none) == ""
     assert render_tsv(none) == "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
     assert render_box(none) == "" && render_wordstr_box(none) == "" && render_lstm_box(none) == ""
-    let hocr = render_hocr(none, RenderOptions.default())
+    let hocr = render_hocr(none, Options.default())
     assert_well_formed(hocr)
     assert hocr.contains("<meta name='ocr-system' content='tesseract-blood $VERSION' />")
-    let alto = render_alto(none, RenderOptions.default())
+    let alto = render_alto(none, Options.default())
     assert_well_formed(alto)
     assert alto.contains("<softwareName>tesseract-blood</softwareName>\n\t\t\t\t\t<softwareVersion>$VERSION</softwareVersion>")
-    let pdf = try render_pdf(none, [], RenderOptions.default())
+    let pdf = try render_pdf(none, [], Options.default())
     assert pdf is .Err(.EmptyDocument)
 }
 
@@ -214,9 +214,9 @@ test "pages, blocks, paragraphs, and lines without words are skipped" {
     assert rows.len() == 6
     assert rows[2] == "2\t1\t1\t0\t0\t0\t10\t20\t180\t10\t-1\t"
     assert rows[5] == "5\t1\t1\t1\t1\t1\t10\t20\t10\t10\t90.000000\ta"
-    let hocr = render_hocr(pages, RenderOptions.default())
+    let hocr = render_hocr(pages, Options.default())
     assert std.text.count(hocr, "ocr_carea' id") == 1 && std.text.count(hocr, "ocr_line' id") == 1
-    assert std.text.count(render_alto(pages, RenderOptions.default()), "<TextLine") == 1
+    assert std.text.count(render_alto(pages, Options.default()), "<TextLine") == 1
     assert std.text.count(render_wordstr_box(pages), "WordStr") == 1
     assert render_text([page_of([]), page_of([])]) == "\x0c"
 }
@@ -323,12 +323,12 @@ test "pictures and rule lines appear in every layout format" {
         Block { kind: .HorizontalLine, box: box_of([0, 70, 200, 72]), paragraphs: [] },
         Block { kind: .VerticalLine, box: box_of([150, 0, 152, 60]), paragraphs: [] },
     ])]
-    let hocr = render_hocr(pages, RenderOptions.default())
+    let hocr = render_hocr(pages, Options.default())
     assert_well_formed(hocr)
     assert hocr.contains("   <div class='ocr_photo' id='block_1_1' title=\"bbox 10 20 110 60\"></div>\n")
     assert hocr.contains("   <div class='ocr_separator' id='block_1_2' title=\"bbox 0 70 200 72\"></div>\n")
     assert hocr.contains("   <div class='ocr_separator' id='block_1_3' title=\"bbox 150 0 152 60\"></div>\n")
-    let alto = render_alto(pages, RenderOptions.default())
+    let alto = render_alto(pages, Options.default())
     assert_well_formed(alto)
     assert alto.contains("\t\t\t\t<Illustration ID=\"cblock_0\" HPOS=\"10\" VPOS=\"20\" WIDTH=\"100\" HEIGHT=\"40\"></Illustration>\n")
     assert alto.contains("\t\t\t\t<GraphicalElement ID=\"cblock_1\" HPOS=\"0\" VPOS=\"70\" WIDTH=\"200\" HEIGHT=\"2\"></GraphicalElement >\n")
@@ -347,7 +347,7 @@ test "a placeholder line supplied for a picture gives its hOCR box" {
         paragraphs: [paragraph_of(true, [line_of(.LeftToRight, [plain(" ", .LeftToRight, 10, 190)])])]
     }
     let pages = [page_of([move picture])]
-    assert render_hocr(pages, RenderOptions.default()).contains("'ocr_photo' id='block_1_1' title=\"bbox 10 20 190 30\"")
+    assert render_hocr(pages, Options.default()).contains("'ocr_photo' id='block_1_1' title=\"bbox 10 20 190 30\"")
     assert render_tsv(pages).lines()[5] == "5\t1\t1\t1\t1\t1\t10\t20\t180\t10\t90.000000\t "
     assert render_text(pages) == ""
 }
@@ -355,11 +355,11 @@ test "a placeholder line supplied for a picture gives its hOCR box" {
 test "XML output escapes text, names, and titles" {
     let word = Word { font_name: "A&B", font_size: 9, ..plain("<a href=\"x\">'&\x01", .LeftToRight, 10, 40) }
     let pages = [Page { image_name: "a<b>&'c'.png", lang: "e&g", ..line_page(true, [move word]) }]
-    let options = RenderOptions {
+    let options = Options {
         title: "<T>"
         creator: "maker & co <1>"
         hocr_font_info: true
-        ..RenderOptions.default()
+        ..Options.default()
     }
     let hocr = render_hocr(pages, options)
     assert_well_formed(hocr)
@@ -377,7 +377,7 @@ test "XML output escapes text, names, and titles" {
 test "hOCR reports direction only where it changes" {
     let rtl = render_hocr(
         [line_page(false, [arabic_word("نص", 190), plain("Blood", .LeftToRight, 60, 90), plain("42", .LeftToRight, 40, 50)])],
-        RenderOptions.default(),
+        Options.default(),
     )
     assert_well_formed(rtl)
     assert rtl.contains("<p class='ocr_par' dir='rtl' id='par_1_1' title=")
@@ -389,7 +389,7 @@ test "hOCR reports direction only where it changes" {
     // Right-to-left line in a left-to-right paragraph.
     let words: Vec<Word> = [arabic_word("نص", 190), plain("Blood", .LeftToRight, 60, 90)]
     let page = page_of([text_block([paragraph_of(true, [line_of(.RightToLeft, move words)])])])
-    let mixed = render_hocr([page], RenderOptions.default())
+    let mixed = render_hocr([page], Options.default())
     assert mixed.contains("<p class='ocr_par' id='par_1_1'") && mixed.contains("<span class='ocr_line' dir='rtl' id='line_1_1'")
     assert mixed.contains("x_wconf 90'>\u{200F}نص\u{200E}</span>") && mixed.contains("x_wconf 90' dir='ltr'>Blood</span>")
 }
@@ -397,13 +397,13 @@ test "hOCR reports direction only where it changes" {
 test "hOCR marks bold and italic words and leaves out unknown details" {
     let word = Word { is_bold: true, is_italic: true, ..plain("x", .LeftToRight, 10, 20) }
     let pages = [line_page(true, [move word])]
-    let hocr = render_hocr(pages, RenderOptions.default())
+    let hocr = render_hocr(pages, Options.default())
     assert hocr.contains("><strong><em>x</em></strong></span>")
     assert hocr.contains("title='image \"unknown\"; bbox 0 0 200 100; ppageno 0; scan_res 72 72'")
     assert hocr.contains("<p class='ocr_par' id='par_1_1' title=")
     assert hocr.contains("bbox 10 20 190 30; baseline 0 -2; x_size 10.5; x_descenders 2.25; x_ascenders 2\">")
     // Symbol boxes fall back to the word's text when there are no symbols.
-    let boxed = render_hocr(pages, RenderOptions { hocr_char_boxes: true, ..RenderOptions.default() })
+    let boxed = render_hocr(pages, Options { hocr_char_boxes: true, ..Options.default() })
     assert boxed.contains("><strong><em>x</em></strong>\n      </span>")
 }
 
@@ -414,7 +414,7 @@ test "ALTO names styles and numbers pages after the first" {
         Word { is_bold: true, is_italic: true, confidence: 100.0f32, ..plain("bi", .LeftToRight, 50, 60) },
     ]
     let page = Page { page_num: 2, ..line_page(true, move words) }
-    let alto = render_alto([page], RenderOptions { creator: "scanner", ..RenderOptions.default() })
+    let alto = render_alto([page], Options { creator: "scanner", ..Options.default() })
     assert_well_formed(alto)
     assert alto.contains("PHYSICAL_IMG_NR=\"1\" ID=\"page_1\"") && alto.contains("<ComposedBlock ID=\"cblock_1_0\"")
     assert alto.contains("<TextBlock ID=\"block_1_0\"") && alto.contains("<TextLine ID=\"line_1_0\"")
@@ -426,10 +426,10 @@ test "ALTO names styles and numbers pages after the first" {
 
 test "sample pages give well-formed XML with one element per word" {
     let pages = sample_pages()
-    let options = RenderOptions { hocr_char_boxes: true, hocr_font_info: true, ..RenderOptions.default() }
+    let options = Options { hocr_char_boxes: true, hocr_font_info: true, ..Options.default() }
     let hocr = render_hocr(pages, options)
     assert_well_formed(hocr)
-    assert_well_formed(render_hocr(pages, RenderOptions.default()))
+    assert_well_formed(render_hocr(pages, Options.default()))
     let alto = render_alto(pages, options)
     assert_well_formed(alto)
     let words = pages.fold(0u64) { n, page => n + word_count(page) }
@@ -470,7 +470,7 @@ test "PDF embeds the font, Unicode map, and lossless page images" {
     let pixels: Vec<u8> = [(i % 251).to_u8() for i in 0..351 * 216u64]
     let gray = tess.img.GrayImage.from_raw(351, 216, move pixels)?
     let images: Vec<Option<tess.img.GrayImage>> = [.Some(move gray), .None, .Some(tess.img.GrayImage.filled(1, 1, 7u8)?)]
-    let options = RenderOptions { title: "Été 😀", creator: "maker (1)", ..RenderOptions.default() }
+    let options = Options { title: "Été 😀", creator: "maker (1)", ..Options.default() }
     let file = parse_pdf(render_pdf(pages, images, options)?)?
 
     assert file.object_count() == 17
@@ -512,7 +512,7 @@ test "PDF embeds the font, Unicode map, and lossless page images" {
 
 test "text-only PDF keeps the text layer and drops the images" {
     let pages = sample_pages()
-    let options = RenderOptions { text_only_pdf: true, ..RenderOptions.default() }
+    let options = Options { text_only_pdf: true, ..Options.default() }
     let file = parse_pdf(render_pdf(pages, [], options)?)?
     assert file.object_count() == 8 + 3 * 2 + 1
     for id in [9u64, 11, 13] {
@@ -530,7 +530,7 @@ test "text-only PDF keeps the text layer and drops the images" {
 
 test "PDF keeps characters outside the BMP searchable" {
     let page = line_page(true, [plain("a😀𝔸", .LeftToRight, 10, 40), plain("😀", .LeftToRight, 50, 60)])
-    let options = RenderOptions { text_only_pdf: true, ..RenderOptions.default() }
+    let options = Options { text_only_pdf: true, ..Options.default() }
     let file = parse_pdf(render_pdf([page], [], options)?)?
     let map = inflated_text(file, 6)?
     assert map.contains("2 beginbfchar\n<D800> <D83DDE00>\n<D801> <D835DD38>\nendbfchar\n")
@@ -540,7 +540,7 @@ test "PDF keeps characters outside the BMP searchable" {
 }
 
 test "PDF places text by baseline, direction, and font size" {
-    let options = RenderOptions { text_only_pdf: true, ..RenderOptions.default() }
+    let options = Options { text_only_pdf: true, ..Options.default() }
     // 30 points for 3 glyphs at half of 8 points each: 250 percent. The baseline is 72 points up.
     let flat = line_page(true, [plain("abc", .LeftToRight, 10, 40), Word { font_size: 12, ..plain("d", .LeftToRight, 60, 66) }])
     assert inflated_text(parse_pdf(render_pdf([flat], [], options)?)?, 10)?
@@ -575,7 +575,7 @@ test "slightly tilted PDF baselines are levelled" {
 }
 
 test "PDF rejects invalid pages and images" {
-    let options = RenderOptions.default()
+    let options = Options.default()
     let pages = [line_page(true, [plain("a", .LeftToRight, 10, 20)])]
     let missing = try render_pdf(pages, [], options)
     assert missing is .Err(.InvalidPage { .. })

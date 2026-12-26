@@ -1,6 +1,6 @@
 namespace tess.render
 
-/// Version reported by `RenderOptions.default()`.
+/// Version reported by `Options.default()`.
 pub const VERSION: str = "0.1.0"
 
 /// Errors returned by the renderers that can fail (PDF only: the text formats accept any `Page`).
@@ -145,7 +145,7 @@ pub struct Page {
 }
 
 /// Document-level rendering choices.
-pub struct RenderOptions {
+pub struct Options {
     /// Document title for hOCR and PDF.
     pub title: str
     /// Adds `x_font` and `x_fsize` to hOCR words (`hocr_font_info`).
@@ -159,8 +159,8 @@ pub struct RenderOptions {
 }
 
 /// Untitled document, all optional output off, credited to `tesseract-blood`.
-pub fn RenderOptions.default() -> RenderOptions {
-    RenderOptions {
+pub fn Options.default() -> Options {
+    Options {
         title: ""
         hocr_font_info: false
         hocr_char_boxes: false
