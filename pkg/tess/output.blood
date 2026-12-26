@@ -1,0 +1,120 @@
+namespace tess
+
+/// Tesseract's output formats.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Tsv
+    Hocr
+    Alto
+    /// Searchable PDF.
+    Pdf
+    /// A box per character (`makebox`).
+    Makebox
+    /// A box per line with its text (`wordstrbox`).
+    WordStrBox
+    /// Characters with the box of their line, for training (`lstmbox`).
+    LstmBox
+}
+
+/// The format that Tesseract's config file `name` turns on, such as `hocr`.
+pub fn OutputFormat.from_name(name: str) -> Option<OutputFormat> {
+    match name {
+        "txt" => .Some(.Text)
+        "tsv" => .Some(.Tsv)
+        "hocr" => .Some(.Hocr)
+        "alto" => .Some(.Alto)
+        "pdf" => .Some(.Pdf)
+        "makebox" => .Some(.Makebox)
+        "wordstrbox" => .Some(.WordStrBox)
+        "lstmbox" => .Some(.LstmBox)
+        _ => .None
+    }
+}
+
+/// File name extension, without the dot.
+pub fn OutputFormat.extension(format: OutputFormat) -> str {
+    match format {
+        .Text => "txt"
+        .Tsv => "tsv"
+        .Hocr => "hocr"
+        .Alto => "xml"
+        .Pdf => "pdf"
+        .Makebox | .WordStrBox | .LstmBox => "box"
+    }
+}
+
+/// Renders recognized pages as one file: UTF-8 text or, for `.Pdf`, binary. Plain text gets a form
+/// feed between pages.
+///
+/// This copies the pages. `Engine.render` does not.
+pub fn render_pages(
+    pages: [RecognizedPage],
+    format: OutputFormat,
+    options: tess.render.Options,
+) -> Vec<u8> fails { Error } {
+    let contents = [page.page.clone() for page in pages]
+    let images: Vec<Option<tess.img.GrayImage>> = if format == .Pdf && !options.text_only_pdf {
+        [Option.Some(page.image.clone()) for page in pages]
+    } else {
+        []
+    }
+    render(contents, images, format, options)?
+}
+
+/// Renders pages as one file with the engine's options and page separator. Only `.Pdf` looks at
+/// `images`: it needs one entry per page, where `.None` leaves that page without a picture, or none
+/// at all if `Config.render` asks for text alone.
+pub fn Engine.render(
+    engine: Engine,
+    pages: [tess.render.Page],
+    images: [Option<tess.img.GrayImage>],
+    format: OutputFormat,
+) -> Vec<u8> fails { Error } {
+    if format != .Text || pages.is_empty() {
+        return render(pages, images, format, engine.config.render)?
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..pages.len() {
+        if i > 0 {
+            out.push_str(engine.config.page_separator)
+        }
+        out.push_str(tess.render.render_text(pages[i..i + 1]))
+    }
+    out.into_vec()
+}
+
+priv fn render(
+    pages: [tess.render.Page],
+    images: [Option<tess.img.GrayImage>],
+    format: OutputFormat,
+    options: tess.render.Options,
+) -> Vec<u8> fails { Error } {
+    if pages.is_empty() {
+        fail .NoPages
+    }
+    match format {
+        .Text => std.bytes.of_str(tess.render.render_text(pages))
+        .Tsv => std.bytes.of_str(tess.render.render_tsv(pages))
+        .Hocr => std.bytes.of_str(tess.render.render_hocr(pages, options))
+        .Alto => std.bytes.of_str(tess.render.render_alto(pages, options))
+        .Makebox => std.bytes.of_str(tess.render.render_box(pages))
+        .WordStrBox => std.bytes.of_str(tess.render.render_wordstr_box(pages))
+        .LstmBox => std.bytes.of_str(tess.render.render_lstm_box(pages))
+        .Pdf => try { tess.render.render_pdf(pages, images, options)? } catch { e => fail .Render(e) }
+    }
+}
+
+/// Describes a page's orientation and script in the six lines of `tesseract --psm 0`, which counts
+/// pages from 0.
+pub fn format_osd_report(page_num: u32, detection: tess.osd.Detection) -> str {
+    let out = "Page number: $page_num\n"
+    out.push("Orientation in degrees: ${detection.orientation_deg}\n")
+    out.push("Rotate: ${detection.rotate_deg()}\n")
+    out.push("Orientation confidence: ")
+    std.text.push_f64_ties_even(mut out, detection.orientation_conf.to_f64(), 2)
+    out.push("\nScript: ${detection.script_name}\nScript confidence: ")
+    std.text.push_f64_ties_even(mut out, detection.script_conf.to_f64(), 2)
+    out.push("\n")
+    out
+}

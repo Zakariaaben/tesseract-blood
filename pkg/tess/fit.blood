@@ -1,0 +1,121 @@
+namespace tess
+
+/// Smallest box around both.
+@inline
+priv fn joined(a: tess.render.BBox, b: tess.render.BBox) -> tess.render.BBox {
+    tess.render.BBox {
+        left: std.num.min(a.left, b.left)
+        top: std.num.min(a.top, b.top)
+        right: std.num.max(a.right, b.right)
+        bottom: std.num.max(a.bottom, b.bottom)
+    }
+}
+
+/// `box` moved into `bounds` as far as needed and never empty, provided `bounds` is not.
+priv fn within(box: tess.render.BBox, bounds: tess.render.BBox) -> tess.render.BBox {
+    let left = std.num.clamp(box.left, bounds.left, bounds.right - 1)
+    let top = std.num.clamp(box.top, bounds.top, bounds.bottom - 1)
+    tess.render.BBox {
+        left
+        top
+        right: std.num.clamp(box.right, left + 1, bounds.right)
+        bottom: std.num.clamp(box.bottom, top + 1, bounds.bottom)
+    }
+}
+
+priv fn box_of(rect: tess.img.Rect) -> tess.render.BBox {
+    tess.render.BBox { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }
+}
+
+priv fn rect_of(box: tess.render.BBox) -> tess.img.Rect {
+    tess.img.Rect { x: box.left, y: box.top, width: box.width(), height: box.height() }
+}
+
+/// A character's place in its line, and the box found for it so far.
+@derive(Copy)
+priv struct SymbolSlot {
+    priv word: u64
+    priv symbol: u64
+    /// As the network placed it.
+    priv span: tess.render.BBox
+    priv ink: Option<tess.render.BBox>
+}
+
+/// Boxes for the characters of each word (`PAGE_RES_IT::ReplaceCurrentWord`).
+///
+/// The network only tells roughly where a character is. So every connected component of the line
+/// goes to the character whose span its middle falls into, where spans meet halfway between
+/// neighbors, and characters take the size of their components. One without any, such as the second
+/// of two that touch, keeps its place from the network and is as tall as the ink of its word. All
+/// boxes lie inside `bounds`.
+priv fn fit_symbols(
+    words: [tess.lstm.DecodedWord],
+    components: [tess.render.BBox],
+    bounds: tess.render.BBox,
+) -> Vec<Vec<tess.render.BBox>> {
+    let slots: Vec<SymbolSlot> = []
+    for w in 0..words.len() {
+        for s in 0..words[w].symbols.len() {
+            let span = within(span_of(words[w].symbols[s]), bounds)
+            slots.push(SymbolSlot { word: w, symbol: s, span, ink: .None })
+        }
+    }
+    slots.sort_by { a, b => (a.span.left + a.span.right).cmp(b.span.left + b.span.right) }
+    let by_middle = components.to_vec()
+    by_middle.sort_by { a, b => (a.left + a.right).cmp(b.left + b.right) }
+
+    let at: u64 = 0
+    for component in by_middle {
+        // Twice the middle against twice the end of the span.
+        while at + 1 < slots.len()
+            && component.left + component.right >= slots[at].span.right + slots[at + 1].span.left
+        {
+            at += 1
+        }
+        if at < slots.len() {
+            slots[at].ink = .Some(if slots[at].ink is .Some(ink) { joined(ink, component) } else { component })
+        }
+    }
+
+    let word_ink: Vec<Option<tess.render.BBox>> = Vec.filled(words.len(), .None)
+    for slot in slots {
+        if slot.ink is .Some(ink) {
+            word_ink[slot.word] = .Some(if word_ink[slot.word] is .Some(other) { joined(ink, other) } else { ink })
+        }
+    }
+    let boxes = [[span_of(symbol) for symbol in word.symbols] for word in words]
+    for slot in slots {
+        let box = match (slot.ink, word_ink[slot.word]) {
+            (.Some(ink), _) => ink
+            (.None, .Some(around)) => tess.render.BBox { top: around.top, bottom: around.bottom, ..slot.span }
+            (.None, .None) => slot.span
+        }
+        boxes[slot.word][slot.symbol] = within(box, bounds)
+    }
+    boxes
+}
+
+/// Where the network placed a character.
+priv fn span_of(symbol: tess.lstm.DecodedSymbol) -> tess.render.BBox {
+    let tess.lstm.CharBox { left, top, right, bottom } = symbol.box
+    tess.render.BBox { left, top, right, bottom }
+}
+
+/// Boxes of the connected components inside `bounds`.
+priv fn components_in(binary: tess.img.BinaryImage, bounds: tess.render.BBox) -> Vec<tess.render.BBox> {
+    match (try binary.clipped(rect_of(bounds))) {
+        .Ok(area) => {
+            [
+                tess.render.BBox {
+                    left: bounds.left + component.box.x
+                    top: bounds.top + component.box.y
+                    right: bounds.left + component.box.x + component.box.width
+                    bottom: bounds.top + component.box.y + component.box.height
+                }
+                for component in tess.img.conn_comp(area, 8)
+            ]
+        }
+        // Outside the image there is no ink.
+        .Err(_) => []
+    }
+}

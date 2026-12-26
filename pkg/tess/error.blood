@@ -1,0 +1,25 @@
+namespace tess
+
+/// Errors returned by `Engine` and the functions around it.
+@derive(Eq, Show)
+pub enum Error {
+    /// A traineddata file could not be read.
+    Data(tess.data.Error)
+    /// The input image could not be decoded.
+    Img(tess.img.Error)
+    /// A recognition model could not be loaded or run.
+    Lstm(tess.lstm.Error)
+    /// The orientation and script model could not be loaded, or found too little text.
+    Osd(tess.osd.Error)
+    Layout(tess.layout.Error)
+    Render(tess.render.Error)
+    /// Recognizing text needs at least one language.
+    NoLanguages
+    /// The page segmentation mode detects orientation, but no OSD model is loaded.
+    MissingOsdModel
+    /// Only the LSTM engine exists here.
+    UnsupportedOem { oem: u32 }
+    InvalidConfig { message: str }
+    /// There is no page to read or to render.
+    NoPages
+}

@@ -1,0 +1,112 @@
+namespace tess
+
+priv const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+/// Length and type before a PNG chunk's data, and the checksum after it.
+priv const CHUNK_OVERHEAD: u64 = 12
+
+priv const INCHES_PER_METER: f64 = 0.0254
+priv const CENTIMETERS_PER_INCH: f64 = 2.54
+
+/// Resolution of an image in dots per inch. 0 means unknown.
+@derive(Copy, Eq, Show)
+pub struct Dpi {
+    pub x: u32
+    pub y: u32
+}
+
+/// Neither resolution known.
+pub fn Dpi.unknown() -> Dpi {
+    Dpi { x: 0, y: 0 }
+}
+
+/// Reads the resolution that an image file states about itself: the `pHYs` chunk of a PNG, the
+/// JFIF header of a JPEG, or the tags of a TIFF's first page. Other formats, damaged headers, and
+/// aspect ratios without a unit give `Dpi.unknown()`.
+///
+/// A TIFF page has to be decoded for this. To read its pixels too, use `Document`.
+pub fn probe_dpi(bytes: [u8]) -> Dpi {
+    if tess.img.is_tiff(bytes) {
+        return match (try tess.img.decode_tiff_page(bytes, 0)) {
+            .Ok(page) => Dpi { x: page.x_dpi, y: page.y_dpi }
+            .Err(_) => Dpi.unknown()
+        }
+    }
+    if bytes.len() > PNG_SIGNATURE.len() && bytes[0..8] == PNG_SIGNATURE {
+        return png_dpi(bytes)
+    }
+    if bytes.len() > 2 && bytes[0] == 0xff && bytes[1] == 0xd8 {
+        return jpeg_dpi(bytes)
+    }
+    Dpi.unknown()
+}
+
+priv fn png_dpi(bytes: [u8]) -> Dpi {
+    let at = PNG_SIGNATURE.len()
+    while at + CHUNK_OVERHEAD <= bytes.len() {
+        let len = std.bytes.load_u32_be(bytes, at).to_u64()
+        let kind = bytes[at + 4..at + 8]
+        // The chunk must come before the pixels.
+        if len > bytes.len() - at - CHUNK_OVERHEAD || kind == b"IDAT" {
+            break
+        }
+        if kind == b"pHYs" {
+            let is_per_meter = len == 9 && bytes[at + 16] == 1
+            if !is_per_meter {
+                break
+            }
+            return Dpi {
+                x: rounded_dpi(std.bytes.load_u32_be(bytes, at + 8).to_f64() * INCHES_PER_METER)
+                y: rounded_dpi(std.bytes.load_u32_be(bytes, at + 12).to_f64() * INCHES_PER_METER)
+            }
+        }
+        at += len + CHUNK_OVERHEAD
+    }
+    Dpi.unknown()
+}
+
+priv fn jpeg_dpi(bytes: [u8]) -> Dpi {
+    let at: u64 = 2
+    while at + 4 <= bytes.len() && bytes[at] == 0xff {
+        let marker = bytes[at + 1]
+        if marker == 0xff {
+            // Fill byte.
+            at += 1
+            continue
+        }
+        let len = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        // Pixels follow the start of the scan.
+        if marker == 0xda || len < 2 || len > bytes.len() - at - 2 {
+            break
+        }
+        // Identifier, version, unit, and both densities.
+        if marker == 0xe0 && len >= 14 && bytes[at + 4..at + 9] == b"JFIF\0" {
+            let x = std.bytes.load_u16_be(bytes, at + 12).to_f64()
+            let y = std.bytes.load_u16_be(bytes, at + 14).to_f64()
+            return match bytes[at + 11] {
+                1 => Dpi { x: rounded_dpi(x), y: rounded_dpi(y) }
+                2 => Dpi { x: rounded_dpi(x * CENTIMETERS_PER_INCH), y: rounded_dpi(y * CENTIMETERS_PER_INCH) }
+                _ => Dpi.unknown()
+            }
+        }
+        at += len + 2
+    }
+    Dpi.unknown()
+}
+
+priv fn rounded_dpi(value: f64) -> u32 {
+    (value + 0.5).to_u32()
+}
+
+/// The resolution to work with: the user's, else the file's within credible limits, else 0 to
+/// estimate it. If the file gives only one of the two, it stands for both.
+priv fn working_dpi(config: Config, stated: Dpi) -> Dpi {
+    if config.dpi != 0 {
+        return Dpi { x: config.dpi, y: config.dpi }
+    }
+    let y = if stated.y == 0 { stated.x } else { stated.y }
+    if y == 0 {
+        return Dpi.unknown()
+    }
+    let x = if stated.x == 0 { y } else { stated.x }
+    Dpi { x: std.num.clamp(x, MIN_DPI, MAX_DPI), y: std.num.clamp(y, MIN_DPI, MAX_DPI) }
+}

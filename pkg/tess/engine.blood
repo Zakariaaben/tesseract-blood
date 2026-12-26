@@ -1,0 +1,199 @@
+namespace tess
+
+/// Tesseract does not turn a page upside down unless the orientation leads by this much
+/// (`min_orientation_margin`).
+priv const MIN_ORIENTATION_MARGIN: f32 = 7.0
+
+/// A language to recognize.
+pub struct LanguageData {
+    /// Name as in `eng.traineddata`, without the extension.
+    pub name: str
+    pub tessdata: tess.data.Tessdata
+}
+
+/// Parses the contents of a `.traineddata` file.
+pub fn LanguageData.from_bytes(name: str, move traineddata: Vec<u8>) -> LanguageData fails { Error } {
+    LanguageData { name: name.clone(), tessdata: parse_tessdata(move traineddata)? }
+}
+
+/// Word lists that guide recognition.
+pub struct Dictionary {
+    /// Word graphs to load from the languages themselves.
+    pub graphs: tess.lstm.DictOptions
+    /// Additional words, one per line.
+    pub user_words: str
+    /// Additional patterns such as `\d\d:\d\d`, one per line.
+    pub user_patterns: str
+}
+
+/// Everything that the languages bring along, and nothing else.
+pub fn Dictionary.default() -> Dictionary {
+    Dictionary { graphs: tess.lstm.DictOptions.all(), user_words: "", user_patterns: "" }
+}
+
+/// Reads text from page images. Load it once and use it for any number of pages.
+pub struct Engine {
+    pub config: Config
+    /// `.None` in an engine that only detects orientation and script.
+    priv recognizer: Option<tess.lstm.MultiRecognizer>
+    priv osd: Option<tess.osd.Model>
+    priv languages: str
+    /// The main language is written from right to left.
+    priv is_rtl: bool
+    priv user_words: tess.dict.ListSummary
+    priv user_patterns: tess.dict.ListSummary
+}
+
+/// Loads the models of one or more languages, the main one first.
+pub fn Engine.from_tessdata(
+    move languages: Vec<LanguageData>,
+    dictionary: Dictionary,
+    move config: Config,
+) -> Engine fails { Error } {
+    check_config(config)?
+    if languages.is_empty() {
+        fail .NoLanguages
+    }
+    let engine = Engine {
+        config: move config
+        recognizer: .None
+        osd: .None
+        languages: std.text.join([language.name.clone() for language in languages], "+")
+        is_rtl: false
+        user_words: tess.dict.ListSummary { accepted: 0, rejected: 0 }
+        user_patterns: tess.dict.ListSummary { accepted: 0, rejected: 0 }
+    }
+    let recognizers: Vec<tess.lstm.Recognizer> = Vec.with_capacity(languages.len())
+    for language in move languages {
+        let recognizer = load_recognizer(language.tessdata, dictionary.graphs)?
+        if recognizers.is_empty() {
+            engine.is_rtl = recognizer.unicharset().is_rtl_script()
+        }
+        if !dictionary.user_words.is_empty() {
+            engine.user_words = summed(engine.user_words, recognizer.add_user_words(dictionary.user_words))
+        }
+        if !dictionary.user_patterns.is_empty() {
+            let patterns = recognizer.add_user_patterns(dictionary.user_patterns)
+            engine.user_patterns = summed(engine.user_patterns, patterns)
+        }
+        recognizers.push(move recognizer)
+    }
+    engine.recognizer = try {
+        .Some(tess.lstm.MultiRecognizer.new(move recognizers)?)
+    } catch {
+        e => fail .Lstm(e)
+    }
+    engine
+}
+
+/// An engine without languages. It detects orientation and script and finds the layout of pages,
+/// for modes `.OsdOnly` and `.AutoOnly`.
+pub fn Engine.without_languages(move config: Config) -> Engine fails { Error } {
+    check_config(config)?
+    Engine {
+        config: move config
+        recognizer: .None
+        osd: .None
+        languages: ""
+        is_rtl: false
+        user_words: tess.dict.ListSummary { accepted: 0, rejected: 0 }
+        user_patterns: tess.dict.ListSummary { accepted: 0, rejected: 0 }
+    }
+}
+
+/// Adds the model for orientation and script detection, normally `osd.traineddata`.
+pub fn Engine.with_osd(move engine: Engine, osd: tess.data.Tessdata) -> Engine fails { Error } {
+    let model = try { tess.osd.Model.from_tessdata(osd)? } catch { e => fail .Osd(e) }
+    Engine { osd: .Some(move model), ..engine }
+}
+
+/// The loaded languages, joined as in `eng+fra`.
+pub fn Engine.languages(engine: Engine) -> view str {
+    engine.languages
+}
+
+/// Whether the main language is written from right to left.
+pub fn Engine.is_rtl(engine: Engine) -> bool {
+    engine.is_rtl
+}
+
+pub fn Engine.has_osd(engine: Engine) -> bool {
+    engine.osd.is_some()
+}
+
+/// How many user words the languages could use, added up over all of them.
+pub fn Engine.user_words(engine: Engine) -> tess.dict.ListSummary {
+    engine.user_words
+}
+
+/// How many user patterns the languages could use, added up over all of them.
+pub fn Engine.user_patterns(engine: Engine) -> tess.dict.ListSummary {
+    engine.user_patterns
+}
+
+/// Detects the orientation and script of a page (`--psm 0`). A `dpi` of 0 stands for 300.
+///
+/// Fails `.MissingOsdModel` without a model and `.Osd(.TooFewCharacters)` on a page with hardly
+/// any text.
+pub fn Engine.detect_osd(
+    engine: Engine,
+    gray: tess.img.GrayImage,
+    dpi: u32,
+) -> tess.osd.Detection fails { Error } {
+    let .Some(model) = engine.osd else { fail .MissingOsdModel }
+    let cleaned = tess.layout.prepare_for_osd(gray, dpi)
+    try {
+        model.detect_binary(cleaned.text_binary)?
+    } catch {
+        tess.osd.Error.TooFewCharacters { .. } => {
+            // Cleaning may have taken text for a photo.
+            try { model.detect_gray(gray)? } catch { e => fail .Osd(e) }
+        }
+        e => fail .Osd(e)
+    }
+}
+
+/// Clockwise quarter turns that make a page upright. Like Tesseract, this mistrusts weak evidence
+/// for upside-down text, but not for text on its side.
+priv fn upright_turns(found: tess.osd.Detection) -> u32 {
+    let is_weak = found.orientation_conf < MIN_ORIENTATION_MARGIN
+    if found.orientation_id == 2 && is_weak && !is_cjk(found.script_name) {
+        return 0
+    }
+    found.rotate_deg() / 90
+}
+
+priv fn is_cjk(script: str) -> bool {
+    match script {
+        "Han" | "Hiragana" | "Katakana" | "Japanese" | "Korean" | "Hangul" => true
+        _ => false
+    }
+}
+
+priv fn parse_tessdata(move traineddata: Vec<u8>) -> tess.data.Tessdata fails { Error } {
+    try {
+        tess.data.Tessdata.from_bytes(move traineddata)?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+priv fn load_recognizer(
+    tessdata: tess.data.Tessdata,
+    graphs: tess.lstm.DictOptions,
+) -> tess.lstm.Recognizer fails { Error } {
+    let is_whole = graphs == tess.lstm.DictOptions.all()
+    try {
+        let recognizer = tess.lstm.Recognizer.from_tessdata_with_dict(tessdata, is_whole)?
+        if !is_whole {
+            recognizer.reload_dict(tessdata, graphs)?
+        }
+        recognizer
+    } catch {
+        e => fail .Lstm(e)
+    }
+}
+
+priv fn summed(a: tess.dict.ListSummary, b: tess.dict.ListSummary) -> tess.dict.ListSummary {
+    tess.dict.ListSummary { accepted: a.accepted + b.accepted, rejected: a.rejected + b.rejected }
+}

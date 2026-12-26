@@ -1,0 +1,335 @@
+namespace tess
+
+priv const POINTS_PER_INCH: f32 = 72.0
+
+/// Gap between words, relative to the line height, across which the network does not read
+/// (`kMaxWordGapRatio`).
+priv const MAX_WORD_GAP: f32 = 2.0
+
+/// Confidence lost per unit of a reading's rating (`lstm_rating_coefficient`).
+priv const RATING_COST: f32 = 5.0
+
+/// Limits for the width of a space, relative to the x-height.
+priv const MIN_SPACE: f32 = 0.5
+priv const MAX_SPACE: f32 = 1.0
+
+/// Reads the lines that page layout found and puts the results into the form that `tess.render`
+/// takes, with boxes on the input image.
+@derive(Copy)
+priv struct LineReader {
+    priv layout: view tess.layout.Page
+    priv recognize: view tess.lstm.RecognizeOptions
+    /// The recognizer gets the whole image instead of a crop around the line.
+    priv reads_whole_image: bool
+    /// Plain text shall repeat spaces to match wide gaps.
+    priv keeps_gaps: bool
+    priv dpi: u32
+}
+
+/// Recognizes all text blocks. Those without any text are left out, like their empty lines and
+/// paragraphs.
+priv fn read_blocks(
+    reader: LineReader,
+    mut recognizer: tess.lstm.MultiRecognizer,
+) -> Vec<tess.render.Block> fails { Error } {
+    recognizer.reset()
+    let blocks: Vec<tess.render.Block> = Vec.with_capacity(reader.layout.blocks.len())
+    for block in reader.layout.blocks {
+        if !kind_of(block.kind).is_text() {
+            blocks.push(unread_block(reader, block))
+            continue
+        }
+        let paragraphs: Vec<tess.render.Paragraph> = Vec.with_capacity(block.paragraphs.len())
+        for paragraph in block.paragraphs {
+            if reader.read_paragraph(mut recognizer, paragraph)? is .Some(read) {
+                paragraphs.push(move read)
+            }
+        }
+        if !paragraphs.is_empty() {
+            let box = paragraphs[0].box
+            for paragraph in paragraphs {
+                box = joined(box, paragraph.box)
+            }
+            blocks.push(tess.render.Block { kind: kind_of(block.kind), box, paragraphs: move paragraphs })
+        }
+    }
+    blocks
+}
+
+/// The block as page layout found it, with lines but no words.
+priv fn unread_block(reader: LineReader, block: tess.layout.Block) -> tess.render.Block {
+    tess.render.Block {
+        kind: kind_of(block.kind)
+        box: reader.on_input(box_of(block.box))
+        paragraphs: [
+            tess.render.Paragraph {
+                box: reader.on_input(box_of(paragraph.box))
+                lines: [
+                    reader.line_of(line, reader.on_input(box_of(line.box)), [], direction_of(line.direction))
+                    for line in paragraph.lines
+                ]
+                is_ltr: paragraph.is_ltr
+            }
+            for paragraph in block.paragraphs
+        ]
+    }
+}
+
+/// Recognizes a paragraph. Its direction follows from the words of all its lines, and their reading
+/// order from that.
+priv fn LineReader.read_paragraph(
+    reader: LineReader,
+    mut recognizer: tess.lstm.MultiRecognizer,
+    paragraph: tess.layout.Paragraph,
+) -> Option<tess.render.Paragraph> fails { Error } {
+    let readings: Vec<tess.lstm.LineReading> = []
+    let sources: Vec<u64> = []
+    let first: Vec<tess.dict.WordDirection> = []
+    let others: Vec<tess.dict.WordDirection> = []
+    for i in 0..paragraph.lines.len() {
+        let .Some(reading) = reader.read_line(mut recognizer, paragraph.lines[i])? else { continue }
+        if readings.is_empty() {
+            first = reading.directions()
+        } else {
+            others.append_copy(reading.directions())
+        }
+        readings.push(move reading)
+        sources.push(i)
+    }
+    if readings.is_empty() {
+        return .None
+    }
+
+    let is_ltr = tess.dict.is_paragraph_ltr(first, others)
+    let lines: Vec<tess.render.Line> = Vec.with_capacity(readings.len())
+    for reading in move readings {
+        let source = paragraph.lines[sources[lines.len()]]
+        let direction: tess.render.TextDirection = if source.direction == .Vertical {
+            .Vertical
+        } else if reading.is_ltr() {
+            .LeftToRight
+        } else {
+            .RightToLeft
+        }
+        lines.push(reader.fitted_line(source, reading.into_line(is_ltr), direction))
+    }
+    let box = lines[0].box
+    for line in lines {
+        box = joined(box, line.box)
+    }
+    .Some(tess.render.Paragraph { box, lines: move lines, is_ltr })
+}
+
+/// Runs the recognizer on a line. Lines without text, or too small for the network, give `.None`.
+///
+/// Networks tend to see characters in wide blank areas, so the cells of a table row, for instance,
+/// are read one by one.
+priv fn LineReader.read_line(
+    reader: LineReader,
+    mut recognizer: tess.lstm.MultiRecognizer,
+    line: tess.layout.TextLine,
+) -> Option<tess.lstm.LineReading> fails { Error } {
+    if reader.reads_whole_image {
+        return read_area(mut recognizer, reader.layout.deskewed_gray, box_of(line.crop_box), reader.recognize)?
+    }
+    let whole: Option<tess.lstm.LineReading> = .None
+    for area in stretches_of(line) {
+        let .Ok(crop) = (try reader.layout.deskewed_gray.clipped(rect_of(area))) else { continue }
+        let .Some(part) = read_area(mut recognizer, crop, area, reader.recognize)? else { continue }
+        if std.mem.take(mut whole) is .Some(before) {
+            before.append(move part)
+            whole = .Some(move before)
+        } else {
+            whole = .Some(move part)
+        }
+    }
+    whole
+}
+
+/// Recognizes the text in `image`, which shows `area` of the page.
+priv fn read_area(
+    mut recognizer: tess.lstm.MultiRecognizer,
+    image: tess.img.GrayImage,
+    area: tess.render.BBox,
+    options: tess.lstm.RecognizeOptions,
+) -> Option<tess.lstm.LineReading> fails { Error } {
+    let place = tess.lstm.CharBox { left: area.left, top: area.top, right: area.right, bottom: area.bottom }
+    let reading = try {
+        recognizer.recognize_line_unordered(image, place, options)?
+    } catch {
+        tess.lstm.Error.EmptyImage | tess.lstm.Error.ImageTooSmall { .. } => return .None
+        e => fail .Lstm(e)
+    }
+    if reading.is_empty() { .None } else { .Some(move reading) }
+}
+
+/// Parts of a line's crop, from left to right, between gaps that are too wide to read across.
+priv fn stretches_of(line: tess.layout.TextLine) -> Vec<tess.render.BBox> {
+    let crop = box_of(line.crop_box)
+    let words = [box_of(word) for word in line.word_boxes]
+    words.sort_by { a, b => a.left.cmp(b.left) }
+    let max_gap = (MAX_WORD_GAP * line.metrics.x_size).to_i32()
+    // Each part keeps the padding that the crop has around the whole line.
+    let padding = std.num.max(line.box.x - crop.left, crop.right - line.box.x - line.box.width)
+    let stretches: Vec<tess.render.BBox> = []
+    let left = crop.left
+    let right = crop.left
+    for i in 0..words.len() {
+        if i > 0 && words[i].left - right > max_gap {
+            stretches.push(tess.render.BBox { left, right: std.num.min(right + padding, crop.right), ..crop })
+            left = std.num.max(words[i].left - padding, crop.left)
+        }
+        right = std.num.max(right, words[i].right)
+    }
+    stretches.push(tess.render.BBox { left, ..crop })
+    stretches
+}
+
+/// Puts a recognized line together, with its words fitted to the ink on the page.
+priv fn LineReader.fitted_line(
+    reader: LineReader,
+    source: tess.layout.TextLine,
+    decoded: tess.lstm.DecodedLine,
+    direction: tess.render.TextDirection,
+) -> tess.render.Line {
+    let bounds = box_of(source.box)
+    let symbols = fit_symbols(decoded.words, components_in(reader.layout.text_binary, bounds), bounds)
+    let spaces = if reader.keeps_gaps {
+        spaces_between(decoded.words, [covering(boxes) for boxes in symbols], source.metrics.x_height)
+    } else {
+        Vec.filled(decoded.words.len(), 1u32)
+    }
+    let font_size = (source.metrics.x_size * POINTS_PER_INCH / reader.dpi.to_f32() + 0.5f32).to_i32()
+
+    let words: Vec<tess.render.Word> = Vec.with_capacity(decoded.words.len())
+    for i in 0..decoded.words.len() {
+        let word = decoded.words[i]
+        let boxes = [reader.on_input(box) for box in symbols[i]]
+        words.push(tess.render.Word {
+            text: word.text.clone()
+            box: covering(boxes)
+            confidence: word.confidence
+            symbols: [
+                tess.render.Symbol {
+                    text: word.symbols[k].text.clone()
+                    box: boxes[k]
+                    confidence: word.symbols[k].confidence
+                    choices: [
+                        tess.render.Choice {
+                            text: choice.text.clone()
+                            confidence: std.num.clamp(100.0f32 - RATING_COST * choice.rating, 0.0f32, 100.0f32)
+                        }
+                        for choice in word.symbols[k].choices
+                    ]
+                }
+                for k in 0..boxes.len()
+            ]
+            direction: match word.direction {
+                .LeftToRight => .LeftToRight
+                .RightToLeft => .RightToLeft
+                .Neutral | .Mixed => direction
+            }
+            is_from_dict: word.permuter.is_valid_word(false)
+            is_numeric: word.permuter == .NumberPerm
+            font_size
+            spaces_before: spaces[i]
+        })
+    }
+    let box = covering([word.box for word in words])
+    reader.line_of(source, box, move words, direction)
+}
+
+/// A line of the output. `box` lies on the input image.
+priv fn LineReader.line_of(
+    reader: LineReader,
+    source: tess.layout.TextLine,
+    box: tess.render.BBox,
+    move words: Vec<tess.render.Word>,
+    direction: tess.render.TextDirection,
+) -> tess.render.Line {
+    let metrics = source.metrics
+    // Follow two points of the baseline back to the input image.
+    let run = std.num.max(source.box.width, 1).to_f64()
+    let start_y = metrics.baseline_y.to_f64()
+    let (x1, y1) = reader.layout.source_point(source.box.x.to_f64(), start_y)
+    let (x2, y2) = reader.layout.source_point(source.box.x.to_f64() + run, start_y + metrics.baseline_slope.to_f64() * run)
+    let slope = if direction == .Vertical { 0.0 } else { (y2 - y1) / (x2 - x1) }
+    let intercept = if direction == .Vertical {
+        box.left.to_f64() - x1
+    } else {
+        y1 + slope * (box.left.to_f64() - x1) - box.bottom.to_f64()
+    }
+    tess.render.Line {
+        box
+        baseline_slope: slope.to_f32()
+        baseline_intercept: intercept.round().to_i32()
+        x_size: metrics.x_size
+        ascenders: metrics.ascenders
+        descenders: metrics.descenders
+        words: move words
+        direction
+    }
+}
+
+/// Maps a box from the leveled page to the input image.
+priv fn LineReader.on_input(reader: LineReader, box: tess.render.BBox) -> tess.render.BBox {
+    let page = reader.layout
+    let is_on_side = page.quarter_turns % 2 == 1
+    let (width, height) = if is_on_side { (page.height, page.width) } else { (page.width, page.height) }
+    let paper = tess.render.BBox { left: 0, top: 0, right: width.to_i32(), bottom: height.to_i32() }
+    within(box_of(page.source_rect(rect_of(box))), paper)
+}
+
+/// Smallest box around all of `boxes`, which must not be empty.
+priv fn covering(boxes: [tess.render.BBox]) -> tess.render.BBox {
+    let box = boxes[0]
+    for other in boxes {
+        box = joined(box, other)
+    }
+    box
+}
+
+/// Spaces that print the gap before each word of a line as wide as it is on the page. None come
+/// between words that the recognizer read without a space, as in Chinese.
+priv fn spaces_between(
+    words: [tess.lstm.DecodedWord],
+    boxes: [tess.render.BBox],
+    x_height: f32,
+) -> Vec<u32> {
+    let gaps: Vec<f32> = [0.0f32]
+    for i in 1..boxes.len() {
+        // The words may follow each other in either direction.
+        let gap = std.num.max(boxes[i].left - boxes[i - 1].right, boxes[i - 1].left - boxes[i].right)
+        gaps.push(gap.to_f32())
+    }
+    let sorted = gaps[1..].to_vec()
+    sorted.sort()
+    let usual = if sorted.is_empty() { 0.0f32 } else { sorted[sorted.len() / 2] }
+    let space = std.num.clamp(usual, MIN_SPACE * x_height, MAX_SPACE * x_height)
+    let counts: Vec<u32> = [1]
+    for i in 1..words.len() {
+        let is_ltr = boxes[i].left >= boxes[i - 1].left
+        let has_space = if is_ltr { words[i].leading_space } else { words[i - 1].leading_space }
+        counts.push(if has_space { std.num.max((gaps[i] / space).to_u32(), 1) } else { 0 })
+    }
+    counts
+}
+
+priv fn kind_of(kind: tess.layout.BlockKind) -> tess.render.BlockKind {
+    match kind {
+        .Text => .Text
+        .HorizontalLine => .HorizontalLine
+        .VerticalLine => .VerticalLine
+        .Image => .Image
+        .Table => .Table
+        .Equation => .Equation
+    }
+}
+
+priv fn direction_of(direction: tess.layout.TextDirection) -> tess.render.TextDirection {
+    match direction {
+        .LeftToRight => .LeftToRight
+        .RightToLeft => .RightToLeft
+        .Vertical => .Vertical
+    }
+}

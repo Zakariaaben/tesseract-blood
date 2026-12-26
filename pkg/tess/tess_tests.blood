@@ -1,0 +1,682 @@
+namespace tess
+
+// Helpers
+
+priv const LATIN_PAGE: str = "pkg/tess/osd/testdata/latin.png"
+priv const ARABIC_PAGE: str = "pkg/tess/osd/testdata/arabic.png"
+priv const ENGLISH_LINE: str = "pkg/tess/lstm/testdata/en_line.png"
+priv const ENGLISH_MODEL: str = "/usr/share/tessdata/eng.traineddata"
+priv const OSD_MODEL: str = "/usr/share/tessdata/osd.traineddata"
+/// Downloaded by hand, so tests that use it must do without.
+priv const ARABIC_MODEL: str = "testdata/tessdata/ara.traineddata"
+
+priv const LATIN_TEXT: str = """
+    All human beings are born free and equal in dignity and rights. They are endowed with reason and
+    conscience and should act towards one another in a spirit of brotherhood. Everyone is entitled to all
+    the rights and freedoms set forth in this Declaration, without distinction of any kind, such as race,
+    colour, language, religion, national or social origin, property or birth. Everyone has the right to
+    life, liberty and security.
+    """
+
+priv fn load_tessdata(path: str) -> tess.data.Tessdata needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    parse_tessdata(std.sys.Fs.read(path)?)?
+}
+
+priv fn english_engine(move config: Config) -> Engine needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let english = LanguageData { name: "eng", tessdata: load_tessdata(ENGLISH_MODEL)? }
+    Engine.from_tessdata([move english], Dictionary.default(), move config)?
+}
+
+priv fn load_page(path: str) -> tess.img.GrayImage needs { std.sys.Fs } fails { std.sys.IoError, tess.img.Error } {
+    tess.img.GrayImage.decode(std.sys.Fs.read(path)?)?
+}
+
+/// Words of a text separated by single spaces.
+priv fn squeezed(text: str) -> str {
+    let words: Vec<str> = []
+    for line in text.lines() {
+        for word in line.split(" ") {
+            if !word.is_empty() {
+                words.push(word.clone())
+            }
+        }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn text_of(found: RecognizedPage) -> str {
+    squeezed(tess.render.render_text([found.page.clone()]))
+}
+
+priv fn contains_box(outer: tess.render.BBox, inner: tess.render.BBox) -> bool {
+    outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right && outer.bottom >= inner.bottom
+}
+
+/// Every box has pixels, lies on the page, and holds the boxes below it.
+priv fn assert_boxes_nest(found: RecognizedPage) {
+    let page = found.page
+    assert page.width == found.image.width && page.height == found.image.height
+    let paper = tess.render.BBox { left: 0, top: 0, right: page.width.to_i32(), bottom: page.height.to_i32() }
+    for block in page.blocks {
+        assert !block.box.is_empty() && contains_box(paper, block.box)
+        for paragraph in block.paragraphs {
+            assert !paragraph.box.is_empty() && contains_box(block.box, paragraph.box)
+            for line in paragraph.lines {
+                assert !line.box.is_empty() && contains_box(paragraph.box, line.box)
+                for word in line.words {
+                    assert !word.box.is_empty() && contains_box(line.box, word.box)
+                    assert word.symbols.all { symbol => !symbol.box.is_empty() && contains_box(word.box, symbol.box) }
+                }
+            }
+        }
+    }
+}
+
+/// Lines of a page in reading order.
+priv fn lines_of(page: tess.render.Page) -> Vec<tess.render.Line> {
+    let lines: Vec<tess.render.Line> = []
+    for block in page.blocks {
+        for paragraph in block.paragraphs {
+            for line in paragraph.lines {
+                lines.push(line.clone())
+            }
+        }
+    }
+    lines
+}
+
+/// Copies `source` onto `page` with its top left corner at `(x, y)`.
+priv fn paste(mut page: tess.img.GrayImage, source: tess.img.GrayImage, x: u32, y: u32) {
+    for row in 0..source.height {
+        for col in 0..source.width {
+            page.set_pixel(x + col, y + row, source.pixel(col, row))
+        }
+    }
+}
+
+/// A little-endian TIFF with one uncompressed 8-bit gray page per image and resolution.
+priv fn tiff_of(pages: [(tess.img.GrayImage, u32)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("II")
+    out.push_u16_le(42)
+    out.push_u32_le(8)
+    for i in 0..pages.len() {
+        let image = pages[i].0
+        let len = image.pixels.len()
+        // The directory holds 11 fields. The resolution and the pixels follow it.
+        let ratio_at = out.len() + 2 + 11 * 12 + 4
+        let pixels_at = ratio_at + 8
+        let end = pixels_at + len + len % 2
+        let fields: [(u16, u16, u32); 11] = [
+            (256, 4, image.width),
+            (257, 4, image.height),
+            (258, 3, 8),
+            (259, 3, 1),
+            (262, 3, 1),
+            (273, 4, pixels_at.to_u32()),
+            (278, 4, image.height),
+            (279, 4, len.to_u32()),
+            (282, 5, ratio_at.to_u32()),
+            (283, 5, ratio_at.to_u32()),
+            (296, 3, 2),
+        ]
+        out.push_u16_le(11)
+        for (tag, kind, value) in fields {
+            out.push_u16_le(tag)
+            out.push_u16_le(kind)
+            out.push_u32_le(1)
+            out.push_u32_le(value)
+        }
+        out.push_u32_le(if i + 1 == pages.len() { 0 } else { end.to_u32() })
+        out.push_u32_le(pages[i].1)
+        out.push_u32_le(1)
+        out.push_bytes(image.pixels)
+        if len % 2 == 1 {
+            out.push_byte(0)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(kind)
+    out.push_bytes(data)
+    // The checksum does not matter here.
+    out.push_u32_be(0)
+}
+
+/// Start of a PNG file with a `pHYs` chunk before or after the pixels.
+priv fn png_header(x: u32, y: u32, unit: u8, is_late: bool) -> Vec<u8> {
+    let size = std.bytes.Bytes.new()
+    size.push_u32_be(x)
+    size.push_u32_be(y)
+    size.push_byte(unit)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(PNG_SIGNATURE)
+    push_chunk(mut out, "IHDR", [0u8; 13])
+    if is_late {
+        push_chunk(mut out, "IDAT", b"pixels")
+    }
+    push_chunk(mut out, "pHYs", size)
+    push_chunk(mut out, "IDAT", b"pixels")
+    out.into_vec()
+}
+
+/// Start of a JPEG file: a comment, then the JFIF header, then the scan.
+priv fn jpeg_header(x: u16, y: u16, unit: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8\xff\xfe\x00\x06note\xff\xff\xe0\x00\x10JFIF\0\x01\x02")
+    out.push_byte(unit)
+    out.push_u16_be(x)
+    out.push_u16_be(y)
+    out.push_bytes(b"\0\0\xff\xda\x00\x02")
+    out.into_vec()
+}
+
+// Resolution
+
+test "a PNG states its resolution in pixels per meter" {
+    assert probe_dpi(png_header(11811, 5906, 1, false)) == Dpi { x: 300, y: 150 }
+    // Without a unit it is only the shape of a pixel, and after the pixels it is not valid.
+    assert probe_dpi(png_header(11811, 11811, 0, false)) == Dpi.unknown()
+    assert probe_dpi(png_header(11811, 11811, 1, true)) == Dpi.unknown()
+}
+
+test "a JPEG states its resolution per inch or centimeter" {
+    assert probe_dpi(jpeg_header(300, 200, 1)) == Dpi { x: 300, y: 200 }
+    assert probe_dpi(jpeg_header(118, 118, 2)) == Dpi { x: 300, y: 300 }
+    assert probe_dpi(jpeg_header(1, 1, 0)) == Dpi.unknown()
+}
+
+test "damaged image headers have no resolution and do no harm" {
+    for whole in [png_header(11811, 11811, 1, false), jpeg_header(300, 300, 1)] {
+        for len in 0..whole.len() {
+            let found = probe_dpi(whole[..len])
+            assert found == Dpi.unknown() || found == Dpi { x: 300, y: 300 }
+        }
+    }
+    let endless = png_header(11811, 11811, 1, false)
+    // The length of the first chunk.
+    for i in 8..12u64 {
+        endless[i] = 0xff
+    }
+    assert probe_dpi(endless) == Dpi.unknown()
+    assert probe_dpi(b"II\x2a\0\xff\xff\xff\xff") == Dpi.unknown()
+    assert probe_dpi(b"plain text") == Dpi.unknown()
+}
+
+test "a TIFF states its resolution in tags" {
+    let image = tess.img.GrayImage.filled(3, 2, 255)?
+    assert probe_dpi(tess.img.encode_tiff_gray(image, 200, 300)?) == Dpi { x: 200, y: 300 }
+}
+
+test "the user's resolution beats the file's, which has to be credible" {
+    let config = Config.default()
+    assert working_dpi(config, Dpi { x: 200, y: 300 }) == Dpi { x: 200, y: 300 }
+    assert working_dpi(config, Dpi { x: 0, y: 300 }) == Dpi { x: 300, y: 300 }
+    assert working_dpi(config, Dpi { x: 20, y: 9600 }) == Dpi { x: 70, y: 2400 }
+    assert working_dpi(config, Dpi.unknown()) == Dpi.unknown()
+    config.dpi = 150
+    assert working_dpi(config, Dpi { x: 200, y: 300 }) == Dpi { x: 150, y: 150 }
+}
+
+// Names and numbers
+
+test "modes and formats go by Tesseract's numbers and names" {
+    assert Oem.from_u32(1) == .Some(.LstmOnly) && Oem.from_u32(4).is_none()
+    assert Oem.from_name("tesseract_lstm_combined") == .Some(.Combined) && Oem.from_name("best").is_none()
+    assert Thresholding.from_u32(2) == .Some(.Sauvola) && Thresholding.from_u32(3).is_none()
+    for (name, format, extension) in [
+        ("txt", OutputFormat.Text, "txt"),
+        ("tsv", OutputFormat.Tsv, "tsv"),
+        ("hocr", OutputFormat.Hocr, "hocr"),
+        ("alto", OutputFormat.Alto, "xml"),
+        ("pdf", OutputFormat.Pdf, "pdf"),
+        ("makebox", OutputFormat.Makebox, "box"),
+        ("wordstrbox", OutputFormat.WordStrBox, "box"),
+        ("lstmbox", OutputFormat.LstmBox, "box"),
+    ] {
+        assert OutputFormat.from_name(name) == .Some(format) && format.extension() == extension
+    }
+    assert OutputFormat.from_name("docx").is_none()
+}
+
+// Documents
+
+test "a document gives its pages one by one" {
+    let first = tess.img.GrayImage.filled(3, 5, 10)?
+    let second = tess.img.GrayImage.filled(4, 2, 200)?
+    let bytes = tiff_of([(first, 100), (second, 250)])
+    let document = Document.from_bytes(bytes)?
+    assert document.len() == 2
+    let page = document.decode_page(1)?
+    assert page.gray.width == 4 && page.gray.pixel(0, 0) == 200 && page.dpi == Dpi { x: 250, y: 250 }
+    assert document.decode_page(0)?.gray.height == 5
+    let beyond = try document.decode_page(2)
+    assert beyond is .Err(.NoPages)
+}
+
+test "unusable image files are refused" {
+    let empty = try Document.from_bytes(b"")
+    assert empty is .Err(.NoPages)
+    let cut_short = try Document.from_bytes(b"II\x2a\0\xff\0\0\0")
+    assert cut_short is .Err(.Img(_))
+    let noise = Document.from_bytes(b"not an image")?
+    let page = try noise.decode_page(0)
+    assert page is .Err(.Img(_))
+}
+
+// Fitting boxes
+
+priv fn bbox(left: i32, top: i32, right: i32, bottom: i32) -> tess.render.BBox {
+    tess.render.BBox { left, top, right, bottom }
+}
+
+/// A word whose characters the network put at the given spans of a line 40 pixels high.
+priv fn decoded_word(spans: [(i32, i32)], has_space: bool) -> tess.lstm.DecodedWord {
+    let symbols = [
+        tess.lstm.DecodedSymbol {
+            unichar_id: 3
+            text: "x"
+            box: tess.lstm.CharBox { left: span.0, top: 0, right: span.1, bottom: 40 }
+            certainty: 0.0
+            rating: 0.0
+            confidence: 100.0
+            choices: []
+        }
+        for span in spans
+    ]
+    tess.lstm.DecodedWord {
+        text: "x"
+        unichar_ids: [symbol.unichar_id for symbol in symbols]
+        box: tess.lstm.CharBox { left: spans[0].0, top: 0, right: spans[spans.len() - 1].1, bottom: 40 }
+        symbols
+        certainty: 0.0
+        confidence: 100.0
+        permuter: .TopChoice
+        leading_space: has_space
+        direction: .LeftToRight
+    }
+}
+
+test "characters take the size of the ink in their span" {
+    let words = [decoded_word([(0, 10), (14, 20)], false), decoded_word([(40, 50), (52, 60)], true)]
+    let ink = [
+        // A dotted letter, its two parts in no particular order.
+        bbox(17, 5, 21, 8),
+        bbox(16, 12, 24, 30),
+        bbox(2, 12, 11, 30),
+        // Two letters of the second word touch.
+        bbox(38, 10, 58, 33),
+    ]
+    let boxes = fit_symbols(words, ink, bbox(0, 0, 100, 40))
+    assert boxes[0][0] == bbox(2, 12, 11, 30) && boxes[0][1] == bbox(16, 5, 24, 30)
+    // The component goes to one of them. The other keeps its span, but not the height of the line.
+    assert boxes[1][0] == bbox(38, 10, 58, 33) && boxes[1][1] == bbox(52, 10, 60, 33)
+}
+
+test "characters without any ink stay where the network put them, inside the line" {
+    let words = [decoded_word([(-5, 4), (90, 130), (140, 150)], false)]
+    let boxes = fit_symbols(words, [], bbox(0, 3, 100, 37))
+    assert boxes[0][0] == bbox(0, 3, 4, 37) && boxes[0][1] == bbox(90, 3, 100, 37)
+    // Never empty, even beyond the line.
+    assert boxes[0][2] == bbox(99, 3, 100, 37)
+}
+
+test "wide gaps count as several spaces" {
+    let words: Vec<tess.lstm.DecodedWord> = [
+        decoded_word([(0, 40)], false),
+        decoded_word([(50, 90)], true),
+        decoded_word([(200, 240)], true),
+        decoded_word([(250, 290)], true),
+        decoded_word([(290, 330)], false),
+    ]
+    let boxes = [bbox(word.box.left, 0, word.box.right, 40) for word in words]
+    assert spaces_between(words, boxes, 20.0) == [1, 1, 11, 1, 0]
+    // Right to left, the space belongs to the word before.
+    words.reverse()
+    boxes.reverse()
+    assert spaces_between(words, boxes, 20.0) == [1, 0, 1, 11, 1]
+}
+
+test "lines are cut where the network must not read across" {
+    let line = tess.layout.TextLine {
+        box: tess.img.Rect { x: 10, y: 10, width: 390, height: 30 }
+        crop_box: tess.img.Rect { x: 6, y: 6, width: 398, height: 38 }
+        metrics: tess.layout.LineMetrics {
+            baseline_slope: 0.0
+            baseline_y: 32.0
+            baseline_intercept: -8
+            x_height: 16.0
+            ascenders: 6.0
+            descenders: 8.0
+            x_size: 30.0
+        }
+        word_boxes: [
+            tess.img.Rect { x: 330, y: 10, width: 70, height: 30 },
+            tess.img.Rect { x: 10, y: 10, width: 90, height: 30 },
+            tess.img.Rect { x: 160, y: 10, width: 60, height: 30 },
+        ]
+        direction: .RightToLeft
+        blob_count: 9
+    }
+    // The gaps are 60 and 110 pixels wide, and up to twice the line height is fine.
+    assert stretches_of(line) == [bbox(6, 6, 224, 44), bbox(326, 6, 404, 44)]
+}
+
+// Orientation
+
+priv fn detection(orientation: u32, confidence: f32, script: str) -> tess.osd.Detection {
+    tess.osd.Detection {
+        orientation_deg: orientation * 90
+        orientation_id: orientation
+        orientation_conf: confidence
+        script_id: 1
+        script_name: script.clone()
+        script_conf: 1.005
+        blobs_evaluated: 100
+    }
+}
+
+test "weak evidence does not turn a page upside down, but on its side" {
+    assert upright_turns(detection(0, 20.0, "Latin")) == 0
+    assert upright_turns(detection(2, 20.0, "Latin")) == 2
+    assert upright_turns(detection(2, 6.9, "Latin")) == 0
+    assert upright_turns(detection(2, 6.9, "Japanese")) == 2
+    assert upright_turns(detection(1, 0.5, "Arabic")) == 3
+    assert upright_turns(detection(3, 0.5, "Arabic")) == 1
+}
+
+test "the orientation report has Tesseract's six lines" {
+    assert format_osd_report(2, detection(1, 5.125, "Arabic")) == """
+        Page number: 2
+        Orientation in degrees: 90
+        Rotate: 270
+        Orientation confidence: 5.12
+        Script: Arabic
+        Script confidence: 1.00
+
+        """
+}
+
+test "an engine for orientation alone needs no language" {
+    provide { std.sys.Host } {
+        let engine = Engine.without_languages(Config { psm: .OsdOnly, ..Config.default() })?.with_osd(load_tessdata(OSD_MODEL)?)?
+        assert engine.has_osd() && engine.languages().is_empty()
+        let arabic = load_page(ARABIC_PAGE)?
+        let found = engine.recognize_gray(arabic.rotated_orth(1), 1, "", 200, 200)?
+        assert found.page.blocks.is_empty()
+        assert found.osd is .Some(osd) && osd.orientation_deg == 90 && osd.rotate_deg() == 270 && osd.script_name == "Arabic"
+
+        let blank = tess.img.GrayImage.filled(400, 300, 255)?
+        let nothing = try engine.recognize_gray(blank, 1, "", 0, 0)
+        assert nothing is .Err(.Osd(.TooFewCharacters { .. }))
+        engine.config.psm = .Auto
+        let text = try engine.recognize_gray(arabic, 1, "", 0, 0)
+        assert text is .Err(.NoLanguages)
+    }
+}
+
+// Recognition
+
+test "a page comes out word for word, with boxes that fit" {
+    provide { std.sys.Host } {
+        let engine = english_engine(Config.default())?
+        assert engine.languages() == "eng" && !engine.is_rtl() && !engine.has_osd()
+        let gray = load_page(LATIN_PAGE)?
+        let found = engine.recognize_gray(gray, 7, "udhr.png", 200, 200)?
+        assert text_of(found) == squeezed(LATIN_TEXT)
+        assert_boxes_nest(found)
+        let page = found.page
+        assert page.page_num == 7 && page.x_dpi == 200 && page.y_dpi == 200
+        assert page.image_name == "udhr.png" && page.lang == "eng"
+        assert found.osd.is_none() && found.skew_angle_deg == 0.0 && found.image.pixels == gray.pixels
+
+        let lines = lines_of(page)
+        assert lines.len() == 8
+        let first = lines[0]
+        assert first.direction == .LeftToRight && first.baseline_slope.abs() < 0.01
+        let human = first.words[1]
+        assert human.text == "human" && human.is_from_dict && !human.is_numeric && human.confidence > 80.0
+        assert human.symbols.len() == 5 && human.symbols[0].text == "h"
+        // 12 point type.
+        assert human.font_size >= 10 && human.font_size <= 14
+
+        let empty = tess.img.GrayImage { width: 0, height: 0, pixels: [] }
+        let nothing = try engine.recognize_gray(empty, 1, "", 0, 0)
+        assert nothing is .Err(.Layout(.EmptyImage))
+    }
+}
+
+test "modes, lists, and thresholds take effect from page to page" {
+    provide { std.sys.Host } {
+        let engine = english_engine(Config.default())?
+        let gray = load_page(LATIN_PAGE)?
+        for method in [Thresholding.TiledOtsu, Thresholding.Sauvola] {
+            engine.config.thresholding = method
+            assert text_of(engine.recognize_gray(gray, 1, "", 0, 0)?) == squeezed(LATIN_TEXT)
+        }
+        engine.config.thresholding = .Otsu
+        engine.config.psm = .SingleBlock
+        let block = engine.recognize_gray(gray, 1, "", 0, 0)?
+        assert text_of(block) == squeezed(LATIN_TEXT) && block.page.blocks.len() == 1
+        // The resolution was estimated from the letters.
+        assert block.page.y_dpi >= 150 && block.page.y_dpi <= 280
+
+        let line = load_page(ENGLISH_LINE)?
+        for psm in [tess.layout.Psm.SingleLine, tess.layout.Psm.RawLine] {
+            engine.config.psm = psm
+            let found = engine.recognize_gray(line, 1, "", 300, 300)?
+            assert lines_of(found.page).len() == 1
+            assert text_of(found).contains("The quick brown fox jumps over the lazy dog.")
+            assert_boxes_nest(found)
+        }
+        engine.config.recognize.blacklist = "qx"
+        let without = text_of(engine.recognize_gray(line, 1, "", 300, 300)?)
+        assert without.contains("brown") && !without.contains("q") && !without.contains("x")
+    }
+}
+
+test "layout alone gives lines without words and needs no language" {
+    provide { std.sys.Host } {
+        let engine = Engine.without_languages(Config { psm: .AutoOnly, ..Config.default() })?
+        let found = engine.recognize_gray(load_page(LATIN_PAGE)?, 1, "", 200, 200)?
+        let lines = lines_of(found.page)
+        assert lines.len() == 8 && lines.all { line => line.words.is_empty() }
+        assert_boxes_nest(found)
+    }
+}
+
+test "a blank page has no text and is no error" {
+    provide { std.sys.Host } {
+        let engine = english_engine(Config.default())?.with_osd(load_tessdata(OSD_MODEL)?)?
+        let blank = tess.img.GrayImage.filled(400, 300, 255)?
+        for psm in [tess.layout.Psm.Auto, tess.layout.Psm.AutoOsd, tess.layout.Psm.SparseText, tess.layout.Psm.SingleLine, tess.layout.Psm.RawLine] {
+            engine.config.psm = psm
+            let found = engine.recognize_gray(blank, 1, "", 0, 0)?
+            assert found.page.blocks.is_empty() && found.osd.is_none()
+        }
+    }
+}
+
+test "columns are read one after the other" {
+    provide { std.sys.Host } {
+        let column = load_page(LATIN_PAGE)?
+        let page = tess.img.GrayImage.filled(column.width * 2 + 60, column.height + 40, 255)?
+        paste(mut page, column, 0, 20)
+        paste(mut page, column, column.width + 60, 20)
+        let engine = english_engine(Config.default())?
+        let found = engine.recognize_gray(page, 1, "", 200, 200)?
+        let text = squeezed(LATIN_TEXT)
+        assert text_of(found) == "$text $text"
+        assert_boxes_nest(found)
+    }
+}
+
+test "skewed text is leveled for reading, but reported where it is" {
+    provide { std.sys.Host } {
+        let engine = english_engine(Config.default())?
+        let level = tess.img.GrayImage.filled(1000, 560, 255)?
+        paste(mut level, load_page(LATIN_PAGE)?, 70, 90)
+        let skewed = tess.img.rotate_gray(level, 3.0, 255)
+        let found = engine.recognize_gray(skewed, 1, "", 200, 200)?
+        assert text_of(found) == squeezed(LATIN_TEXT)
+        assert (found.skew_angle_deg + 3.0).abs() < 0.2 && found.image.pixels == skewed.pixels
+        assert_boxes_nest(found)
+        // Lines fall 5 pixels in 100, and words lie lower the further right they are.
+        let first = lines_of(found.page)[0]
+        assert (first.baseline_slope - 0.0524).abs() < 0.005
+        let last = first.words[first.words.len() - 1]
+        assert last.box.bottom - first.words[0].box.bottom > 30
+        // The boxes enclose ink of the input, not of the leveled page.
+        let ink = tess.img.binarize_otsu(skewed)
+        for word in first.words {
+            assert ink.clip_box_to_foreground(rect_of(word.box)) is .Some(tight)
+                && word.box.height() - tight.height <= 4 && word.box.width() - tight.width <= 4
+        }
+    }
+}
+
+test "pages lying on a side or upside down are turned upright first" {
+    provide { std.sys.Host } {
+        let config = Config { psm: .AutoOsd, ..Config.default() }
+        let engine = english_engine(move config)?
+        let gray = load_page(LATIN_PAGE)?
+        let blind = try engine.recognize_gray(gray, 1, "", 200, 200)
+        assert blind is .Err(.MissingOsdModel)
+
+        engine = engine.with_osd(load_tessdata(OSD_MODEL)?)?
+        for turns in 0..4u32 {
+            let found = engine.recognize_gray(gray.rotated_orth(turns), 1, "", 200, 100 + turns * 100)?
+            assert found.osd is .Some(osd) && osd.orientation_deg == turns * 90 && osd.script_name == "Latin"
+            assert text_of(found) == squeezed(LATIN_TEXT)
+            assert found.image.pixels == gray.pixels
+            assert_boxes_nest(found)
+            let y_dpi = 100 + turns * 100
+            assert (found.page.x_dpi, found.page.y_dpi) == if turns % 2 == 1 { (y_dpi, 200u32) } else { (200u32, y_dpi) }
+        }
+    }
+}
+
+test "Arabic pages read from right to left" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists(ARABIC_PAGE)?
+        if std.sys.Fs.exists(ARABIC_MODEL)? {
+            let arabic = LanguageData { name: "ara", tessdata: load_tessdata(ARABIC_MODEL)? }
+            let engine = Engine.from_tessdata([move arabic], Dictionary.default(), Config.default())?
+            assert engine.is_rtl()
+            let found = engine.recognize_gray(load_page(ARABIC_PAGE)?, 1, "", 200, 200)?
+            assert text_of(found).starts_with("يولد جميع الناس أحرارا متساوين في الكرامة والحقوق وقد وهبوا عقلا وضميرا")
+            assert_boxes_nest(found)
+            let page = found.page
+            assert page.blocks.all { block => block.paragraphs.all { paragraph => !paragraph.is_ltr } }
+            let first = lines_of(page)[0]
+            assert first.direction == .RightToLeft
+            for i in 1..first.words.len() {
+                assert first.words[i].box.right <= first.words[i - 1].box.left
+            }
+            let hocr = std.text.from_utf8(render_pages([found], .Hocr, tess.render.Options.default())?)?
+            assert hocr.contains("<p class='ocr_par' dir='rtl' id='par_1_1' lang='ara'")
+        }
+    }
+}
+
+test "several languages combine, the first one leading" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists(ENGLISH_MODEL)?
+        if std.sys.Fs.exists(ARABIC_MODEL)? {
+            let languages: Vec<LanguageData> = [
+                LanguageData { name: "ara", tessdata: load_tessdata(ARABIC_MODEL)? },
+                LanguageData { name: "eng", tessdata: load_tessdata(ENGLISH_MODEL)? },
+            ]
+            let engine = Engine.from_tessdata(move languages, Dictionary.default(), Config.default())?
+            assert engine.languages() == "ara+eng" && engine.is_rtl()
+            // The main language comes back into play with every page.
+            for _ in 0..2 {
+                let found = engine.recognize_gray(load_page(ENGLISH_LINE)?, 1, "", 300, 300)?
+                assert text_of(found) == "The quick brown fox jumps over the lazy dog."
+                assert found.page.lang == "ara+eng"
+            }
+        }
+    }
+}
+
+test "user words are counted by whether the language can spell them" {
+    provide { std.sys.Host } {
+        let english = LanguageData.from_bytes("eng", std.sys.Fs.read(ENGLISH_MODEL)?)?
+        let dictionary = Dictionary { graphs: tess.lstm.DictOptions.none(), user_words: "Leptonica\nคำ\n", user_patterns: "\\d\\d:\\d\\d\n" }
+        let engine = Engine.from_tessdata([move english], dictionary, Config.default())?
+        assert engine.user_words() == tess.dict.ListSummary { accepted: 1, rejected: 1 }
+        assert engine.user_patterns() == tess.dict.ListSummary { accepted: 1, rejected: 0 }
+    }
+}
+
+test "engines refuse what they cannot do" {
+    provide { std.sys.Host } {
+        let none = try Engine.from_tessdata([], Dictionary.default(), Config.default())
+        assert none is .Err(.NoLanguages)
+        let legacy = try Engine.without_languages(Config { oem: .TesseractOnly, ..Config.default() })
+        assert legacy is .Err(.UnsupportedOem { oem: 0 })
+        let coarse = try Engine.without_languages(Config { dpi: 20, ..Config.default() })
+        assert coarse is .Err(.InvalidConfig { .. })
+        let garbage = try LanguageData.from_bytes("eng", b"garbage".to_vec())
+        assert garbage is .Err(.Data(_))
+        // The OSD model holds no network, and the English one no OSD templates of its own kind.
+        let mute = LanguageData { name: "osd", tessdata: load_tessdata(OSD_MODEL)? }
+        let without_network = try Engine.from_tessdata([move mute], Dictionary.default(), Config.default())
+        assert without_network is .Err(.Lstm(_))
+
+        // The configuration is checked again for every page.
+        let engine = Engine.without_languages(Config.default())?
+        engine.config.dpi = 5000
+        let page = try engine.recognize_gray(tess.img.GrayImage.filled(9, 9, 255)?, 1, "", 0, 0)
+        assert page is .Err(.InvalidConfig { .. })
+    }
+}
+
+// Output
+
+test "a two-page file renders in every format" {
+    provide { std.sys.Host } {
+        let engine = english_engine(Config.default())?
+        let first = load_page(ENGLISH_LINE)?
+        let framed = tess.img.GrayImage.filled(first.width + 40, first.height + 40, 255)?
+        paste(mut framed, first, 20, 20)
+        let second = load_page(LATIN_PAGE)?
+        let pages = engine.recognize_bytes(tiff_of([(framed, 300), (second, 200)]), "two.tif")?
+        assert pages.len() == 2 && pages[0].page.page_num == 1 && pages[1].page.page_num == 2
+        assert pages[0].page.y_dpi == 300 && pages[1].page.y_dpi == 200
+
+        let options = tess.render.Options.default()
+        for (format, start, marker) in [
+            (OutputFormat.Text, "The quick", "\n\x0cAll human beings"),
+            (OutputFormat.Tsv, "level\t", "\n1\t2\t0\t0\t0\t0\t0\t0\t853\t384\t-1\t\n"),
+            (OutputFormat.Hocr, "<?xml", "id='page_2' title='image \"two.tif\"; bbox 0 0 853 384; ppageno 1; scan_res 200 200'"),
+            (OutputFormat.Alto, "<?xml", "<Page WIDTH=\"853\" HEIGHT=\"384\" PHYSICAL_IMG_NR=\"1\" ID=\"page_1\">"),
+            (OutputFormat.Makebox, "T ", " 1\n"),
+            (OutputFormat.WordStrBox, "WordStr ", "#All human beings are born free and equal in dignity"),
+            (OutputFormat.LstmBox, "T ", "\t "),
+        ] {
+            let text = std.text.from_utf8(render_pages(pages, format, options)?)?
+            assert text.starts_with(start) && text.contains(marker)
+        }
+        let pdf = render_pages(pages, .Pdf, options)?
+        assert pdf[..8] == b"%PDF-1.5" && pdf[pdf.len() - 6..] == b"%%EOF\n"
+        let text_only = render_pages(pages, .Pdf, tess.render.Options { text_only_pdf: true, ..options })?
+        assert text_only[..8] == b"%PDF-1.5" && text_only.len() < pdf.len()
+
+        engine.config.page_separator = "\n-- next --\n"
+        let contents = [page.page.clone() for page in pages]
+        assert std.text.from_utf8(engine.render(contents, [], .Text)?)?.contains("\n-- next --\nAll human")
+        let unpaired = try engine.render(contents, [], .Pdf)
+        assert unpaired is .Err(.Render(.InvalidPage { .. }))
+    }
+}
+
+test "no pages make no document" {
+    for format in [OutputFormat.Text, OutputFormat.Hocr, OutputFormat.Pdf] {
+        let nothing = try render_pages([], format, tess.render.Options.default())
+        assert nothing is .Err(.NoPages)
+    }
+}

@@ -1,0 +1,53 @@
+namespace tess
+
+/// An image file with one or more pages, decoded one page at a time.
+@derive(Copy)
+pub struct Document {
+    priv bytes: [u8]
+    priv page_count: u64
+}
+
+/// One page of a `Document`.
+pub struct PageImage {
+    pub gray: tess.img.GrayImage
+    /// Resolution that the file states.
+    pub dpi: Dpi
+}
+
+/// Opens an image file of any format that `tess.img` decodes. Only TIFF files can have several
+/// pages. The pixels are not looked at yet.
+pub fn Document.from_bytes(bytes: [u8]) -> Document fails { Error } {
+    if bytes.is_empty() {
+        fail .NoPages
+    }
+    if !tess.img.is_tiff(bytes) {
+        return Document { bytes, page_count: 1 }
+    }
+    let page_count = try { tess.img.count_tiff_pages(bytes)? } catch { e => fail .Img(e) }
+    if page_count == 0 {
+        fail .NoPages
+    }
+    Document { bytes, page_count }
+}
+
+/// Number of pages.
+pub fn Document.len(document: Document) -> u64 {
+    document.page_count
+}
+
+/// Decodes page `index`, counted from 0.
+pub fn Document.decode_page(document: Document, index: u64) -> PageImage fails { Error } {
+    if index >= document.page_count {
+        fail .NoPages
+    }
+    try {
+        if tess.img.is_tiff(document.bytes) {
+            let tess.img.TiffPage { gray, x_dpi, y_dpi, .. } = tess.img.decode_tiff_page(document.bytes, index)?
+            PageImage { gray, dpi: Dpi { x: x_dpi, y: y_dpi } }
+        } else {
+            PageImage { gray: tess.img.GrayImage.decode(document.bytes)?, dpi: probe_dpi(document.bytes) }
+        }
+    } catch {
+        e => fail .Img(e)
+    }
+}

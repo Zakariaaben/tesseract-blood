@@ -1,0 +1,166 @@
+namespace tess
+
+/// Side of a tile for `.TiledOtsu` in inches (`thresholding_tile_size`), its smallest size in
+/// pixels, and the share of the best score that other thresholds may reach
+/// (`thresholding_score_fraction`).
+priv const OTSU_TILE_INCHES: f32 = 0.33
+priv const MIN_OTSU_TILE: u32 = 16
+priv const OTSU_SCORE_FRACTION: f32 = 0.1
+
+/// Resolution assumed for pages whose size nobody needed to measure.
+priv const FALLBACK_DPI: u32 = 300
+
+/// What the engine found on a page.
+pub struct RecognizedPage {
+    /// The recognized text with its boxes, ready for `tess.render`. Boxes are pixels of `image`.
+    pub page: tess.render.Page
+    /// The input image. Pages that OSD found lying on a side or upside down are turned upright;
+    /// skewed ones stay as they are.
+    pub image: tess.img.GrayImage
+    /// Orientation and script, if `Config.psm` asks for them and there was enough text to tell.
+    pub osd: Option<tess.osd.Detection>
+    /// How far `image` would have to be turned clockwise to level its text, in degrees.
+    pub skew_angle_deg: f32
+}
+
+/// Reads every page of an image file. `image_name` is what hOCR and ALTO call the source.
+///
+/// To keep memory low for files with many pages, go through a `Document` instead.
+pub fn Engine.recognize_bytes(
+    mut engine: Engine,
+    bytes: [u8],
+    image_name: str,
+) -> Vec<RecognizedPage> fails { Error } {
+    let document = Document.from_bytes(bytes)?
+    let pages: Vec<RecognizedPage> = Vec.with_capacity(document.len())
+    for index in 0..document.len() {
+        let PageImage { gray, dpi } = document.decode_page(index)?
+        pages.push(engine.recognize_page(move gray, index.to_u32() + 1, image_name, dpi)?)
+    }
+    pages
+}
+
+/// Reads a page as `Config.psm` says. Pages count from 1, and a `dpi_x` or `dpi_y` of 0 means
+/// unknown.
+pub fn Engine.recognize_gray(
+    mut engine: Engine,
+    gray: tess.img.GrayImage,
+    page_num: u32,
+    image_name: str,
+    dpi_x: u32,
+    dpi_y: u32,
+) -> RecognizedPage fails { Error } {
+    engine.recognize_page(gray.clone(), page_num, image_name, Dpi { x: dpi_x, y: dpi_y })?
+}
+
+/// Reads a page like `recognize_gray`, but takes over the image instead of copying it.
+///
+/// `.OsdOnly` gives a page without blocks, and `.AutoOnly` gives lines without words. A blank page
+/// has no blocks and is no error, except that `.OsdOnly` then has nothing to report.
+pub fn Engine.recognize_page(
+    mut engine: Engine,
+    move gray: tess.img.GrayImage,
+    page_num: u32,
+    image_name: str,
+    stated_dpi: Dpi,
+) -> RecognizedPage fails { Error } {
+    check_config(engine.config)?
+    let psm = engine.config.psm
+    let dpi = working_dpi(engine.config, stated_dpi)
+    let osd: Option<tess.osd.Detection> = .None
+    if psm.is_osd_enabled() {
+        osd = engine.find_orientation(gray, dpi.y)?
+        let turns = if osd is .Some(found) && psm != .OsdOnly { upright_turns(found) } else { 0 }
+        if turns != 0 {
+            gray = gray.rotated_orth(turns)
+        }
+        if turns % 2 == 1 {
+            dpi = Dpi { x: dpi.y, y: dpi.x }
+        }
+    }
+
+    let page = tess.render.Page {
+        page_num
+        width: gray.width
+        height: gray.height
+        x_dpi: if dpi.x == 0 { FALLBACK_DPI } else { dpi.x }
+        y_dpi: if dpi.y == 0 { FALLBACK_DPI } else { dpi.y }
+        image_name: image_name.clone()
+        lang: engine.languages.clone()
+        blocks: []
+    }
+    if psm == .OsdOnly {
+        return RecognizedPage { page, image: gray, osd, skew_angle_deg: 0.0f32 }
+    }
+
+    let layout = engine.find_layout(gray, dpi.y)?
+    if dpi.y == 0 {
+        page.x_dpi = layout.dpi
+        page.y_dpi = layout.dpi
+    }
+    let reader = LineReader {
+        layout
+        recognize: engine.config.recognize
+        reads_whole_image: psm.is_full_image()
+        keeps_gaps: engine.config.preserve_interword_spaces
+        dpi: page.y_dpi
+    }
+    page.blocks = if psm == .AutoOnly {
+        [unread_block(reader, block) for block in reader.layout.blocks]
+    } else {
+        // The recognizer changes while the configuration is in use, so take it out for a moment.
+        let .Some(recognizer) = std.mem.take(mut engine.recognizer) else { fail .NoLanguages }
+        let blocks = try read_blocks(reader, mut recognizer)
+        engine.recognizer = .Some(move recognizer)
+        blocks?
+    }
+    RecognizedPage { page, image: gray, osd, skew_angle_deg: layout.skew_angle_deg }
+}
+
+/// Orientation and script. Pages with too little text to tell give `.None`, unless nothing else
+/// was asked for.
+priv fn Engine.find_orientation(
+    engine: Engine,
+    gray: tess.img.GrayImage,
+    dpi: u32,
+) -> Option<tess.osd.Detection> fails { Error } {
+    try {
+        .Some(engine.detect_osd(gray, dpi)?)
+    } catch {
+        Error.Osd(.TooFewCharacters { .. }) if engine.config.psm != .OsdOnly => .None
+        e => fail e
+    }
+}
+
+priv fn Engine.find_layout(
+    engine: Engine,
+    gray: tess.img.GrayImage,
+    dpi: u32,
+) -> tess.layout.Page fails { Error } {
+    let config = engine.config
+    let options = tess.layout.Options {
+        psm: config.psm
+        dpi
+        right_to_left: engine.is_rtl
+        use_sauvola: config.thresholding == .Sauvola
+        deskew: config.deskew
+        remove_lines: config.remove_lines
+        remove_images: config.remove_images
+        ..tess.layout.Options.default()
+    }
+    if config.thresholding == .TiledOtsu {
+        let binary = binarize_tiled(gray, dpi)?
+        return try { tess.layout.segment_binary(gray, binary, options)? } catch { e => fail .Layout(e) }
+    }
+    try { tess.layout.segment(gray, options)? } catch { e => fail .Layout(e) }
+}
+
+priv fn binarize_tiled(gray: tess.img.GrayImage, dpi: u32) -> tess.img.BinaryImage fails { Error } {
+    let resolution = if dpi == 0 { FALLBACK_DPI } else { dpi }
+    let side = std.num.max((OTSU_TILE_INCHES * resolution.to_f32()).to_u32(), MIN_OTSU_TILE)
+    try {
+        tess.img.binarize_otsu_tiled(gray, side, side, 0, 0, OTSU_SCORE_FRACTION)?
+    } catch {
+        e => fail .Img(e)
+    }
+}

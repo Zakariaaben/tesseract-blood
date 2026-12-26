@@ -1,0 +1,17 @@
+/// Pure-Blood Tesseract OCR: page layout, line recognition, and output formats behind one
+/// `Engine`. It works on bytes in memory and never touches the file system.
+Package {
+    name: "tess"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "tess.data" }
+        Dep { name: "tess.dict" }
+        Dep { name: "tess.img" }
+        Dep { name: "tess.layout" }
+        Dep { name: "tess.lstm" }
+        Dep { name: "tess.osd" }
+        Dep { name: "tess.render" }
+    ]
+    test_caps: [.Fs]
+}

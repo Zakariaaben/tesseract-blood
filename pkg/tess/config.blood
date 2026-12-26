@@ -1,0 +1,111 @@
+namespace tess
+
+/// Resolutions that layout analysis accepts (`kMinCredibleResolution` and
+/// `kMaxCredibleResolution`).
+pub const MIN_DPI: u32 = 70
+pub const MAX_DPI: u32 = 2400
+
+/// Tesseract's OCR engine modes, in the order of their numbers (`--oem 0` to `--oem 3`).
+@derive(Copy, Eq, Show)
+pub enum Oem {
+    /// 0: the engine from before version 4, which does not exist here.
+    TesseractOnly
+    /// 1: neural networks only.
+    LstmOnly
+    /// 2: both engines. Only the neural networks run here.
+    Combined
+    /// 3: whatever the models support, which here means neural networks.
+    Default
+}
+
+/// The mode with Tesseract's number `n`, or `.None` above 3.
+pub fn Oem.from_u32(n: u32) -> Option<Oem> {
+    match n {
+        0 => .Some(.TesseractOnly)
+        1 => .Some(.LstmOnly)
+        2 => .Some(.Combined)
+        3 => .Some(.Default)
+        _ => .None
+    }
+}
+
+/// The mode that Tesseract's `--oem` calls `name`, such as `lstm_only`.
+pub fn Oem.from_name(name: str) -> Option<Oem> {
+    match name {
+        "tesseract_only" => .Some(.TesseractOnly)
+        "lstm_only" => .Some(.LstmOnly)
+        "tesseract_lstm_combined" => .Some(.Combined)
+        "default" => .Some(.Default)
+        _ => .None
+    }
+}
+
+/// How gray pixels become ink or paper (`thresholding_method`).
+@derive(Copy, Eq, Show)
+pub enum Thresholding {
+    /// 0: one Otsu threshold for the page.
+    Otsu
+    /// 1: an Otsu threshold for every third of an inch (`LeptonicaOtsu`).
+    TiledOtsu
+    /// 2: Sauvola's threshold around every pixel, for uneven lighting.
+    Sauvola
+}
+
+/// The method with Tesseract's number `n`, or `.None` above 2.
+pub fn Thresholding.from_u32(n: u32) -> Option<Thresholding> {
+    match n {
+        0 => .Some(.Otsu)
+        1 => .Some(.TiledOtsu)
+        2 => .Some(.Sauvola)
+        _ => .None
+    }
+}
+
+/// Choices for reading pages. Change them between pages at will.
+pub struct Config {
+    pub psm: tess.layout.Psm
+    pub oem: Oem
+    /// Resolution of every page, 70 to 2400. 0 takes it from the image file or, if that does not
+    /// say, from the size of the letters.
+    pub dpi: u32
+    pub thresholding: Thresholding
+    /// Levels skewed pages before looking for lines.
+    pub deskew: bool
+    /// Finds rule lines and keeps them out of the text.
+    pub remove_lines: bool
+    /// Finds photos and keeps them out of the text.
+    pub remove_images: bool
+    /// Lets plain text repeat spaces to match wide gaps on the page.
+    pub preserve_interword_spaces: bool
+    pub recognize: tess.lstm.RecognizeOptions
+    pub render: tess.render.Options
+    /// What `Engine.render` puts between the pages of plain text.
+    pub page_separator: str
+}
+
+/// Tesseract's defaults: fully automatic layout, one threshold, and a form feed between pages.
+pub fn Config.default() -> Config {
+    Config {
+        psm: .Auto
+        oem: .Default
+        dpi: 0
+        thresholding: .Otsu
+        deskew: true
+        remove_lines: true
+        remove_images: true
+        preserve_interword_spaces: false
+        recognize: tess.lstm.RecognizeOptions.default()
+        render: tess.render.Options.default()
+        page_separator: "\x0c"
+    }
+}
+
+/// Fails unless the engine can work with these choices.
+priv fn check_config(config: Config) fails { Error } {
+    if config.oem == .TesseractOnly {
+        fail .UnsupportedOem { oem: 0 }
+    }
+    if config.dpi != 0 && (config.dpi < MIN_DPI || config.dpi > MAX_DPI) {
+        fail .InvalidConfig { message: "dpi is ${config.dpi}, not 0 or $MIN_DPI to $MAX_DPI" }
+    }
+}
