@@ -1,0 +1,8 @@
+/// Pure-Blood Tesseract binary data readers: `.traineddata` archives, `UNICHARSET`,
+/// `UnicharCompress` recoder, and language config files.
+Package {
+    name: "tess.data"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+}

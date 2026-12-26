@@ -1,0 +1,209 @@
+namespace tess.data
+
+test "reader handles little-endian, big-endian, strings, vectors, and bounds" {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(0x1234_5678u32)
+    w.push_u64_le(std.f64.to_bits(3.5f64))
+    w.push_u32_le(std.f32.to_bits(-2.25f32))
+    w.push_u32_le(5u32)
+    w.push_str("hello")
+    w.push_u32_le(2u32)
+    w.push_u32_le(10u32)
+    w.push_u32_le(20u32)
+    let buf = std.bytes.Bytes.into_vec(move w)
+
+    let r = Reader.new(buf)
+    assert r.next_u32()? == 0x1234_5678u32
+    assert r.next_f64()? == 3.5f64
+    assert r.next_f32()? == -2.25f32
+    assert r.next_str()? == "hello"
+    let iv = r.next_i32_vec()?
+    assert iv.len() == 2 && iv[0] == 10 && iv[1] == 20
+    assert r.is_empty()
+
+    // Big-endian check.
+    let be = std.bytes.Bytes.new()
+    be.push_u32_be(0x0102_0304u32)
+    be.push_u64_be(0x0102_0304_0506_0708u64)
+    let be_buf = std.bytes.Bytes.into_vec(move be)
+    let rb = Reader.with_endian(be_buf, true)
+    assert rb.is_big_endian()
+    assert rb.next_u32()? == 0x0102_0304u32
+    assert rb.next_u64()? == 0x0102_0304_0506_0708u64
+
+    // Crafted oversized vector length must fail UnexpectedEof, not allocate.
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(1_000_000u32)
+    let bad_buf = std.bytes.Bytes.into_vec(move bad)
+    let rbad = Reader.new(bad_buf)
+    let bad_res = try rbad.next_f64_vec()
+    assert bad_res is .Err(.UnexpectedEof { .. })
+}
+
+test "tessdata round-trips components and detects big-endian archives" {
+    let ver_bytes: Vec<u8> = b"4.00.00alpha:test"
+    let cfg_bytes: Vec<u8> = b"tessedit_ocr_engine_mode\t1\n"
+    let lstm_bytes: Vec<u8> = b"LSTM-PAYLOAD"
+    let slots: [Option<[u8]>; 24] = [.None; 24]
+    slots[ComponentKind.LangConfig.index()] = .Some(cfg_bytes)
+    slots[ComponentKind.Lstm.index()] = .Some(lstm_bytes)
+    slots[ComponentKind.Version.index()] = .Some(ver_bytes)
+
+    let archive = serialize_traineddata(slots)
+    let td = Tessdata.from_bytes(move archive)?
+    assert !td.is_big_endian()
+    assert td.has_lstm()
+    assert !td.has_base()
+    assert td.version()? == "4.00.00alpha:test"
+    assert td.component(.Lstm) is .Some(p) && p.len() == 12
+
+    let cfg = LangConfig.parse(td.component(.LangConfig) ?? b"")?
+    assert cfg.len() == 1
+    assert cfg.get_view("tessedit_ocr_engine_mode") is .Some(v) && v == "1"
+
+    // Build a synthetic big-endian 2-entry archive (slot 0 absent, slot 1 present).
+    let be = std.bytes.Bytes.new()
+    be.push_u32_be(2u32)
+    be.push_u64_be(0xFFFF_FFFF_FFFF_FFFFu64)
+    be.push_u64_be(20u64)
+    be.push_str("hi")
+    let be_td = Tessdata.from_bytes(std.bytes.Bytes.into_vec(move be))?
+    assert be_td.is_big_endian()
+    assert !be_td.has_component(.LangConfig)
+    assert be_td.component(.Unicharset) is .Some(u) && u.len() == 2
+    assert be_td.version()? == "Pre-4.0.0"
+}
+
+test "tessdata rejects corrupt headers and non-monotonic offsets" {
+    // Entry count > 1000 in both LE and BE.
+    let bad_hdr: Vec<u8> = [0xFFu8, 0xFF, 0xFF, 0xFF]
+    let hdr_res = try Tessdata.from_bytes(move bad_hdr)
+    assert hdr_res is .Err(.InvalidHeader { .. })
+
+    // Non-monotonic offsets: entry 0 at 28, entry 1 at 20.
+    let bad_off = std.bytes.Bytes.new()
+    bad_off.push_u32_le(2u32)
+    bad_off.push_u64_le(28u64)
+    bad_off.push_u64_le(20u64)
+    bad_off.push_str("0123456789")
+    let off_res = try Tessdata.from_bytes(std.bytes.Bytes.into_vec(move bad_off))
+    assert off_res is .Err(.InvalidEntry { .. })
+}
+
+test "unicharset parses full, short, and Arabic RTL lines" {
+    let raw = """
+        5
+        NULL 0 Common 0
+        Joined 7 0,255,0,255,0,0,0,0,0,0 Latin 1 0 1 Joined\t# Joined
+        |Broken|0|1 f 0,255,0,255,0,0,0,0,0,0 Common 2 10 2 |Broken|0|1\t# Broken
+        A 5 0,255,0,255,10,1,2,0.5,12,1 Latin 3 0 3 A\t# A [41 ]A
+        ب 1 0,255,0,255 Arabic 4 13 4
+        """
+    let u = Unicharset.parse(raw)?
+    assert u.len() == 5
+    assert u.has_special_codes()
+    assert u.text_of(0) is .Some(t0) && t0 == " "
+    assert u.normed_of(0) is .Some(n0) && n0 == " "
+    assert u.id_of("A") is .Some(id_a) && id_a == 3
+    if u.entry(3) is .Some(ea) {
+        assert ea.is_alpha() && ea.is_upper() && !ea.is_lower()
+        assert ea.metrics.width == 10.0f32
+        assert u.script_name(ea.script_id) == "Latin"
+    } else {
+        assert false
+    }
+    if u.entry(4) is .Some(eb) {
+        assert eb.direction is .RightToLeftArabic
+        assert eb.direction.is_rtl()
+        assert u.script_name(eb.script_id) == "Arabic"
+    } else {
+        assert false
+    }
+}
+
+test "recoder parses multi-step sequences and builds prefix/final lookup maps" {
+    // 3 entries: id 0 -> [0], id 1 -> [2, 3], id 2 -> [2, 4, 5]
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(3u32)
+    // id 0: self_norm=1, len=1, [0]
+    w.push_byte(1u8)
+    w.push_u32_le(1u32)
+    w.push_u32_le(0u32)
+    // id 1: self_norm=1, len=2, [2, 3]
+    w.push_byte(1u8)
+    w.push_u32_le(2u32)
+    w.push_u32_le(2u32)
+    w.push_u32_le(3u32)
+    // id 2: self_norm=1, len=3, [2, 4, 5]
+    w.push_byte(1u8)
+    w.push_u32_le(3u32)
+    w.push_u32_le(2u32)
+    w.push_u32_le(4u32)
+    w.push_u32_le(5u32)
+
+    let buf = std.bytes.Bytes.into_vec(move w)
+    let r = Reader.new(buf)
+    let rec = Recoder.parse(mut r)?
+    assert rec.code_range() == 6
+    assert rec.is_valid_first_code(0)
+    assert rec.is_valid_first_code(2)
+    assert !rec.is_valid_first_code(3)
+    assert !rec.is_valid_first_code(5)
+
+    let k1 = RecodedKey.single(2).with_pushed(3) ?? RecodedKey.empty()
+    assert rec.decode(k1) is .Some(d1) && d1 == 1
+    let k2 = RecodedKey.single(2).with_pushed(4) ?? RecodedKey.empty()
+    let k2f = k2.with_pushed(5) ?? RecodedKey.empty()
+    assert rec.decode(k2f) is .Some(d2) && d2 == 2
+
+    assert rec.final_codes(RecodedKey.empty()) is .Some(f0) && f0.contains(0)
+    assert rec.next_codes(RecodedKey.empty()) is .Some(n0) && n0.contains(2)
+    assert rec.final_codes(RecodedKey.single(2)) is .Some(f1) && f1.contains(3)
+    assert rec.next_codes(RecodedKey.single(2)) is .Some(n1) && n1.contains(4)
+    assert rec.final_codes(k2) is .Some(f2) && f2.contains(5)
+}
+
+test "loads real system eng.traineddata unicharset and recoder" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?
+        let td = Tessdata.from_bytes(move raw)?
+        assert !td.is_big_endian()
+        assert td.has_lstm()
+        assert td.has_base()
+        assert td.version()?.starts_with("4.00.00alpha:eng")
+
+        let u_bytes = td.component(.LstmUnicharset) ?? b""
+        let unicharset = Unicharset.parse(u_bytes)?
+        assert unicharset.len() == 112
+        assert unicharset.has_special_codes()
+        assert unicharset.id_of("A").is_some()
+        assert unicharset.id_of("e").is_some()
+
+        let rr = td.reader(.LstmRecoder)?
+        let rec = Recoder.parse(mut rr)?
+        assert rec.code_range() > 0
+        assert rec.encode(UNICHAR_SPACE) is .Some(sp) && sp.key.code_at(0) == 0
+
+        // Also validate downloaded fra and ara traineddata when present locally.
+        if std.sys.Fs.exists("testdata/tessdata/fra.traineddata")? {
+            let fra_td = Tessdata.from_bytes(std.sys.Fs.read("testdata/tessdata/fra.traineddata")?)?
+            assert fra_td.has_lstm()
+            let fra_u = Unicharset.parse(fra_td.component(.LstmUnicharset) ?? b"")?
+            assert fra_u.id_of("é").is_some()
+            let fra_rr = fra_td.reader(.LstmRecoder)?
+            let fra_rec = Recoder.parse(mut fra_rr)?
+            assert fra_rec.code_range() > 0
+        }
+        if std.sys.Fs.exists("testdata/tessdata/ara.traineddata")? {
+            let ara_td = Tessdata.from_bytes(std.sys.Fs.read("testdata/tessdata/ara.traineddata")?)?
+            assert ara_td.has_lstm()
+            let ara_cfg = LangConfig.parse(ara_td.component(.LangConfig) ?? b"")?
+            assert ara_cfg.get_view("tessedit_ocr_engine_mode") is .Some(v) && v == "1"
+            let ara_u = Unicharset.parse(ara_td.component(.LstmUnicharset) ?? b"")?
+            assert ara_u.is_rtl_script()
+            let ara_rr = ara_td.reader(.LstmRecoder)?
+            let ara_rec = Recoder.parse(mut ara_rr)?
+            assert ara_rec.code_range() > 0
+        }
+    }
+}

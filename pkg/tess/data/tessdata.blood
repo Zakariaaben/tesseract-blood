@@ -1,0 +1,172 @@
+namespace tess.data
+
+/// Maximum entry table length accepted by Tesseract (used for endianness auto-detection).
+pub const MAX_TESSDATA_ENTRIES: u64 = 1000
+
+/// Byte range of one component inside a `.traineddata` buffer.
+@derive(Copy, Eq, Show)
+pub struct EntrySpan {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Parsed `.traineddata` container owning a single backing byte buffer with zero-copy
+/// slices into each present component.
+pub struct Tessdata {
+    priv raw: Vec<u8>
+    priv big_endian: bool
+    priv entries: [Option<EntrySpan>; 24]
+}
+
+/// Parses a `.traineddata` binary buffer, taking ownership to avoid copying component data.
+pub fn Tessdata.from_bytes(move raw: Vec<u8>) -> Tessdata fails { Error } {
+    let total_len = raw.len()
+    let entries: [Option<EntrySpan>; 24] = [.None; 24]
+    let big_endian = false
+    {
+        let r = Reader.new(raw)
+        let raw_count = r.next_u32()?
+        let num_entries: u64 = if raw_count.to_u64() > MAX_TESSDATA_ENTRIES {
+            let swapped = raw_count.swap_bytes().to_u64()
+            if swapped > MAX_TESSDATA_ENTRIES {
+                fail .InvalidHeader { reason: "entry count exceeds limit in both byte orders" }
+            }
+            big_endian = true
+            r.set_big_endian(true)
+            swapped
+        } else {
+            raw_count.to_u64()
+        }
+
+        let header_end = 4 + num_entries * 8
+        if header_end > total_len {
+            fail .UnexpectedEof { at: r.pos(), needed: num_entries * 8 }
+        }
+
+        let offsets: Vec<i64> = Vec.with_capacity(num_entries)
+        for _ in 0..num_entries {
+            offsets.push(r.next_i64()?)
+        }
+
+        let limit = if num_entries < COMPONENT_COUNT { num_entries } else { COMPONENT_COUNT }
+        for i in 0..limit {
+            let off = offsets[i]
+            if off == -1 {
+                continue
+            }
+            if off < 0 {
+                fail .InvalidEntry { index: i, reason: "negative offset other than -1" }
+            }
+            let start = off.to_u64()
+            if start < header_end || start > total_len {
+                fail .InvalidEntry { index: i, reason: "offset outside archive bounds" }
+            }
+            let next_off = total_len
+            let j = i + 1
+            while j < num_entries && offsets[j] == -1 {
+                j += 1
+            }
+            if j < num_entries {
+                let jo = offsets[j]
+                if jo < 0 || jo.to_u64() > total_len {
+                    fail .InvalidEntry { index: j, reason: "next entry offset out of bounds" }
+                }
+                next_off = jo.to_u64()
+            }
+            if next_off < start {
+                fail .InvalidEntry { index: i, reason: "non-monotonic entry offsets" }
+            }
+            let span_len = next_off - start
+            if span_len > 0 {
+                entries[i] = .Some(EntrySpan { offset: start, len: span_len })
+            }
+        }
+    }
+    Tessdata { raw, big_endian, entries }
+}
+
+/// Returns whether the archive header was big-endian (`TFile::swap_` on little-endian hosts).
+pub fn Tessdata.is_big_endian(td: Tessdata) -> bool {
+    td.big_endian
+}
+
+/// Returns true if component `kind` is present and non-empty.
+pub fn Tessdata.has_component(td: Tessdata, kind: ComponentKind) -> bool {
+    td.entries[kind.index()].is_some()
+}
+
+/// Returns true if an LSTM model component is present.
+pub fn Tessdata.has_lstm(td: Tessdata) -> bool {
+    td.has_component(.Lstm)
+}
+
+/// Returns true if legacy base components (`unicharset` and `inttemp`) are present.
+pub fn Tessdata.has_base(td: Tessdata) -> bool {
+    td.has_component(.Unicharset) && td.has_component(.Inttemp)
+}
+
+/// Returns the byte span of component `kind` if present.
+pub fn Tessdata.entry_span(td: Tessdata, kind: ComponentKind) -> Option<EntrySpan> {
+    td.entries[kind.index()]
+}
+
+/// Borrows the raw bytes of component `kind`, or `.None` if absent.
+pub fn Tessdata.component(td: Tessdata, kind: ComponentKind) -> Option<[u8]> {
+    match td.entries[kind.index()] {
+        .Some(span) => .Some(td.raw.view_of()[span.offset..span.offset + span.len])
+        .None => .None
+    }
+}
+
+/// Opens an endian-configured `Reader` over component `kind`.
+pub fn Tessdata.reader(td: Tessdata, kind: ComponentKind) -> Reader fails { Error } {
+    let .Some(bytes) = td.component(kind) else {
+        fail .MissingComponent { kind }
+    }
+    Reader.with_endian(bytes, td.big_endian)
+}
+
+/// Returns the version string (`"Pre-4.0.0"` when no version component is embedded).
+pub fn Tessdata.version(td: Tessdata) -> str fails { Error } {
+    let .Some(bytes) = td.component(.Version) else {
+        return "Pre-4.0.0"
+    }
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0 }
+    }
+}
+
+/// Serializes `components` (a 24-slot table of optional raw slices) into a `.traineddata` byte buffer.
+pub fn serialize_traineddata(components: [Option<[u8]>; 24]) -> Vec<u8> {
+    let header_len: u64 = 4 + COMPONENT_COUNT * 8
+    let total_payload: u64 = 0
+    for i in 0..COMPONENT_COUNT {
+        if components[i] is .Some(b) {
+            total_payload += b.len()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(header_len + total_payload)
+    out.push_u32_le(COMPONENT_COUNT.to_u32())
+    let cursor = header_len
+    for i in 0..COMPONENT_COUNT {
+        match components[i] {
+            .Some(b) if !b.is_empty() => {
+                out.push_u64_le(cursor)
+                cursor += b.len()
+            }
+            _ => {
+                out.push_u64_le(0xFFFF_FFFF_FFFF_FFFFu64)
+            }
+        }
+    }
+    for i in 0..COMPONENT_COUNT {
+        if components[i] is .Some(b) {
+            if !b.is_empty() {
+                out.push_bytes(b)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,137 @@
+namespace tess.data
+
+/// Component slots in a Tesseract `.traineddata` container (matching `TessdataType`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ComponentKind {
+    LangConfig
+    Unicharset
+    Ambigs
+    Inttemp
+    Pffmtable
+    Normproto
+    PuncDawg
+    SystemDawg
+    NumberDawg
+    FreqDawg
+    FixedLengthDawgs
+    CubeUnicharset
+    CubeSystemDawg
+    ShapeTable
+    BigramDawg
+    UnambigDawg
+    ParamsModel
+    Lstm
+    LstmPuncDawg
+    LstmSystemDawg
+    LstmNumberDawg
+    LstmUnicharset
+    LstmRecoder
+    Version
+}
+
+/// Number of component slots in the `.traineddata` format.
+pub const COMPONENT_COUNT: u64 = 24
+
+/// Converts a 0..24 slot index to a `ComponentKind`.
+pub fn ComponentKind.from_index(index: u64) -> Option<ComponentKind> {
+    match index {
+        0 => .Some(.LangConfig)
+        1 => .Some(.Unicharset)
+        2 => .Some(.Ambigs)
+        3 => .Some(.Inttemp)
+        4 => .Some(.Pffmtable)
+        5 => .Some(.Normproto)
+        6 => .Some(.PuncDawg)
+        7 => .Some(.SystemDawg)
+        8 => .Some(.NumberDawg)
+        9 => .Some(.FreqDawg)
+        10 => .Some(.FixedLengthDawgs)
+        11 => .Some(.CubeUnicharset)
+        12 => .Some(.CubeSystemDawg)
+        13 => .Some(.ShapeTable)
+        14 => .Some(.BigramDawg)
+        15 => .Some(.UnambigDawg)
+        16 => .Some(.ParamsModel)
+        17 => .Some(.Lstm)
+        18 => .Some(.LstmPuncDawg)
+        19 => .Some(.LstmSystemDawg)
+        20 => .Some(.LstmNumberDawg)
+        21 => .Some(.LstmUnicharset)
+        22 => .Some(.LstmRecoder)
+        23 => .Some(.Version)
+        _ => .None
+    }
+}
+
+/// Returns the 0..24 slot index for a `ComponentKind`.
+pub fn ComponentKind.index(kind: ComponentKind) -> u64 {
+    match kind {
+        .LangConfig => 0
+        .Unicharset => 1
+        .Ambigs => 2
+        .Inttemp => 3
+        .Pffmtable => 4
+        .Normproto => 5
+        .PuncDawg => 6
+        .SystemDawg => 7
+        .NumberDawg => 8
+        .FreqDawg => 9
+        .FixedLengthDawgs => 10
+        .CubeUnicharset => 11
+        .CubeSystemDawg => 12
+        .ShapeTable => 13
+        .BigramDawg => 14
+        .UnambigDawg => 15
+        .ParamsModel => 16
+        .Lstm => 17
+        .LstmPuncDawg => 18
+        .LstmSystemDawg => 19
+        .LstmNumberDawg => 20
+        .LstmUnicharset => 21
+        .LstmRecoder => 22
+        .Version => 23
+    }
+}
+
+/// Returns the canonical Tesseract file suffix for `kind`.
+pub fn ComponentKind.suffix(kind: ComponentKind) -> str {
+    match kind {
+        .LangConfig => "config"
+        .Unicharset => "unicharset"
+        .Ambigs => "unicharambigs"
+        .Inttemp => "inttemp"
+        .Pffmtable => "pffmtable"
+        .Normproto => "normproto"
+        .PuncDawg => "punc-dawg"
+        .SystemDawg => "word-dawg"
+        .NumberDawg => "number-dawg"
+        .FreqDawg => "freq-dawg"
+        .FixedLengthDawgs => "fixed-length-dawgs"
+        .CubeUnicharset => "cube-unicharset"
+        .CubeSystemDawg => "cube-word-dawg"
+        .ShapeTable => "shapetable"
+        .BigramDawg => "bigram-dawg"
+        .UnambigDawg => "unambig-dawg"
+        .ParamsModel => "params-model"
+        .Lstm => "lstm"
+        .LstmPuncDawg => "lstm-punc-dawg"
+        .LstmSystemDawg => "lstm-word-dawg"
+        .LstmNumberDawg => "lstm-number-dawg"
+        .LstmUnicharset => "lstm-unicharset"
+        .LstmRecoder => "lstm-recoder"
+        .Version => "version"
+    }
+}
+
+/// Errors returned while decoding Tesseract binary or text data streams.
+@derive(Eq, Show)
+pub enum Error {
+    UnexpectedEof { at: u64, needed: u64 }
+    InvalidHeader { reason: str }
+    InvalidEntry { index: u64, reason: str }
+    MissingComponent { kind: ComponentKind }
+    InvalidUtf8 { at: u64 }
+    MalformedUnicharset { line: u64, reason: str }
+    MalformedRecoder { reason: str }
+    SizeLimitExceeded { count: u64, max: u64 }
+}

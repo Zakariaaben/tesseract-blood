@@ -1,0 +1,54 @@
+namespace tess.data
+
+/// Parsed key-value language configuration (e.g. `0:config` inside `.traineddata` or `-c` files).
+pub struct LangConfig {
+    priv params: Map<str, str>
+}
+
+/// Empty configuration.
+pub fn LangConfig.new() -> LangConfig {
+    LangConfig { params: Map.new() }
+}
+
+/// Parses Tesseract config lines (`key value` separated by spaces/tabs, `#` starts comments).
+pub fn LangConfig.parse(bytes: [u8]) -> LangConfig fails { Error } {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0 }
+    }
+    let params: Map<str, str> = Map.new()
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let b: [u8] = trimmed
+        let n = b.len()
+        let key_end: u64 = 0
+        while key_end < n && b[key_end] != ' ' && b[key_end] != '\t' {
+            key_end += 1
+        }
+        let val_start = key_end
+        while val_start < n && (b[val_start] == ' ' || b[val_start] == '\t') {
+            val_start += 1
+        }
+        if key_end == 0 || val_start >= n {
+            continue
+        }
+        let key: view str = trimmed[0..key_end]
+        let val_rest: view str = trimmed[val_start..n]
+        params.insert(key.to_owned(), val_rest.trim())
+    }
+    LangConfig { params }
+}
+
+/// Number of configured parameters.
+pub fn LangConfig.len(config: LangConfig) -> u64 {
+    config.params.len()
+}
+
+/// Borrows the string value for `key`, if present.
+pub fn LangConfig.get_view(config: LangConfig, key: str) -> Option<view str> {
+    config.params.get_view(key)
+}
