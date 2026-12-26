@@ -1,0 +1,561 @@
+namespace tess.layout
+
+/// Resolutions Tesseract believes (`kMinCredibleResolution` and `kMaxCredibleResolution`).
+priv const MIN_DPI: u32 = 70
+priv const MAX_DPI: u32 = 2400
+/// Estimated resolution per pixel of letter height: `textord_min_linesize` times
+/// `kResolutionEstimationFactor`.
+priv const DPI_PER_PIXEL: f32 = 12.5
+
+/// Skews below this many degrees, or measured with less confidence, are left alone, as in
+/// Leptonica's `pixDeskew`.
+priv const MIN_SKEW_DEG: f32 = 0.1
+priv const MIN_SKEW_CONFIDENCE: f32 = 3.0
+
+/// Gaps that end a line, in letter heights: in columns, and between scattered bits of text.
+priv const COLUMN_LINE_GAP: f32 = 6.0
+priv const SPARSE_LINE_GAP: f32 = 3.0
+/// Paper between lines that ends a block, in line heights.
+priv const COLUMN_BLOCK_GAP: f32 = 5.0
+priv const SPARSE_BLOCK_GAP: f32 = 1.5
+
+/// Divides a page image into blocks, paragraphs, lines, and words in reading order.
+///
+/// Fails `.EmptyImage` for an image without pixels and `.InvalidDpi` for a resolution outside
+/// 70 to 2400 other than 0. A blank page is fine and has no blocks.
+pub fn segment(gray: tess.img.GrayImage, options: Options) -> Page fails { Error } {
+    check_input(gray, options)?
+    let turned = gray.rotated_orth(quarter_turns_for(options.psm))
+    let binary = binarize(turned, options.use_sauvola)
+    layout_page(move turned, move binary, options, false)
+}
+
+/// Divides a page like `segment`, but takes ink from `binary` instead of thresholding `gray`.
+///
+/// Fails `.Image(.InvalidDimensions)` if the two differ in size.
+pub fn segment_binary(
+    gray: tess.img.GrayImage,
+    binary: tess.img.BinaryImage,
+    options: Options,
+) -> Page fails { Error } {
+    check_input(gray, options)?
+    if binary.width != gray.width || binary.height != gray.height {
+        fail .Image(.InvalidDimensions { width: binary.width, height: binary.height })
+    }
+    let turns = quarter_turns_for(options.psm)
+    layout_page(gray.rotated_orth(turns), binary.rotated_orth(turns), options, true)
+}
+
+/// Divides a color page like `segment`, thresholding each color channel on its own.
+pub fn segment_rgb(image: tess.img.RgbImage, options: Options) -> Page fails { Error } {
+    if image.width == 0 || image.height == 0 {
+        fail .EmptyImage
+    }
+    segment_binary(image.to_gray(), tess.img.binarize_otsu_rgb(image), options)?
+}
+
+/// Maps a box on `page.deskewed_gray` back to the input image: the smallest upright box around
+/// its turned corners, clipped to the image.
+pub fn Page.source_rect(page: Page, rect: tess.img.Rect) -> tess.img.Rect {
+    let (width, height) = (page.width.to_i32(), page.height.to_i32())
+    let box = edges_of(rect)
+    if page.skew_angle_deg != 0.0f32 {
+        // The page was turned clockwise around its center; turn the corners back.
+        let angle = page.skew_angle_deg.to_f64() * 3.141592653589793 / 180.0
+        let (sin, cos) = (angle.sin(), angle.cos())
+        let (mid_x, mid_y) = ((page.width / 2).to_f64(), (page.height / 2).to_f64())
+        let (left, top, right, bottom) = (std.f64.MAX, std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+        for x in [box.left, box.right] {
+            for y in [box.top, box.bottom] {
+                let (across, down) = (x.to_f64() - mid_x, y.to_f64() - mid_y)
+                let from_x = mid_x + across * cos + down * sin
+                let from_y = mid_y + down * cos - across * sin
+                left = std.num.min(left, from_x)
+                right = std.num.max(right, from_x)
+                top = std.num.min(top, from_y)
+                bottom = std.num.max(bottom, from_y)
+            }
+        }
+        box = Edges {
+            left: std.num.clamp((left + 0.5).to_i32(), 0, width)
+            top: std.num.clamp((top + 0.5).to_i32(), 0, height)
+            right: std.num.clamp((right + 0.5).to_i32(), 0, width)
+            bottom: std.num.clamp((bottom + 0.5).to_i32(), 0, height)
+        }
+    }
+    rect_of(match page.quarter_turns % 4 {
+        1 => Edges { left: box.top, top: width - box.right, right: box.bottom, bottom: width - box.left }
+        2 => Edges { left: width - box.right, top: height - box.bottom, right: width - box.left, bottom: height - box.top }
+        3 => Edges { left: height - box.bottom, top: box.left, right: height - box.top, bottom: box.right }
+        _ => box
+    })
+}
+
+priv fn check_input(gray: tess.img.GrayImage, options: Options) -> () fails { Error } {
+    if gray.width == 0 || gray.height == 0 {
+        fail .EmptyImage
+    }
+    if options.dpi != 0 && (options.dpi < MIN_DPI || options.dpi > MAX_DPI) {
+        fail .InvalidDpi { dpi: options.dpi }
+    }
+}
+
+/// Vertical lines read from right to left; a turn to the left puts the first one on top.
+priv fn quarter_turns_for(psm: Psm) -> u32 {
+    if psm == .SingleBlockVertText { 3 } else { 0 }
+}
+
+/// Lays out a page whose text lines run roughly along rows. `is_given` says that `binary` came
+/// from the caller, so a skewed page turns it instead of thresholding again.
+priv fn layout_page(
+    move gray: tess.img.GrayImage,
+    move binary: tess.img.BinaryImage,
+    options: Options,
+    is_given: bool,
+) -> Page {
+    let dpi = if options.dpi == 0 { estimated_dpi(binary) } else { options.dpi }
+    let psm = options.psm
+    if psm.is_single_line() {
+        let text = if psm == .CircleWord { remove_enclosing_circle(binary) } else { move binary }
+        let blocks = single_line(text, options)
+        return page_of(move gray, move text, move blocks, options, dpi, 0.0f32)
+    }
+    if psm == .OsdOnly {
+        let CleanResult { text_binary, .. } = clean(move binary, dpi, true, true)
+        return page_of(move gray, move text_binary, [], options, dpi, 0.0f32)
+    }
+
+    let cleaned = clean(move binary, dpi, options.remove_lines, options.remove_images)
+    let angle = 0.0f32
+    if options.deskew {
+        let skew = tess.img.find_skew(cleaned.text_binary)
+        if skew.angle_deg.abs() >= MIN_SKEW_DEG && skew.confidence >= MIN_SKEW_CONFIDENCE {
+            angle = skew.angle_deg
+            let paper = if tess.img.otsu_threshold(gray).ink == .Light { 0u8 } else { 255u8 }
+            gray = tess.img.rotate_gray(gray, angle, paper)
+            let level = if is_given {
+                tess.img.rotate_binary(cleaned.binary, angle)
+            } else {
+                binarize(gray, options.use_sauvola)
+            }
+            cleaned = clean(move level, dpi, options.remove_lines, options.remove_images)
+        }
+    }
+    let blocks = find_blocks(cleaned, options)
+    let CleanResult { text_binary, .. } = move cleaned
+    page_of(move gray, move text_binary, move blocks, options, dpi, angle)
+}
+
+priv fn page_of(
+    move gray: tess.img.GrayImage,
+    move text: tess.img.BinaryImage,
+    move blocks: Vec<Block>,
+    options: Options,
+    dpi: u32,
+    skew_angle_deg: f32,
+) -> Page {
+    Page {
+        width: gray.width
+        height: gray.height
+        dpi
+        skew_angle_deg
+        quarter_turns: quarter_turns_for(options.psm)
+        deskewed_gray: move gray
+        text_binary: move text
+        blocks: move blocks
+    }
+}
+
+/// Resolution at which the page's letters have the size of ordinary body text.
+priv fn estimated_dpi(binary: tess.img.BinaryImage) -> u32 {
+    let blobs = [Blob { box: edges_of(comp.box), area: comp.area } for comp in tess.img.conn_comp(binary, 8)]
+    if blobs.is_empty() {
+        return 300
+    }
+    std.num.clamp((body_height(blobs) * DPI_PER_PIXEL + 0.5f32).to_u32(), MIN_DPI, MAX_DPI)
+}
+
+/// Rows of the page, grouped into blocks.
+priv struct Draft {
+    pub rows: Vec<Row>
+    /// Block of every row; equal numbers are neighbors.
+    pub block_of: Vec<u64>
+}
+
+/// Finds the text of a cleaned page and orders it together with its rules and photos.
+priv fn find_blocks(page: CleanResult, options: Options) -> Vec<Block> {
+    let rules = [edges_of(rect) for rect in page.horizontal_lines]
+    let barriers = [edges_of(rect) for rect in page.vertical_lines]
+    let photos = [edges_of(rect) for rect in page.image_regions]
+    let BlobSet { letters, marks, spanners, body } = extract_blobs(page.text_binary)
+    marks.sort_by { a, b => a.box.left.cmp(b.box.left) }
+    let draft = draft_rows(letters, marks, spanners, body, rules, barriers, options)
+    let _ = attach_marks(mut draft.rows, move marks)
+
+    let obstacles = rules.clone()
+    obstacles.append_copy(barriers)
+    obstacles.append_copy(photos)
+    let blocks = finish_blocks(move draft, obstacles, page.binary.bounds(), options)
+    if options.psm.is_block_find_enabled() || options.psm.is_sparse() {
+        for rule in rules {
+            insert_block(mut blocks, .HorizontalLine, rule, options.right_to_left)
+        }
+        for rule in barriers {
+            insert_block(mut blocks, .VerticalLine, rule, options.right_to_left)
+        }
+        for photo in photos {
+            insert_block(mut blocks, .Image, photo, options.right_to_left)
+        }
+    }
+    blocks
+}
+
+/// Puts letters into rows and rows into blocks.
+priv fn draft_rows(
+    letters: [Blob],
+    marks: [Blob],
+    spanners: [Blob],
+    body: f32,
+    rules: [Edges],
+    barriers: [Edges],
+    options: Options,
+) -> Draft {
+    let psm = options.psm
+    let finds_columns = psm.is_col_find_enabled() || psm.is_sparse()
+    let walls: Vec<Edges> = if finds_columns { barriers.to_vec() } else { [] }
+    let fragments = chain_letters(letters, FRAGMENT_GAP, walls)
+    let pieces = [Piece { box: fragments[i].box, source: .Fragment(i) } for i in 0..fragments.len()]
+    for i in 0..spanners.len() {
+        pieces.push(Piece { box: spanners[i].box, source: .Spanner(i) })
+    }
+    let cutter = Cutter {
+        body
+        horizontal_rules: rules.to_vec()
+        vertical_rules: walls.clone()
+        right_to_left: options.right_to_left
+        split_at_rules: psm.is_block_find_enabled() || psm.is_sparse()
+        find_columns: finds_columns
+    }
+    let areas: Vec<Vec<Piece>> = []
+    cut_area(cutter, move pieces, mut areas)
+
+    let draft = Draft { rows: [], block_of: [] }
+    let block: u64 = 0
+    for area in areas {
+        let own: Vec<Blob> = []
+        let tall: Vec<Blob> = []
+        for piece in area {
+            match piece.source {
+                .Fragment(i) => own.append_copy(fragments[i].letters)
+                .Spanner(i) => tall.push(spanners[i])
+            }
+        }
+        own.sort_by { a, b => a.box.left.cmp(b.box.left) }
+        let rows = rows_of_area(own, marks, tall, walls, options)
+        for row in move rows {
+            if draft.block_of.len() > 0 && draft.block_of[draft.block_of.len() - 1] == block {
+                let previous = draft.rows[draft.rows.len() - 1]
+                if ends_block(previous, row, psm) {
+                    block += 1
+                }
+            }
+            draft.rows.push(move row)
+            draft.block_of.push(block)
+        }
+        block += 1
+    }
+    draft
+}
+
+/// The text lines of one column, from top to bottom.
+priv fn rows_of_area(
+    letters: [Blob],
+    marks: [Blob],
+    spanners: [Blob],
+    walls: [Edges],
+    options: Options,
+) -> Vec<Row> {
+    let rows = chain_letters(letters, 0.0f32, walls)
+    merge_level_rows(mut rows)
+    rows.sort_by { a, b => center_y(a.box).cmp(center_y(b.box)) }
+    let initials: Vec<Blob> = []
+    for spanner in spanners {
+        if is_initial(spanner, rows, options.right_to_left) || !attach_spanner(mut rows, spanner) {
+            initials.push(spanner)
+        }
+    }
+
+    let psm = options.psm
+    let max_gap = if psm.is_sparse() {
+        SPARSE_LINE_GAP
+    } else if psm.is_col_find_enabled() {
+        COLUMN_LINE_GAP
+    } else {
+        std.f32.MAX
+    }
+    let lines: Vec<Row> = []
+    for row in move rows {
+        // A drop cap reads before the first line beside it.
+        for initial in initials {
+            if initial.box.bottom > row.box.top {
+                lines.push(row_from([initial]))
+            }
+        }
+        initials.retain { initial => initial.box.bottom <= row.box.top }
+        let parts = split_at_gaps(move row, max_gap, marks)
+        if options.right_to_left {
+            parts.reverse()
+        }
+        lines.append_move(move parts)
+    }
+    for initial in initials {
+        lines.push(row_from([initial]))
+    }
+    lines
+}
+
+/// Whether a tall component is a drop cap: all rows beside it start after it.
+priv fn is_initial(spanner: Blob, rows: [Row], right_to_left: bool) -> bool {
+    let middle = center_x(spanner.box)
+    for row in rows {
+        if overlap_y(row.box, spanner.box) * 2 < height_of(row.box) {
+            continue
+        }
+        let starts_before = if right_to_left { row.box.right.to_f32() > middle } else { row.box.left.to_f32() < middle }
+        if starts_before {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a block ends between two consecutive rows of a column.
+priv fn ends_block(above: Row, below: Row, psm: Psm) -> bool {
+    if !psm.is_block_find_enabled() && !psm.is_sparse() {
+        return false
+    }
+    let gap = -overlap_y(above.box, below.box)
+    let height = std.num.max(height_of(above.box), height_of(below.box)).to_f32()
+    if !psm.is_sparse() {
+        return gap.to_f32() > COLUMN_BLOCK_GAP * height
+    }
+    gap.to_f32() > SPARSE_BLOCK_GAP * height
+        || overlap_x(above.box, below.box) <= 0
+        || overlap_y(above.box, below.box) * 2 > height_of(below.box)
+}
+
+/// Turns rows into measured lines, paragraphs, and blocks.
+priv fn finish_blocks(
+    move draft: Draft,
+    obstacles: [Edges],
+    bounds: tess.img.Rect,
+    options: Options,
+) -> Vec<Block> {
+    let boxes = [row.box for row in draft.rows]
+    let blocks: Vec<Block> = []
+    let from: u64 = 0
+    while from < draft.rows.len() {
+        let to = from + 1
+        while to < draft.rows.len() && draft.block_of[to] == draft.block_of[from] {
+            to += 1
+        }
+        let rows = draft.rows.view_of()[from..to]
+        let heights = measure_heights(rows)
+        let lines: Vec<TextLine> = []
+        for i in 0..rows.len() {
+            let line = line_of(rows[i], heights[i], options)
+            let wanted = full_height(rows[i], heights[i])
+            line.crop_box = rect_of(crop_for(from + i, wanted, boxes, obstacles, edges_of(bounds), options.line_padding))
+            lines.push(move line)
+        }
+        blocks.push(text_block(group_paragraphs(move lines, options.right_to_left), options))
+        from = to
+    }
+    blocks
+}
+
+priv fn text_block(move paragraphs: Vec<Paragraph>, options: Options) -> Block {
+    let box = edges_of(paragraphs[0].box)
+    for paragraph in paragraphs {
+        box = joined(box, edges_of(paragraph.box))
+    }
+    Block {
+        kind: .Text
+        box: rect_of(box)
+        paragraphs: move paragraphs
+        is_vertical: options.psm == .SingleBlockVertText
+    }
+}
+
+priv fn direction_of(options: Options) -> TextDirection {
+    if options.psm == .SingleBlockVertText {
+        .Vertical
+    } else if options.right_to_left {
+        .RightToLeft
+    } else {
+        .LeftToRight
+    }
+}
+
+/// The line that a row makes, with its crop still at the ink.
+priv fn line_of(row: Row, heights: Heights, options: Options) -> TextLine {
+    let words = [rect_of(word) for word in find_words(row, heights.x_height)]
+    if options.right_to_left {
+        words.reverse()
+    }
+    TextLine {
+        box: rect_of(row.box)
+        crop_box: rect_of(row.box)
+        metrics: metrics_of(row, heights)
+        word_boxes: move words
+        direction: direction_of(options)
+        blob_count: (row.letters.len() + row.marks.len()).to_u32()
+    }
+}
+
+priv fn metrics_of(row: Row, heights: Heights) -> LineMetrics {
+    let baseline_y = baseline_at(row.baseline, row.box.left.to_f32())
+    LineMetrics {
+        baseline_slope: row.baseline.slope
+        baseline_y
+        baseline_intercept: rounded(baseline_y) - row.box.bottom
+        x_height: heights.x_height
+        ascenders: heights.ascenders
+        descenders: heights.descenders
+        x_size: heights.x_height + heights.ascenders + heights.descenders
+    }
+}
+
+priv fn rounded(value: f32) -> i32 {
+    if value < 0.0f32 { (value - 0.5f32).to_i32() } else { (value + 0.5f32).to_i32() }
+}
+
+/// The ink of a row, grown to the height from its descenders to its ascenders, measured at its
+/// middle (`LSTMRecognizeWord`).
+priv fn full_height(row: Row, heights: Heights) -> Edges {
+    let baseline = baseline_at(row.baseline, center_x(row.box))
+    let top = (baseline - heights.x_height - heights.ascenders).to_i32()
+    let bottom = (baseline + heights.descenders + 0.999f32).to_i32()
+    Edges {
+        top: std.num.min(row.box.top, top)
+        bottom: std.num.max(row.box.bottom, bottom)
+        ..row.box
+    }
+}
+
+/// Pads `wanted` for row `index` but stays out of all other rows and obstacles, as far as its own
+/// ink permits, and inside the page.
+priv fn crop_for(
+    index: u64,
+    wanted: Edges,
+    boxes: [Edges],
+    obstacles: [Edges],
+    bounds: Edges,
+    padding: i32,
+) -> Edges {
+    let ink = boxes[index]
+    let crop = Edges {
+        left: std.num.max(wanted.left - padding, bounds.left)
+        top: std.num.max(wanted.top - padding, bounds.top)
+        right: std.num.min(wanted.right + padding, bounds.right)
+        bottom: std.num.min(wanted.bottom + padding, bounds.bottom)
+    }
+    for i in 0..boxes.len() {
+        if i == index {
+            continue
+        }
+        if !intersects(ink, boxes[i]) {
+            crop = kept_out(crop, ink, boxes[i])
+        } else if center_y(boxes[i]) < center_y(ink) {
+            // The lines interlock: at least do not reach further into the other one.
+            crop.top = std.num.max(crop.top, ink.top)
+        } else {
+            crop.bottom = std.num.min(crop.bottom, ink.bottom)
+        }
+    }
+    for obstacle in obstacles {
+        crop = kept_out(crop, ink, obstacle)
+    }
+    crop
+}
+
+/// Pulls `crop` back from `other` on a side where `other` lies clear of `ink`.
+priv fn kept_out(crop: Edges, ink: Edges, other: Edges) -> Edges {
+    if !intersects(crop, other) || intersects(ink, other) {
+        return crop
+    }
+    if other.bottom <= ink.top {
+        Edges { top: other.bottom, ..crop }
+    } else if other.top >= ink.bottom {
+        Edges { bottom: other.top, ..crop }
+    } else if other.right <= ink.left {
+        Edges { left: other.right, ..crop }
+    } else {
+        Edges { right: other.left, ..crop }
+    }
+}
+
+/// Puts a rule or photo where a reader meets it: before the first text block below it or, for a
+/// vertical rule, beside it.
+priv fn insert_block(mut blocks: Vec<Block>, kind: BlockKind, box: Edges, right_to_left: bool) {
+    let at: Option<u64> = .None
+    let after: Option<u64> = .None
+    for i in 0..blocks.len() {
+        let other = edges_of(blocks[i].box)
+        let is_later = if kind == .VerticalLine {
+            let is_beside = if right_to_left { other.right <= box.right } else { other.left >= box.left }
+            is_beside && overlap_y(other, box) > 0
+        } else {
+            other.top.to_f32() >= center_y(box) && overlap_x(other, box) > 0
+        }
+        if is_later && at.is_none() {
+            at = .Some(i)
+        }
+        if other.bottom.to_f32() <= center_y(box) && overlap_x(other, box) > 0 {
+            after = .Some(i + 1)
+        }
+    }
+    let index = at ?? after ?? blocks.len()
+    let block = Block { kind, box: rect_of(box), paragraphs: [], is_vertical: false }
+    blocks.push(move block)
+    let last = blocks.len() - 1
+    while last > index {
+        blocks.swap(last, last - 1)
+        last -= 1
+    }
+}
+
+/// The whole image as one line of one block, for the modes that promise a single line; no blocks
+/// if it is blank.
+priv fn single_line(text: tess.img.BinaryImage, options: Options) -> Vec<Block> {
+    let .Some(ink) = text.clip_box_to_foreground(text.bounds()) else { return [] }
+    let BlobSet { letters, marks, spanners, .. } = extract_blobs(text)
+    letters.append_move(move spanners)
+    if letters.is_empty() {
+        letters = std.mem.take(mut marks)
+    }
+    if letters.is_empty() {
+        letters.push(Blob { box: edges_of(ink), area: text.count_pixels() })
+    }
+    letters.sort_by { a, b => a.box.left.cmp(b.box.left) }
+    let row = row_from(move letters)
+    add_marks(mut row, move marks)
+    let heights = measure_heights([row.clone()])
+    let bounds = edges_of(text.bounds())
+    let line = line_of(row, heights[0], options)
+    if options.psm.is_full_image() {
+        // Tesseract hands these images to the recognizer as they are.
+        row.box = bounds
+        line.box = text.bounds()
+        line.crop_box = text.bounds()
+        line.word_boxes = [text.bounds()]
+        line.metrics = metrics_of(row, heights[0])
+    } else {
+        let wanted = full_height(row, heights[0])
+        line.crop_box = rect_of(crop_for(0, wanted, [row.box], [], bounds, options.line_padding))
+        if options.psm == .CircleWord {
+            line.word_boxes = [line.box]
+        }
+    }
+    [text_block([paragraph_of([move line], options.right_to_left)], options)]
+}

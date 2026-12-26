@@ -1,0 +1,900 @@
+namespace tess.layout
+
+// Synthetic pages: solid boxes stand for letters.
+
+/// Letter shapes of a synthetic line, in fifths of the x-height above and below the baseline.
+priv const SHAPES: [(i32, i32); 7] = [(5, 0), (8, 0), (5, 0), (5, 2), (5, 0), (5, 0), (8, 0)]
+
+priv fn ink(mut page: tess.img.BinaryImage, x: i32, y: i32, width: i32, height: i32) {
+    page.fill_in_rect(tess.img.Rect { x, y, width, height })
+}
+
+priv fn blank(width: u32, height: u32) -> tess.img.BinaryImage fails { tess.img.Error } {
+    tess.img.BinaryImage.filled(width, height, false)?
+}
+
+/// Draws words of the given letter counts from `x` on and returns the right edge of the line.
+priv fn draw_line(mut page: tess.img.BinaryImage, x: i32, baseline: i32, x_height: i32, words: [i32]) -> i32 {
+    let at = x
+    let shape: u64 = 0
+    let right = x
+    for letters in words {
+        for _ in 0..letters {
+            let (up, down) = SHAPES[shape % 7]
+            let (rise, drop) = (up * x_height / 5, down * x_height / 5)
+            ink(mut page, at, baseline - rise, x_height * 3 / 5, rise + drop)
+            right = at + x_height * 3 / 5
+            at = right + x_height / 5
+            shape += 1
+        }
+        at += x_height / 2
+    }
+    right
+}
+
+/// Draws `count` full lines with word lengths that differ from line to line.
+priv fn draw_text(mut page: tess.img.BinaryImage, x: i32, baseline: i32, pitch: i32, count: i32, width: i32) {
+    let x_height = 20
+    for i in 0..count {
+        let words: Vec<i32> = []
+        let used = 0
+        let pick = i
+        while true {
+            let letters = 3 + (pick * 5 + i) % 6
+            let next = letters * 16 + 10
+            if used + next > width {
+                break
+            }
+            words.push(letters)
+            used += next
+            pick += 1
+        }
+        draw_line(mut page, x, baseline + i * pitch, x_height, words)
+    }
+}
+
+priv fn lines_of(block: Block) -> Vec<TextLine> {
+    let lines: Vec<TextLine> = []
+    for paragraph in block.paragraphs {
+        for line in paragraph.lines {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+priv fn all_lines(page: Page) -> Vec<TextLine> {
+    let lines: Vec<TextLine> = []
+    for block in page.blocks {
+        lines.append_move(lines_of(block))
+    }
+    lines
+}
+
+priv fn kinds(page: Page) -> Vec<BlockKind> { [block.kind for block in page.blocks] }
+
+priv fn word_count(page: Page) -> u64 {
+    let total: u64 = 0
+    for line in all_lines(page) {
+        total += line.word_boxes.len()
+    }
+    total
+}
+
+/// Line counts of the paragraphs of a block.
+priv fn paragraph_sizes(block: Block) -> Vec<u64> {
+    [paragraph.lines.len() for paragraph in block.paragraphs]
+}
+
+priv fn holds(outer: tess.img.Rect, inner: tess.img.Rect) -> bool {
+    joined(edges_of(outer), edges_of(inner)) == edges_of(outer)
+}
+
+/// Checks what must be true of every page: boxes nest, stay on the page, and no crop reaches into
+/// another line's box.
+priv fn assert_consistent(page: Page) {
+    let bounds = page.text_binary.bounds()
+    assert page.width == page.deskewed_gray.width && page.height == page.deskewed_gray.height
+    assert page.text_binary.width == page.width && page.text_binary.height == page.height
+    for block in page.blocks {
+        assert holds(bounds, block.box)
+        assert block.kind != .Text || !block.paragraphs.is_empty()
+        for paragraph in block.paragraphs {
+            assert holds(block.box, paragraph.box) && !paragraph.lines.is_empty()
+            for line in paragraph.lines {
+                assert holds(paragraph.box, line.box) && holds(line.crop_box, line.box)
+                assert holds(bounds, line.crop_box)
+                assert !line.word_boxes.is_empty() && line.blob_count > 0
+                for word in line.word_boxes {
+                    assert holds(line.box, word)
+                }
+                let m = line.metrics
+                assert m.x_height > 0.0f32 && m.ascenders > 0.0f32 && m.descenders > 0.0f32
+                assert (m.x_size - m.x_height - m.ascenders - m.descenders).abs() < 0.01f32
+                let bottom = (line.box.y + line.box.height).to_f32()
+                assert (bottom + m.baseline_intercept.to_f32() - m.baseline_y).abs() <= 0.51f32
+            }
+        }
+    }
+    let lines = all_lines(page)
+    for i in 0..lines.len() {
+        for j in 0..lines.len() {
+            let (crop, other) = (edges_of(lines[i].crop_box), edges_of(lines[j].box))
+            assert i == j || intersects(edges_of(lines[i].box), other) || !intersects(crop, other)
+        }
+    }
+}
+
+/// Ink of the cleaned page that no line covers.
+priv fn uncovered_ink(page: Page) -> u64 {
+    let rest = page.text_binary.clone()
+    for line in all_lines(page) {
+        rest.clear_in_rect(line.box)
+    }
+    rest.count_pixels()
+}
+
+priv fn options_for(psm: Psm, right_to_left: bool) -> Options {
+    Options { right_to_left, ..Options.with_psm(psm) }
+}
+
+// Modes and options
+
+test "modes convert to and from Tesseract's numbers" {
+    for n in 0..14u32 {
+        assert Psm.from_u32(n) is .Some(psm) && psm.to_u32() == n
+        assert Psm.from_number(n)?.to_u32() == n
+    }
+    assert Psm.from_u32(14).is_none()
+    let bad = try Psm.from_number(14)
+    assert bad is .Err(.InvalidPsm { value: 14 })
+
+    let osd = [psm.to_u32() for psm in every_mode() if psm.is_osd_enabled()]
+    assert osd == [0u32, 1, 12]
+    let columns = [psm.to_u32() for psm in every_mode() if psm.is_col_find_enabled()]
+    assert columns == [1u32, 2, 3]
+    let blocks = [psm.to_u32() for psm in every_mode() if psm.is_block_find_enabled()]
+    assert blocks == [1u32, 2, 3, 4]
+    let sparse = [psm.to_u32() for psm in every_mode() if psm.is_sparse()]
+    assert sparse == [11u32, 12]
+    let single = [psm.to_u32() for psm in every_mode() if psm.is_single_line()]
+    assert single == [7u32, 8, 9, 10, 13]
+    let whole = [psm.to_u32() for psm in every_mode() if psm.is_full_image()]
+    assert whole == [8u32, 10, 13]
+
+    let options = Options.default()
+    assert options.psm == .Auto && options.dpi == 300 && options.line_padding == 4
+    assert !options.right_to_left && !options.use_sauvola
+    assert options.deskew && options.remove_lines && options.remove_images
+    assert Options.with_psm(.RawLine).psm == .RawLine && Options.with_psm(.RawLine).dpi == 300
+}
+
+priv fn every_mode() -> Vec<Psm> { [Psm.from_u32(n) ?? .RawLine for n in 0..14u32] }
+
+test "bad input is refused" {
+    let empty = tess.img.GrayImage { width: 0, height: 0, pixels: [] }
+    let nothing = try segment(empty, Options.default())
+    assert nothing is .Err(.EmptyImage)
+    let no_color = try segment_rgb(tess.img.RgbImage { width: 0, height: 5, pixels: [] }, Options.default())
+    assert no_color is .Err(.EmptyImage)
+
+    let page = tess.img.GrayImage.filled(50, 40, 255u8)?
+    for dpi in [1u32, 69, 2401] {
+        let refused = try segment(page, Options { dpi, ..Options.default() })
+        assert refused is .Err(.InvalidDpi { dpi: d }) && d == dpi
+    }
+    for dpi in [0u32, 70, 2400] {
+        assert segment(page, Options { dpi, ..Options.default() })?.blocks.is_empty()
+    }
+    let mismatched = try segment_binary(page, blank(50, 41)?, Options.default())
+    assert mismatched is .Err(.Image(.InvalidDimensions { width: 50, height: 41 }))
+}
+
+test "every mode accepts blank, tiny, solid, and speckled images" {
+    let speckled = blank(300, 200)?
+    for i in 0..900u32 {
+        speckled.set_pixel((i * 7919) % 300, (i * 104729) % 200, true)
+    }
+    let pages = [
+        tess.img.GrayImage.filled(400, 300, 255u8)?,
+        tess.img.GrayImage.filled(1, 1, 0u8)?,
+        tess.img.GrayImage.filled(3, 2, 255u8)?,
+        tess.img.GrayImage.filled(2, 90, 0u8)?,
+        tess.img.GrayImage.filled(400, 300, 0u8)?,
+        speckled.to_gray(),
+    ]
+    for psm in every_mode() {
+        for i in 0..pages.len() {
+            let page = segment(pages[i], Options { dpi: 0, ..Options.with_psm(psm) })?
+            assert_consistent(page)
+            assert i > 0 || page.blocks.is_empty()
+        }
+    }
+}
+
+// Cleaning
+
+test "rules are removed without touching letters, dots, or dashes" {
+    let text = blank(1200, 800)?
+    draw_text(mut text, 100, 200, 60, 8, 480)
+    draw_text(mut text, 700, 200, 60, 8, 400)
+    // A tall, thin letter, a dot, a long dash, and an underscore.
+    ink(mut text, 100, 700, 5, 45)
+    ink(mut text, 120, 740, 5, 5)
+    ink(mut text, 200, 725, 60, 4)
+    ink(mut text, 300, 745, 40, 3)
+
+    let ruled = text.clone()
+    ink(mut ruled, 80, 100, 1040, 4)
+    ink(mut ruled, 640, 140, 4, 560)
+    let (cleaned, horizontal, vertical) = find_and_remove_lines(ruled, 300)
+    assert horizontal == [tess.img.Rect { x: 80, y: 100, width: 1040, height: 4 }]
+    assert vertical == [tess.img.Rect { x: 640, y: 140, width: 4, height: 560 }]
+    assert cleaned.words == text.words
+
+    let (untouched, no_rows, no_columns) = find_and_remove_lines(text, 300)
+    assert untouched.words == text.words && no_rows.is_empty() && no_columns.is_empty()
+}
+
+test "table grids and thick bars are rules, underlined words are not" {
+    let grid = blank(1000, 700)?
+    for i in 0..4i32 {
+        ink(mut grid, 100, 100 + i * 150, 750, 3)
+        ink(mut grid, 100 + i * 249, 100, 3, 453)
+    }
+    let (cleaned, horizontal, vertical) = find_and_remove_lines(grid, 300)
+    assert cleaned.is_zero() && horizontal.len() == 4 && vertical.len() == 4
+
+    let bar = blank(1000, 200)?
+    ink(mut bar, 100, 90, 800, 24)
+    let (no_bar, bars, _) = find_and_remove_lines(bar, 300)
+    assert no_bar.is_zero() && bars == [tess.img.Rect { x: 100, y: 90, width: 800, height: 24 }]
+
+    // Shorter than an inch: part of the text.
+    let underlined = blank(1000, 200)?
+    draw_line(mut underlined, 100, 100, 20, [8])
+    ink(mut underlined, 100, 106, 124, 3)
+    let (kept, rows, columns) = find_and_remove_lines(underlined, 300)
+    assert kept.words == underlined.words && rows.is_empty() && columns.is_empty()
+}
+
+/// A picture of dense dots with a solid core, which the halftone finder needs as a seed.
+priv fn draw_photo(mut page: tess.img.BinaryImage, x: i32, y: i32, width: i32, height: i32) {
+    ink(mut page, x, y, width, height)
+    for row in 0..height / 12 {
+        for column in 0..width / 12 {
+            let is_core = (row * 24 - height).abs() < 160 && (column * 24 - width).abs() < 160
+            if (row * 3 + column) % 5 == 0 && !is_core {
+                page.clear_in_rect(tess.img.Rect { x: x + column * 12 + 4, y: y + row * 12 + 4, width: 3, height: 3 })
+            }
+        }
+    }
+}
+
+test "photos are masked while bold headlines stay" {
+    let text = blank(1400, 1400)?
+    // Solid letters 90 pixels tall and 60 wide.
+    for i in 0..9i32 {
+        ink(mut text, 150 + i * 80, 100, 60, 90)
+    }
+    draw_text(mut text, 150, 300, 60, 5, 1000)
+    let with_photo = text.clone()
+    draw_photo(mut with_photo, 300, 700, 600, 500)
+    let (cleaned, photos) = find_and_remove_images(with_photo, 300)
+    assert photos.len() == 1
+    let photo = edges_of(photos[0])
+    assert (photo.left - 300).abs() <= 16 && (photo.top - 700).abs() <= 16
+    assert (photo.right - 900).abs() <= 16 && (photo.bottom - 1200).abs() <= 16
+    assert cleaned.words == text.words
+
+    let (untouched, none) = find_and_remove_images(text, 300)
+    assert untouched.words == text.words && none.is_empty()
+
+    let page = segment(with_photo.to_gray(), Options.default())?
+    assert_consistent(page)
+    assert kinds(page) == [BlockKind.Text, .Image]
+    assert page.blocks[1].paragraphs.is_empty()
+    let clean = prepare_for_osd(with_photo.to_gray(), 0)
+    assert clean.text_binary.words == text.words && clean.binary.words == with_photo.words
+    assert clean.image_regions.len() == 1
+}
+
+test "dark scanner margins are neither text nor pictures" {
+    let page = blank(1200, 1000)?
+    draw_text(mut page, 200, 200, 60, 8, 800)
+    let text = page.clone()
+    ink(mut page, 0, 0, 1200, 30)
+    ink(mut page, 0, 900, 1200, 100)
+    ink(mut page, 1140, 0, 60, 1000)
+    let (cleaned, photos) = find_and_remove_images(page, 300)
+    assert cleaned.words == text.words && photos.is_empty()
+    let found = segment(page.to_gray(), Options.default())?
+    assert found.blocks.len() == 1 && found.line_count() == 8
+}
+
+test "enclosing circles are removed around a word" {
+    let page = blank(400, 400)?
+    for y in 0..400u32 {
+        for x in 0..400u32 {
+            let (dx, dy) = (x.to_i32() - 200, y.to_i32() - 200)
+            let distance = dx * dx + dy * dy
+            if distance < 180 * 180 && distance > 175 * 175 {
+                page.set_pixel(x, y, true)
+            }
+        }
+    }
+    let word = blank(400, 400)?
+    draw_line(mut word, 120, 210, 30, [6])
+    let circled = page.bit_or(word)
+    assert remove_enclosing_circle(circled).words == word.words
+    assert remove_enclosing_circle(word).words == word.words
+    assert remove_enclosing_circle(page).words == page.words
+    let found = segment(circled.to_gray(), Options.with_psm(.CircleWord))?
+    assert_consistent(found)
+    let lines = all_lines(found)
+    assert lines.len() == 1 && lines[0].word_boxes == [lines[0].box]
+    assert word.clip_box_to_foreground(word.bounds()) is .Some(box) && box == lines[0].box
+}
+
+test "both binarizers find the text" {
+    let bin = blank(500, 300)?
+    draw_text(mut bin, 50, 100, 60, 3, 380)
+    let gray = bin.to_gray()
+    assert binarize(gray, false).words == bin.words
+    let adaptive = Options { use_sauvola: true, ..Options.default() }
+    assert segment(gray, adaptive)?.line_count() == 3
+    let rgb = gray.to_rgb()
+    assert segment_rgb(rgb, Options.default())?.line_count() == 3
+    assert segment_binary(gray, bin, Options.default())?.line_count() == 3
+}
+
+// Lines, words, and paragraphs
+
+test "dots and accents belong to the line they sit on" {
+    let page = blank(900, 500)?
+    draw_text(mut page, 100, 150, 110, 3, 640)
+    // Single, double, and triple dots above, dots below, and an accent, on every line.
+    for i in 0..3i32 {
+        let baseline = 150 + i * 110
+        ink(mut page, 130, baseline - 44, 5, 5)
+        ink(mut page, 200, baseline - 44, 5, 5)
+        ink(mut page, 209, baseline - 44, 5, 5)
+        ink(mut page, 300, baseline - 40, 5, 5)
+        ink(mut page, 309, baseline - 40, 5, 5)
+        ink(mut page, 304, baseline - 48, 5, 5)
+        ink(mut page, 400, baseline + 14, 5, 5)
+        ink(mut page, 409, baseline + 14, 5, 5)
+        ink(mut page, 500, baseline - 42, 10, 6)
+    }
+    for psm in [Psm.Auto, .SingleBlock, .SingleColumn, .SparseText] {
+        for right_to_left in [false, true] {
+            let found = segment(page.to_gray(), options_for(psm, right_to_left))?
+            assert_consistent(found)
+            let lines = all_lines(found)
+            assert lines.len() == 3 && uncovered_ink(found) == 0
+            for i in 0..3u64 {
+                let baseline = 150 + i.to_i32() * 110
+                assert lines[i].box.y == baseline - 48
+                assert lines[i].box.y + lines[i].box.height == baseline + 19
+                assert (lines[i].metrics.baseline_y - baseline.to_f32()).abs() <= 1.0f32
+            }
+        }
+    }
+}
+
+test "metrics describe the letters and the crop covers them" {
+    let page = blank(1000, 400)?
+    draw_text(mut page, 100, 150, 100, 2, 800)
+    let found = segment(page.to_gray(), Options.default())?
+    let lines = all_lines(found)
+    assert lines.len() == 2
+    for i in 0..2u64 {
+        let baseline = 150 + i.to_i32() * 100
+        let line = lines[i]
+        let m = line.metrics
+        assert (m.x_height - 20.0f32).abs() < 1.0f32
+        assert (m.ascenders - 12.0f32).abs() < 1.0f32
+        assert (m.descenders - 8.0f32).abs() < 1.0f32
+        assert m.baseline_slope.abs() < 0.001f32
+        assert m.baseline_intercept == -8
+        assert line.direction == .LeftToRight
+        assert line.box.x == 100 && line.box.y == baseline - 32 && line.box.height == 40
+        assert line.crop_box.x == 96 && line.crop_box.width == line.box.width + 8
+        assert line.crop_box.y <= baseline - 35 && line.crop_box.y + line.crop_box.height >= baseline + 11
+    }
+    // More padding than there is room for stops at the page edge and at the other line.
+    let padded = segment(page.to_gray(), Options { line_padding: 500, ..Options.default() })?
+    assert_consistent(padded)
+}
+
+test "words come in reading order" {
+    let page = blank(900, 200)?
+    draw_line(mut page, 100, 100, 20, [4, 7, 2, 5])
+    let forward = all_lines(segment(page.to_gray(), Options.default())?)
+    assert forward.len() == 1 && forward[0].word_boxes.len() == 4
+    let backward = all_lines(segment(page.to_gray(), options_for(.Auto, true))?)
+    assert backward.len() == 1 && backward[0].direction == .RightToLeft
+    let turned = backward[0].word_boxes.clone()
+    turned.reverse()
+    assert turned == forward[0].word_boxes
+    for i in 1..4u64 {
+        assert forward[0].word_boxes[i].x > forward[0].word_boxes[i - 1].x
+    }
+}
+
+test "paragraphs break at gaps, headings, indents, and short lines" {
+    let page = blank(1100, 1500)?
+    // A heading in type twice as large, then two paragraphs apart from each other.
+    draw_line(mut page, 100, 120, 40, [6, 5])
+    draw_text(mut page, 100, 260, 50, 4, 850)
+    draw_text(mut page, 100, 500, 50, 3, 850)
+    let found = segment(page.to_gray(), Options.with_psm(.SingleBlock))?
+    assert_consistent(found)
+    assert found.blocks.len() == 1
+    assert paragraph_sizes(found.blocks[0]) == [1u64, 4, 3]
+    assert found.blocks[0].paragraphs[0].is_ltr
+
+    // Even pitch: one paragraph starts with an indent, one follows a short line.
+    let even = blank(1100, 900)?
+    let full = [6i32, 7, 5, 8, 6, 7, 5]
+    draw_line(mut even, 100, 100, 20, full)
+    draw_line(mut even, 100, 150, 20, full)
+    draw_line(mut even, 160, 200, 20, [6, 7, 5, 8, 6, 7])
+    draw_line(mut even, 100, 250, 20, full)
+    draw_line(mut even, 100, 300, 20, [6, 5])
+    draw_line(mut even, 100, 350, 20, full)
+    draw_line(mut even, 100, 400, 20, full)
+    let split = segment(even.to_gray(), Options.default())?
+    assert split.blocks.len() == 1
+    assert paragraph_sizes(split.blocks[0]) == [2u64, 3, 2]
+}
+
+test "large and small lines next to each other stay whole" {
+    let page = blank(1200, 700)?
+    draw_line(mut page, 100, 200, 60, [5, 6, 4])
+    draw_line(mut page, 100, 290, 20, [6, 7, 5, 8, 6])
+    draw_line(mut page, 100, 340, 20, [7, 5, 8, 6, 4])
+    draw_line(mut page, 100, 460, 60, [4, 7, 3])
+    let found = segment(page.to_gray(), Options.with_psm(.SingleBlock))?
+    assert_consistent(found)
+    assert found.line_count() == 4 && uncovered_ink(found) == 0
+}
+
+test "low letters between tall ones do not start a line of their own" {
+    // Like Arabic: some letters stand on the baseline, others hang around it.
+    let page = blank(1000, 400)?
+    for i in 0..2i32 {
+        let baseline = 120 + i * 120
+        for k in 0..16i32 {
+            if k % 4 < 2 {
+                ink(mut page, 100 + k * 45, baseline - 48, 8, 48)
+            } else {
+                ink(mut page, 100 + k * 45, baseline - 14, 34, 34)
+            }
+        }
+    }
+    for psm in [Psm.Auto, .SingleBlock, .SparseText] {
+        let found = segment(page.to_gray(), options_for(psm, true))?
+        assert_consistent(found)
+        assert found.line_count() == 2 && uncovered_ink(found) == 0
+    }
+}
+
+test "specks do not disturb the lines" {
+    let page = blank(1100, 800)?
+    draw_text(mut page, 100, 150, 60, 9, 850)
+    for i in 0..1500u32 {
+        page.set_pixel((i * 7919) % 1100, (i * 104729 / 7) % 800, true)
+    }
+    for psm in [Psm.Auto, .SingleBlock, .SparseText] {
+        let found = segment(page.to_gray(), Options.with_psm(psm))?
+        assert_consistent(found)
+        assert found.line_count() == 9
+    }
+}
+
+test "table cells are lines of their own between the rules" {
+    let page = blank(1600, 900)?
+    for row in 0..6i32 {
+        for column in 0..4i32 {
+            draw_line(mut page, 130 + column * 350, 230 + row * 100, 20, [5])
+        }
+    }
+    for i in 0..7i32 {
+        ink(mut page, 100, 170 + i * 100, 1400, 3)
+    }
+    for i in 0..5i32 {
+        ink(mut page, 100 + i * 350, 170, 3, 603)
+    }
+    let found = segment(page.to_gray(), Options.default())?
+    assert_consistent(found)
+    assert found.line_count() == 24 && word_count(found) == 24 && uncovered_ink(found) == 0
+    let rules = [kind for kind in kinds(found) if kind == .HorizontalLine || kind == .VerticalLine]
+    assert rules.len() == 12
+}
+
+test "skewed pages are leveled and boxes map back" {
+    let level = blank(1200, 1000)?
+    draw_text(mut level, 150, 200, 60, 11, 900)
+    for tilt in [3.0f32, -2.5f32] {
+        let skewed = tess.img.rotate_gray(level.to_gray(), tilt, 255u8)
+        for psm in [Psm.Auto, .SingleBlock] {
+            let page = segment(skewed, Options.with_psm(psm))?
+            assert_consistent(page)
+            assert (page.skew_angle_deg + tilt).abs() <= 0.25f32
+            assert page.deskew_info() == DeskewInfo { quarter_turns: 0, skew_angle_deg: page.skew_angle_deg }
+            let lines = all_lines(page)
+            assert page.blocks.len() == 1 && lines.len() == 11
+            for line in lines {
+                assert line.metrics.baseline_slope.abs() < 0.006f32 && line.box.height <= 50
+            }
+            // The first line's box covers its ink on the input, too.
+            let source = edges_of(page.source_rect(lines[0].box))
+            let first = edges_of(tess.img.Rect { x: 150, y: 168, width: 1, height: 1 })
+            let radians = tilt.to_f64() * 3.141592653589793 / 180.0
+            let (dx, dy) = ((first.left - 600).to_f64(), (first.top - 500).to_f64())
+            let x = 600.0 + dx * radians.cos() - dy * radians.sin()
+            let y = 500.0 + dx * radians.sin() + dy * radians.cos()
+            assert (source.left.to_f64() - x).abs() <= 6.0 || source.left.to_f64() < x
+            assert source.top.to_f64() <= y + 3.0 && source.bottom.to_f64() >= y
+        }
+        let given = tess.img.binarize_otsu(skewed)
+        let from_binary = segment_binary(skewed, given, Options.default())?
+        assert from_binary.line_count() == 11
+        let left_alone = segment(skewed, Options { deskew: false, ..Options.with_psm(.SingleBlock) })?
+        assert left_alone.skew_angle_deg == 0.0f32
+        assert left_alone.deskewed_gray.pixels == skewed.pixels
+    }
+}
+
+// Columns and reading order
+
+/// A banner, a rule, and two columns of ten lines.
+priv fn two_column_page() -> tess.img.BinaryImage fails { tess.img.Error } {
+    let page = blank(1400, 1000)?
+    draw_line(mut page, 300, 110, 36, [6, 7, 5, 4])
+    ink(mut page, 100, 160, 1200, 4)
+    draw_text(mut page, 100, 260, 60, 10, 540)
+    draw_text(mut page, 740, 260, 60, 10, 540)
+    page
+}
+
+test "a banner comes first, then the columns in reading order" {
+    let page = two_column_page()?.to_gray()
+    let forward = segment(page, Options.default())?
+    assert_consistent(forward)
+    assert kinds(forward) == [BlockKind.Text, .HorizontalLine, .Text, .Text]
+    assert [block.line_count() for block in forward.blocks] == [1u64, 0, 10, 10]
+    assert forward.blocks[1].box == tess.img.Rect { x: 100, y: 160, width: 1200, height: 4 }
+    assert forward.blocks[2].box.x == 100 && forward.blocks[3].box.x == 740
+    assert uncovered_ink(forward) == 0
+
+    let backward = segment(page, options_for(.Auto, true))?
+    assert kinds(backward) == [BlockKind.Text, .HorizontalLine, .Text, .Text]
+    assert backward.blocks[2].box.x == 740 && backward.blocks[3].box.x == 100
+    assert !backward.blocks[2].paragraphs[0].is_ltr
+
+    // One column at most: each line runs across the gutter.
+    for psm in [Psm.SingleColumn, .SingleBlock] {
+        assert segment(page, Options.with_psm(psm))?.line_count() == 11
+    }
+}
+
+test "a banner without a rule and a footer stay out of the columns" {
+    let page = blank(1700, 1200)?
+    draw_line(mut page, 150, 110, 20, [9, 8, 9, 8, 9, 8, 9, 8, 7])
+    draw_text(mut page, 100, 230, 50, 14, 430)
+    draw_text(mut page, 620, 230, 50, 14, 430)
+    draw_text(mut page, 1140, 230, 50, 14, 430)
+    draw_line(mut page, 150, 1000, 20, [8, 9, 8, 9, 8, 9, 8, 9, 7])
+    let found = segment(page.to_gray(), Options.default())?
+    assert_consistent(found)
+    assert [block.line_count() for block in found.blocks] == [1u64, 14, 14, 14, 1]
+    assert found.blocks[1].box.x == 100 && found.blocks[2].box.x == 620 && found.blocks[3].box.x == 1140
+}
+
+test "a vertical rule separates narrow columns" {
+    let page = blank(1200, 800)?
+    draw_text(mut page, 100, 150, 60, 9, 470)
+    draw_text(mut page, 610, 150, 60, 9, 470)
+    ink(mut page, 588, 100, 4, 580)
+    let found = segment(page.to_gray(), Options.default())?
+    assert_consistent(found)
+    let texts = [block.line_count() for block in found.blocks if block.kind == .Text]
+    assert texts == [9u64, 9]
+    assert (kinds(found)).contains(.VerticalLine)
+}
+
+test "word spaces that line up do not make columns" {
+    // Every line has the same words, so all spaces form rivers.
+    let page = blank(1200, 900)?
+    for i in 0..10i32 {
+        draw_line(mut page, 100, 150 + i * 60, 20, [6, 7, 5, 8, 6, 7, 5, 4])
+    }
+    let found = segment(page.to_gray(), Options.default())?
+    assert found.blocks.len() == 1 && found.line_count() == 10 && word_count(found) == 80
+}
+
+test "sparse text is found wherever it is" {
+    let page = blank(1500, 1200)?
+    draw_line(mut page, 100, 150, 24, [7, 5])
+    draw_line(mut page, 900, 210, 24, [6])
+    draw_line(mut page, 300, 500, 24, [2])
+    draw_line(mut page, 1000, 700, 24, [5, 6])
+    draw_line(mut page, 150, 1000, 24, [8, 4])
+    for psm in [Psm.SparseText, .SparseTextOsd] {
+        let found = segment(page.to_gray(), Options.with_psm(psm))?
+        assert_consistent(found)
+        assert found.blocks.len() == 5 && found.line_count() == 5 && uncovered_ink(found) == 0
+    }
+}
+
+// Modes
+
+test "single-line modes return one line" {
+    let page = blank(700, 120)?
+    draw_line(mut page, 60, 80, 24, [5, 6, 4])
+    let bounds = page.bounds()
+    let .Some(tight) = page.clip_box_to_foreground(bounds) else {
+        std.test.fail_msg("the line is blank")
+        return
+    }
+    for psm in [Psm.SingleWord, .SingleChar, .RawLine] {
+        let found = segment(page.to_gray(), Options.with_psm(psm))?
+        assert_consistent(found)
+        let lines = all_lines(found)
+        assert lines.len() == 1 && lines[0].crop_box == bounds && lines[0].box == bounds
+        assert lines[0].word_boxes == [bounds]
+    }
+    let line = all_lines(segment(page.to_gray(), Options.with_psm(.SingleLine))?)
+    assert line.len() == 1 && line[0].box == tight && line[0].word_boxes.len() == 3
+    assert holds(line[0].crop_box, tight) && line[0].crop_box != bounds
+}
+
+test "orientation mode only cleans the page" {
+    let page = two_column_page()?
+    let found = segment(page.to_gray(), Options.with_psm(.OsdOnly))?
+    assert found.blocks.is_empty() && found.skew_angle_deg == 0.0f32
+    let text = page.clone()
+    text.clear_in_rect(tess.img.Rect { x: 100, y: 160, width: 1200, height: 4 })
+    assert found.text_binary.words == text.words
+}
+
+test "vertical text is turned into lines" {
+    // Two vertical lines are two horizontal ones after a turn to the left, the right one first.
+    let upright = blank(800, 400)?
+    draw_line(mut upright, 60, 120, 24, [6, 7, 5])
+    draw_line(mut upright, 60, 220, 24, [5, 4])
+    let page = upright.rotated_orth(1)
+    let found = segment(page.to_gray(), Options.with_psm(.SingleBlockVertText))?
+    assert_consistent(found)
+    assert found.width == 800 && found.height == 400 && found.quarter_turns == 3
+    assert found.blocks.len() == 1 && found.blocks[0].is_vertical
+    let lines = all_lines(found)
+    assert lines.len() == 2 && lines[0].direction == .Vertical
+    assert lines[0].word_boxes.len() == 3 && lines[1].word_boxes.len() == 2
+    for line in lines {
+        let source = found.source_rect(line.box)
+        assert source.width == line.box.height && source.height == line.box.width
+        assert page.clip_box_to_foreground(source) is .Some(box) && box == source
+    }
+}
+
+test "resolution is estimated from the letters" {
+    let page = blank(900, 500)?
+    draw_text(mut page, 100, 150, 60, 5, 700)
+    let found = segment(page.to_gray(), Options { dpi: 0, ..Options.default() })?
+    assert found.dpi >= 220 && found.dpi <= 420 && found.line_count() == 5
+    assert segment(page.to_gray(), Options.default())?.dpi == 300
+}
+
+// Real pages: the generated and scanned corpus, where it is available
+
+priv const PAGES: str = "/home/zakaria/dev/personal/tesseract-blood/testdata/generated/pages"
+
+/// Loads a corpus page, or `.None` on machines without the corpus.
+priv fn load(name: str) -> Option<tess.img.GrayImage>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, tess.img.Error }
+{
+    let path = "$PAGES/$name.png"
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    .Some(tess.img.GrayImage.decode(std.sys.Fs.read(path)?)?)
+}
+
+/// Checks the box of a line to within a few pixels.
+priv fn assert_near(line: TextLine, x: i32, y: i32, width: i32, height: i32) {
+    let box = line.box
+    assert (box.x - x).abs() <= 3 && (box.y - y).abs() <= 3
+    assert (box.width - width).abs() <= 6 && (box.height - height).abs() <= 6
+}
+
+test "page_en_single_col: a heading and three paragraphs in one column" {
+    provide { std.sys.Host } {
+        if load("page_en_single_col")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock] {
+                let page = segment(gray, Options.with_psm(psm))?
+                assert_consistent(page)
+                assert kinds(page) == [BlockKind.Text]
+                assert paragraph_sizes(page.blocks[0]) == [1u64, 4, 4, 4]
+                assert word_count(page) == 120 && uncovered_ink(page) == 0
+                let lines = all_lines(page)
+                assert_near(lines[0], 93, 103, 1367, 62)
+                assert_near(lines[12], 92, 1334, 400, 47)
+                assert page.skew_angle_deg == 0.0f32 && page.deskewed_gray.pixels == gray.pixels
+            }
+        }
+    }
+}
+
+test "page_en_two_col: banner, rule, left column, right column" {
+    provide { std.sys.Host } {
+        if load("page_en_two_col")? is .Some(gray) {
+            let page = segment(gray, Options.default())?
+            assert_consistent(page)
+            assert kinds(page) == [BlockKind.Text, .HorizontalLine, .Text, .Text]
+            assert page.blocks[1].box == tess.img.Rect { x: 90, y: 268, width: 1914, height: 5 }
+            assert paragraph_sizes(page.blocks[0]) == [1u64, 1]
+            assert paragraph_sizes(page.blocks[2]) == [1u64, 6, 4]
+            assert paragraph_sizes(page.blocks[3]) == [1u64, 5, 5]
+            assert word_count(page) == 136 && uncovered_ink(page) == 0
+            // The gutter runs from about 985 to 1105.
+            for line in lines_of(page.blocks[2]) {
+                assert line.crop_box.x + line.crop_box.width <= 1045
+            }
+            for line in lines_of(page.blocks[3]) {
+                assert line.crop_box.x >= 1045
+            }
+            let backward = segment(gray, options_for(.Auto, true))?
+            assert backward.blocks[2].box == page.blocks[3].box
+            assert backward.blocks[3].box == page.blocks[2].box
+        }
+    }
+}
+
+test "page_en_skewed: three degrees are taken out" {
+    provide { std.sys.Host } {
+        if load("page_en_skewed")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock] {
+                let page = segment(gray, Options.with_psm(psm))?
+                assert_consistent(page)
+                assert (page.skew_angle_deg + 3.0f32).abs() <= 0.5f32
+                assert kinds(page) == [BlockKind.Text]
+                assert paragraph_sizes(page.blocks[0]) == [1u64, 3, 4, 3]
+                assert word_count(page) == 96 && uncovered_ink(page) == 0
+                for line in all_lines(page) {
+                    assert line.metrics.baseline_slope.abs() < 0.003f32 && line.box.height <= 60
+                }
+            }
+        }
+    }
+}
+
+test "page_fr_single_col: accents and guillemets stay with their lines" {
+    provide { std.sys.Host } {
+        if load("page_fr_single_col")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock] {
+                let page = segment(gray, Options.with_psm(psm))?
+                assert_consistent(page)
+                assert kinds(page) == [BlockKind.Text]
+                assert paragraph_sizes(page.blocks[0]) == [1u64, 4, 4, 3]
+                assert word_count(page) == 133 && uncovered_ink(page) == 0
+            }
+        }
+    }
+}
+
+test "page_ar_single_col: dots stay with their lines" {
+    provide { std.sys.Host } {
+        if load("page_ar_single_col")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock] {
+                let page = segment(gray, options_for(psm, true))?
+                assert_consistent(page)
+                assert kinds(page) == [BlockKind.Text]
+                assert paragraph_sizes(page.blocks[0]) == [1u64, 4, 3, 3]
+                assert word_count(page) == 99 && uncovered_ink(page) == 0
+                for line in all_lines(page) {
+                    // Every line starts at the right margin; none is just a row of dots.
+                    assert line.box.x + line.box.width >= 1830 && line.box.height >= 45
+                    assert line.direction == .RightToLeft
+                    assert line.word_boxes[0].x + line.word_boxes[0].width == line.box.x + line.box.width
+                }
+            }
+        }
+    }
+}
+
+test "page_osd_ar_0: letters hanging below the baseline stay in their line" {
+    provide { std.sys.Host } {
+        if load("page_osd_ar_0")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock, .SparseText] {
+                let page = segment(gray, options_for(psm, true))?
+                assert_consistent(page)
+                assert page.line_count() == 7 && word_count(page) == 63 && uncovered_ink(page) == 0
+            }
+        }
+    }
+}
+
+test "page_en_sparse: all six scattered lines are found" {
+    provide { std.sys.Host } {
+        if load("page_en_sparse")? is .Some(gray) {
+            let page = segment(gray, Options.with_psm(.SparseText))?
+            assert_consistent(page)
+            assert page.blocks.len() == 6 && page.line_count() == 6
+            assert word_count(page) == 20 && uncovered_ink(page) == 0
+            for i in 1..6u64 {
+                assert page.blocks[i].box.y > page.blocks[i - 1].box.y
+            }
+        }
+    }
+}
+
+test "scan_phototest: all eight lines are found" {
+    provide { std.sys.Host } {
+        if load("scan_phototest")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock] {
+                let page = segment(gray, Options.with_psm(psm))?
+                assert_consistent(page)
+                assert kinds(page) == [BlockKind.Text]
+                assert paragraph_sizes(page.blocks[0]) == [3u64, 5]
+                assert word_count(page) == 60 && uncovered_ink(page) == 0
+            }
+        }
+    }
+}
+
+test "scan_eurotext: all twelve lines are found" {
+    provide { std.sys.Host } {
+        if load("scan_eurotext")? is .Some(gray) {
+            for psm in [Psm.Auto, .SingleBlock] {
+                let page = segment(gray, Options.with_psm(psm))?
+                assert_consistent(page)
+                assert kinds(page) == [BlockKind.Text] && page.line_count() == 12
+                assert word_count(page) == 66 && uncovered_ink(page) == 0
+            }
+        }
+    }
+}
+
+test "scan_unlv_8071_093: four columns, a photo, and a title on a noisy scan" {
+    provide { std.sys.Host } {
+        if load("scan_unlv_8071_093")? is .Some(gray) {
+            let page = segment(gray, Options.default())?
+            assert_consistent(page)
+            let texts: Vec<Block> = []
+            for block in page.blocks {
+                if block.kind == .Text {
+                    texts.push(block.clone())
+                }
+            }
+            assert [block.line_count() for block in texts] == [14u64, 31, 36, 36, 4]
+            for i in 1..4u64 {
+                assert texts[i].box.x > texts[i - 1].box.x + 500 && texts[i].box.width < 700
+            }
+            assert texts[4].box.y > 1800
+            // The photo at the lower left, and nothing of the dark margins.
+            let photos = [edges_of(block.box) for block in page.blocks if block.kind == .Image]
+            assert photos.len() == 1
+            assert photos[0].right < 950 && photos[0].top > 800 && photos[0].bottom < 2300
+            for line in all_lines(page) {
+                assert line.box.height < 160
+            }
+        }
+    }
+}
+
+test "scan_unlv_8071_093: as a single block, lines run across the columns" {
+    provide { std.sys.Host } {
+        if load("scan_unlv_8071_093")? is .Some(gray) {
+            let page = segment(gray, Options.with_psm(.SingleBlock))?
+            assert_consistent(page)
+            assert kinds(page) == [BlockKind.Text] && page.line_count() == 40
+            for line in all_lines(page) {
+                assert line.box.height < 160
+            }
+        }
+    }
+}

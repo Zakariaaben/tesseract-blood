@@ -1,0 +1,72 @@
+namespace tess.layout
+
+/// Pixel box with exclusive right and bottom edges, the form all layout arithmetic uses.
+@derive(Copy, Eq, Show)
+priv struct Edges {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+priv fn edges_of(rect: tess.img.Rect) -> Edges {
+    Edges { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height }
+}
+
+priv fn rect_of(box: Edges) -> tess.img.Rect {
+    tess.img.Rect {
+        x: box.left
+        y: box.top
+        width: std.num.max(box.right - box.left, 0)
+        height: std.num.max(box.bottom - box.top, 0)
+    }
+}
+
+@inline
+priv fn width_of(box: Edges) -> i32 { box.right - box.left }
+
+@inline
+priv fn height_of(box: Edges) -> i32 { box.bottom - box.top }
+
+@inline
+priv fn center_x(box: Edges) -> f32 { (box.left + box.right).to_f32() * 0.5f32 }
+
+@inline
+priv fn center_y(box: Edges) -> f32 { (box.top + box.bottom).to_f32() * 0.5f32 }
+
+/// The smallest box around both.
+@inline
+priv fn joined(a: Edges, b: Edges) -> Edges {
+    Edges {
+        left: std.num.min(a.left, b.left)
+        top: std.num.min(a.top, b.top)
+        right: std.num.max(a.right, b.right)
+        bottom: std.num.max(a.bottom, b.bottom)
+    }
+}
+
+/// Length shared by two spans; negative values measure the gap between them.
+@inline
+priv fn span_overlap(a0: i32, a1: i32, b0: i32, b1: i32) -> i32 {
+    std.num.min(a1, b1) - std.num.max(a0, b0)
+}
+
+/// Shared width of two boxes, or minus the horizontal gap between them.
+@inline
+priv fn overlap_x(a: Edges, b: Edges) -> i32 { span_overlap(a.left, a.right, b.left, b.right) }
+
+/// Shared height of two boxes, or minus the vertical gap between them.
+@inline
+priv fn overlap_y(a: Edges, b: Edges) -> i32 { span_overlap(a.top, a.bottom, b.top, b.bottom) }
+
+@inline
+priv fn intersects(a: Edges, b: Edges) -> bool { overlap_x(a, b) > 0 && overlap_y(a, b) > 0 }
+
+/// Middle value, averaging nothing: the upper one of an even count. 0 for an empty list.
+priv fn median_of(move values: Vec<f32>) -> f32 {
+    if values.is_empty() {
+        return 0.0f32
+    }
+    values.sort()
+    values[values.len() / 2]
+}

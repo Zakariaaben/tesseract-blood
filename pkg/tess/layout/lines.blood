@@ -1,0 +1,352 @@
+namespace tess.layout
+
+/// Letters that the vertical position of a row is judged by, counted from its end.
+priv const TAIL: u64 = 6
+
+/// Widest gap inside a line fragment, as a multiple of its letter height. Column gutters are wider
+/// than this; some gaps of justified text are too, and get closed again within the column.
+priv const FRAGMENT_GAP: f32 = 1.3
+
+/// One text line, or a fragment of one, while it is being put together.
+priv struct Row {
+    /// Letters from left to right.
+    pub letters: Vec<Blob>
+    pub marks: Vec<Blob>
+    /// Box around letters and marks.
+    pub box: Edges
+    /// Median letter height.
+    pub height: f32
+    pub baseline: Baseline
+}
+
+priv fn row_from(move letters: Vec<Blob>) -> Row {
+    let box = letters[0].box
+    for blob in letters {
+        box = joined(box, blob.box)
+    }
+    let height = median_of([height_of(blob.box).to_f32() for blob in letters])
+    let baseline = fit_baseline(letters, height)
+    Row { letters: move letters, marks: [], box, height, baseline }
+}
+
+/// Adds marks without asking whether they belong.
+priv fn add_marks(mut row: Row, move marks: Vec<Blob>) {
+    for mark in marks {
+        row.box = joined(row.box, mark.box)
+    }
+    row.marks.append_move(move marks)
+}
+
+/// State of a row that `chain_letters` is still adding to.
+priv struct OpenRow {
+    pub letters: Vec<Blob>
+    /// Box around the last few letters.
+    pub tail: Edges
+    /// Median height of the last few letters.
+    pub height: f32
+}
+
+priv fn OpenRow.add(mut row: OpenRow, blob: Blob) {
+    row.letters.push(blob)
+    let first = std.num.max(row.letters.len(), TAIL) - TAIL
+    let tail = blob.box
+    let heights: Vec<f32> = []
+    for i in first..row.letters.len() {
+        tail = joined(tail, row.letters[i].box)
+        heights.push(height_of(row.letters[i].box).to_f32())
+    }
+    row.tail = tail
+    row.height = median_of(move heights)
+}
+
+/// Links letters into rows: each one continues the row whose last letters it lies level with.
+///
+/// `letters` must be sorted by left edge. A `max_gap` above 0 ends a row at gaps wider than that
+/// many letter heights. No row crosses one of the vertical `barriers`.
+priv fn chain_letters(letters: [Blob], max_gap: f32, barriers: [Edges]) -> Vec<Row> {
+    let rows: Vec<OpenRow> = []
+    for blob in letters {
+        let height = height_of(blob.box)
+        let best: Option<u64> = .None
+        let best_share = 0.0f32
+        for i in 0..rows.len() {
+            let shared = overlap_y(rows[i].tail, blob.box)
+            if shared <= 0 || shared * 2 < std.num.min(height, height_of(rows[i].tail)) {
+                continue
+            }
+            let last = rows[i].letters[rows[i].letters.len() - 1].box
+            let gap = blob.box.left - rows[i].tail.right
+            if max_gap > 0.0f32 {
+                let scale = std.num.max(rows[i].height, height.to_f32() * 0.5f32)
+                if gap.to_f32() > max_gap * scale {
+                    continue
+                }
+            }
+            if gap > 0 && is_blocked(last, blob.box, barriers) {
+                continue
+            }
+            // Of two rows it touches, a letter belongs to the one it shares more height with; of
+            // two equally good ones, to the nearer.
+            let share = shared.to_f32() / height.to_f32() - gap.to_f32() * 1.0e-5f32
+            if best.is_none() || share > best_share {
+                best = .Some(i)
+                best_share = share
+            }
+        }
+        if best is .Some(at) {
+            rows[at].add(blob)
+        } else {
+            rows.push(OpenRow { letters: [blob], tail: blob.box, height: height.to_f32() })
+        }
+    }
+    let done: Vec<Row> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let OpenRow { letters: own, .. } = move row
+        done.push(row_from(move own))
+    }
+    done
+}
+
+/// Whether a vertical rule stands between two letters.
+priv fn is_blocked(a: Edges, b: Edges, barriers: [Edges]) -> bool {
+    for rule in barriers {
+        let middle = (rule.left + rule.right) / 2
+        if middle >= a.right && middle <= b.left && overlap_y(rule, joined(a, b)) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Joins rows that turned out to be parts of the same line: level with each other and side by side.
+priv fn merge_level_rows(mut rows: Vec<Row>) {
+    let changed = true
+    while changed {
+        changed = false
+        rows.sort_by { a, b => a.box.top.cmp(b.box.top) }
+        for i in 0..rows.len() {
+            for j in i + 1..rows.len() {
+                if are_level(rows[i], rows[j]) {
+                    let other = rows.try_remove(j)
+                    if move other is .Some(part) {
+                        absorb(mut rows[i], move part)
+                        changed = true
+                    }
+                    break
+                }
+            }
+            if changed {
+                break
+            }
+        }
+    }
+}
+
+priv fn are_level(a: Row, b: Row) -> bool {
+    let lower = std.num.min(height_of(a.box), height_of(b.box))
+    let shared = overlap_y(a.box, b.box)
+    if shared * 10 < lower * 3 {
+        return false
+    }
+    let is_level = shared * 5 >= lower * 3
+    let narrower = std.num.min(width_of(a.box), width_of(b.box))
+    if overlap_x(a.box, b.box) * 10 <= narrower {
+        return is_level
+    }
+    // Boxes of tilted lines overlap as well, so compare letters close to each other.
+    if a.letters.len() < b.letters.len() {
+        is_same_band(a.letters, b.letters, is_level)
+    } else {
+        is_same_band(b.letters, a.letters, is_level)
+    }
+}
+
+/// Whether two rows that share columns of the page are one line.
+priv fn is_same_band(few: [Blob], many: [Blob], is_level: bool) -> bool {
+    (is_level && (few.len() <= 2 || is_interleaved(few, many))) || !is_stacked(few, many)
+}
+
+/// Whether more than a quarter of `few` stand above or below letters of `many`, as in separate
+/// lines, instead of between them.
+priv fn is_stacked(few: [Blob], many: [Blob]) -> bool {
+    let stacked: u64 = 0
+    for blob in few {
+        let shares_column = many.any { other =>
+            overlap_x(other.box, blob.box) * 2 > std.num.min(width_of(other.box), width_of(blob.box))
+        }
+        if shares_column {
+            stacked += 1
+        }
+    }
+    stacked * 4 > few.len()
+}
+
+/// Whether most of `few` lie level with the letters of `many` around them.
+priv fn is_interleaved(few: [Blob], many: [Blob]) -> bool {
+    let level: u64 = 0
+    for blob in few {
+        let at = many.len()
+        for i in 0..many.len() {
+            let is_nearer = at == many.len()
+                || overlap_x(many[i].box, blob.box) > overlap_x(many[at].box, blob.box)
+            if is_nearer {
+                at = i
+            }
+        }
+        let band = many[at].box
+        if at > 0 {
+            band = joined(band, many[at - 1].box)
+        }
+        if at + 1 < many.len() {
+            band = joined(band, many[at + 1].box)
+        }
+        if overlap_y(band, blob.box) * 2 >= height_of(blob.box) {
+            level += 1
+        }
+    }
+    level * 3 >= few.len() * 2
+}
+
+/// Adds the letters and marks of `other` to `row`.
+priv fn absorb(mut row: Row, move other: Row) {
+    let Row { letters, marks, .. } = move other
+    row.letters.append_move(move letters)
+    row.letters.sort_by { a, b => a.box.left.cmp(b.box.left) }
+    row.marks.append_move(move marks)
+    refresh(mut row)
+}
+
+/// Recomputes the box and letter height after a change.
+priv fn refresh(mut row: Row) {
+    let box = row.letters[0].box
+    for blob in row.letters {
+        box = joined(box, blob.box)
+    }
+    for blob in row.marks {
+        box = joined(box, blob.box)
+    }
+    row.box = box
+    row.height = median_of([height_of(blob.box).to_f32() for blob in row.letters])
+    row.baseline = fit_baseline(row.letters, row.height)
+}
+
+/// Splits a row at gaps wider than `max_gap` letter heights. Marks level with the row, such as low
+/// letters and dotted leaders, bridge a gap; `marks` must be sorted by left edge.
+priv fn split_at_gaps(move row: Row, max_gap: f32, marks: [Blob]) -> Vec<Row> {
+    let limit = max_gap * row.height
+    let level = [mark.box for mark in marks if overlap_y(mark.box, row.box) * 2 >= height_of(mark.box)]
+    let parts: Vec<Row> = []
+    let current: Vec<Blob> = []
+    let right = row.box.left
+    let Row { letters, .. } = move row
+    for blob in letters {
+        if !current.is_empty() && widest_gap(right, blob.box.left, level).to_f32() > limit {
+            parts.push(row_from(std.mem.take(mut current)))
+        }
+        right = std.num.max(right, blob.box.right)
+        current.push(blob)
+    }
+    if !current.is_empty() {
+        parts.push(row_from(move current))
+    }
+    parts
+}
+
+/// The widest stretch between `from` and `to` without any of the `bridges`, which must be sorted
+/// by left edge.
+priv fn widest_gap(from: i32, to: i32, bridges: [Edges]) -> i32 {
+    let widest = 0
+    let at = from
+    for bridge in bridges {
+        if bridge.right <= from || bridge.left >= to {
+            continue
+        }
+        widest = std.num.max(widest, bridge.left - at)
+        at = std.num.max(at, bridge.right)
+    }
+    std.num.max(widest, to - at)
+}
+
+/// A letter or attached mark that further marks can hold on to.
+@derive(Copy)
+priv struct Anchor {
+    pub box: Edges
+    pub row: u64
+}
+
+/// Gives every mark to the row it belongs to: the one with the nearest letter, preferring rows
+/// that have the mark between their accents and descenders. Returns the marks far from any row.
+priv fn attach_marks(mut rows: Vec<Row>, move marks: Vec<Blob>) -> Vec<Blob> {
+    let anchors: Vec<Anchor> = []
+    for i in 0..rows.len() {
+        for blob in rows[i].letters {
+            anchors.push(Anchor { box: blob.box, row: i })
+        }
+    }
+    let waiting = marks
+    // Marks can hold on to marks, as dotted leaders do, so go on while new ones get attached.
+    let from: u64 = 0
+    while from < anchors.len() && !waiting.is_empty() {
+        let end = anchors.len()
+        let left: Vec<Blob> = []
+        for mark in waiting {
+            let best: Option<u64> = .None
+            let least = 0.0f32
+            for anchor in anchors.view_of()[from..end] {
+                let cost = attachment_cost(mark.box, anchor.box, rows[anchor.row])
+                if cost is .Some(value) && (best.is_none() || value < least) {
+                    best = .Some(anchor.row)
+                    least = value
+                }
+            }
+            if best is .Some(at) {
+                rows[at].marks.push(mark)
+                rows[at].box = joined(rows[at].box, mark.box)
+                anchors.push(Anchor { box: mark.box, row: at })
+            } else {
+                left.push(mark)
+            }
+        }
+        waiting = left
+        from = end
+    }
+    waiting
+}
+
+/// How far a mark is from belonging to `row` by way of the component at `anchor`, in pixels, or
+/// `.None` if it is out of reach.
+priv fn attachment_cost(mark: Edges, anchor: Edges, row: Row) -> Option<f32> {
+    let gap_x = std.num.max(-overlap_x(mark, anchor), 0).to_f32()
+    let gap_y = std.num.max(-overlap_y(mark, anchor), 0).to_f32()
+    if gap_x > 2.5f32 * row.height || gap_y > row.height {
+        return .None
+    }
+    let depth = center_y(mark) - baseline_at(row.baseline, center_x(mark))
+    let outside = std.num.max(std.num.max(-1.9f32 * row.height - depth, depth - 0.3f32 * row.height), 0.0f32)
+    let cost = gap_y + 0.4f32 * gap_x + outside
+    if cost > 2.0f32 * row.height { .None } else { .Some(cost) }
+}
+
+/// Gives a component of two touching lines to the row it shares more height with, cut to that
+/// row's height. Returns whether some row took it.
+priv fn attach_spanner(mut rows: Vec<Row>, spanner: Blob) -> bool {
+    let best: Option<u64> = .None
+    let most = 0
+    for i in 0..rows.len() {
+        let shared = overlap_y(rows[i].box, spanner.box)
+        let gap = -overlap_x(rows[i].box, spanner.box)
+        if shared > most && gap.to_f32() <= 2.0f32 * rows[i].height {
+            best = .Some(i)
+            most = shared
+        }
+    }
+    let .Some(at) = best else { return false }
+    let box = Edges {
+        top: std.num.max(spanner.box.top, rows[at].box.top)
+        bottom: std.num.min(spanner.box.bottom, rows[at].box.bottom)
+        ..spanner.box
+    }
+    rows[at].marks.push(Blob { box, area: spanner.area })
+    rows[at].box = joined(rows[at].box, box)
+    true
+}

@@ -1,0 +1,9 @@
+/// Page layout analysis: turns a page image into blocks, paragraphs, text lines, and word boxes
+/// in reading order for every Tesseract page segmentation mode.
+Package {
+    name: "tess.layout"
+    src: "."
+    caps: []
+    deps: [Dep { name: "tess.img" }]
+    test_caps: [.Fs]
+}

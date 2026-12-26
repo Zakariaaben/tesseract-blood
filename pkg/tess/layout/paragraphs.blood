@@ -1,0 +1,151 @@
+namespace tess.layout
+
+/// Line pitch, relative to the block's usual one, that separates paragraphs.
+priv const PITCH_JUMP: f32 = 1.35
+/// Ratio of letter sizes between a heading and body text.
+priv const SIZE_JUMP: f32 = 1.25
+
+/// Groups the lines of a block, given from top to bottom, into paragraphs.
+///
+/// Wider line gaps and changes of letter size come first. Within the groups that they leave, a
+/// paragraph also starts at an indented line, and after a line that had room for the first word
+/// of the next one.
+priv fn group_paragraphs(move lines: Vec<TextLine>, right_to_left: bool) -> Vec<Paragraph> {
+    let usual = Spacing { pitch: usual_pitch(lines), size: median_of([line.metrics.x_size for line in lines]) }
+    let starts = [i == 0 || follows_jump(lines, i, usual) for i in 0..lines.len()]
+    let from: u64 = 0
+    while from < lines.len() {
+        let to = from + 1
+        while to < lines.len() && !starts[to] {
+            to += 1
+        }
+        // Margins say nothing about fewer lines.
+        if to - from >= 3 {
+            let group = lines.view_of()[from..to]
+            let margins = Margins.of_lines(group, right_to_left)
+            for i in 1..group.len() {
+                starts[from + i] = is_set_off(group, i, margins)
+            }
+        }
+        from = to
+    }
+
+    let paragraphs: Vec<Paragraph> = []
+    let current: Vec<TextLine> = []
+    let at: u64 = 0
+    for line in move lines {
+        if starts[at] && !current.is_empty() {
+            paragraphs.push(paragraph_of(std.mem.take(mut current), right_to_left))
+        }
+        current.push(move line)
+        at += 1
+    }
+    if !current.is_empty() {
+        paragraphs.push(paragraph_of(move current, right_to_left))
+    }
+    paragraphs
+}
+
+priv fn paragraph_of(move lines: Vec<TextLine>, right_to_left: bool) -> Paragraph {
+    let box = edges_of(lines[0].box)
+    for line in lines {
+        box = joined(box, edges_of(line.box))
+    }
+    Paragraph { box: rect_of(box), lines: move lines, is_ltr: !right_to_left }
+}
+
+/// Edges of a block as its lines see them, measured in reading direction: every line starts at or
+/// after 0 and ends at or before `width`.
+@derive(Copy)
+priv struct Margins {
+    pub left: i32
+    pub right: i32
+    pub right_to_left: bool
+}
+
+priv fn Margins.of_lines(lines: [TextLine], right_to_left: bool) -> Margins {
+    let box = edges_of(lines[0].box)
+    for line in lines {
+        box = joined(box, edges_of(line.box))
+    }
+    Margins { left: box.left, right: box.right, right_to_left }
+}
+
+/// Distance of a box from the side where lines start.
+priv fn Margins.indent(margins: Margins, box: Edges) -> i32 {
+    if margins.right_to_left { margins.right - box.right } else { box.left - margins.left }
+}
+
+/// Room between a box and the side where lines end.
+priv fn Margins.room(margins: Margins, box: Edges) -> i32 {
+    if margins.right_to_left { box.left - margins.left } else { margins.right - box.right }
+}
+
+/// Usual line pitch and letter size of a block.
+@derive(Copy)
+priv struct Spacing {
+    pub pitch: f32
+    pub size: f32
+}
+
+/// Baseline at the middle of a line.
+priv fn middle_baseline(line: TextLine) -> f32 {
+    line.metrics.baseline_y + line.metrics.baseline_slope * 0.5f32 * line.box.width.to_f32()
+}
+
+/// Median distance between neighboring baselines; of two middle values the smaller one.
+priv fn usual_pitch(lines: [TextLine]) -> f32 {
+    let pitches: Vec<f32> = []
+    for i in 1..lines.len() {
+        let pitch = middle_baseline(lines[i]) - middle_baseline(lines[i - 1])
+        // Parts of the same line do not count.
+        if pitch > 0.5f32 * lines[i].metrics.x_size {
+            pitches.push(pitch)
+        }
+    }
+    if pitches.is_empty() {
+        return 0.0f32
+    }
+    pitches.sort()
+    pitches[(pitches.len() - 1) / 2]
+}
+
+/// Whether two neighbors are parts of the same line.
+priv fn is_same_line(previous: TextLine, line: TextLine) -> bool {
+    middle_baseline(line) - middle_baseline(previous) <= 0.5f32 * line.metrics.x_size
+}
+
+/// Whether line `i` comes after a wide gap or has letters of another size than the line before.
+priv fn follows_jump(lines: [TextLine], i: u64, usual: Spacing) -> bool {
+    let line = lines[i]
+    let previous = lines[i - 1]
+    if is_same_line(previous, line) {
+        return false
+    }
+    let (size, before) = (line.metrics.x_size, previous.metrics.x_size)
+    // Larger type is set with more space between its lines.
+    let scale = std.num.max(std.num.min(size, before) / usual.size, 1.0f32)
+    let pitch = middle_baseline(line) - middle_baseline(previous)
+    (usual.pitch > 0.0f32 && pitch > PITCH_JUMP * usual.pitch * scale)
+        || std.num.max(size, before) > SIZE_JUMP * std.num.min(size, before)
+}
+
+/// Whether line `i` is indented like a first line, or the line before it ends early.
+priv fn is_set_off(lines: [TextLine], i: u64, margins: Margins) -> bool {
+    let line = lines[i]
+    let previous = lines[i - 1]
+    if is_same_line(previous, line) {
+        return false
+    }
+    let unit = line.metrics.x_height
+    let indent = margins.indent(edges_of(line.box)).to_f32()
+    let indent_before = margins.indent(edges_of(previous.box)).to_f32()
+    let indent_after = if i + 1 < lines.len() { margins.indent(edges_of(lines[i + 1].box)).to_f32() } else { 0.0f32 }
+    let is_first_line = indent - indent_before > 0.8f32 * unit && indent - indent_after > 0.8f32 * unit
+        && indent - indent_before < 8.0f32 * unit
+    if is_first_line {
+        return true
+    }
+    let word = line.word_boxes[0].width.to_f32()
+    margins.room(edges_of(previous.box)).to_f32() > word + 1.2f32 * unit && indent <= indent_before + 0.8f32 * unit
+}

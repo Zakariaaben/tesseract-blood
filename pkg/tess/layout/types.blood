@@ -1,0 +1,281 @@
+namespace tess.layout
+
+/// Tesseract's page segmentation modes, in the order of their numbers (`--psm 0` to `--psm 13`).
+@derive(Copy, Eq, Show)
+pub enum Psm {
+    /// 0: only clean the page for orientation and script detection.
+    OsdOnly
+    /// 1: automatic segmentation, for callers that also detect orientation and script.
+    AutoOsd
+    /// 2: automatic segmentation without recognition.
+    AutoOnly
+    /// 3: fully automatic segmentation, Tesseract's default.
+    Auto
+    /// 4: one column of text of varying sizes.
+    SingleColumn
+    /// 5: one block of vertically set text.
+    SingleBlockVertText
+    /// 6: one uniform block of text.
+    SingleBlock
+    /// 7: one text line.
+    SingleLine
+    /// 8: one word.
+    SingleWord
+    /// 9: one word inside a circle.
+    CircleWord
+    /// 10: one character.
+    SingleChar
+    /// 11: as much text as possible, in no particular order.
+    SparseText
+    /// 12: sparse text, for callers that also detect orientation and script.
+    SparseTextOsd
+    /// 13: one text line taken as is, without any layout analysis.
+    RawLine
+}
+
+/// The mode with Tesseract's number `n`, or `.None` above 13.
+pub fn Psm.from_u32(n: u32) -> Option<Psm> {
+    match n {
+        0 => .Some(.OsdOnly)
+        1 => .Some(.AutoOsd)
+        2 => .Some(.AutoOnly)
+        3 => .Some(.Auto)
+        4 => .Some(.SingleColumn)
+        5 => .Some(.SingleBlockVertText)
+        6 => .Some(.SingleBlock)
+        7 => .Some(.SingleLine)
+        8 => .Some(.SingleWord)
+        9 => .Some(.CircleWord)
+        10 => .Some(.SingleChar)
+        11 => .Some(.SparseText)
+        12 => .Some(.SparseTextOsd)
+        13 => .Some(.RawLine)
+        _ => .None
+    }
+}
+
+/// The mode with Tesseract's number `n`; fails `.InvalidPsm` above 13.
+pub fn Psm.from_number(n: u32) -> Psm fails { Error } {
+    let .Some(psm) = Psm.from_u32(n) else { fail .InvalidPsm { value: n } }
+    psm
+}
+
+/// Tesseract's number for the mode.
+pub fn Psm.to_u32(psm: Psm) -> u32 {
+    match psm {
+        .OsdOnly => 0
+        .AutoOsd => 1
+        .AutoOnly => 2
+        .Auto => 3
+        .SingleColumn => 4
+        .SingleBlockVertText => 5
+        .SingleBlock => 6
+        .SingleLine => 7
+        .SingleWord => 8
+        .CircleWord => 9
+        .SingleChar => 10
+        .SparseText => 11
+        .SparseTextOsd => 12
+        .RawLine => 13
+    }
+}
+
+/// Whether the mode asks for orientation and script detection (`PSM_OSD_ENABLED`).
+pub fn Psm.is_osd_enabled(psm: Psm) -> bool {
+    psm is .OsdOnly | .AutoOsd | .SparseTextOsd
+}
+
+/// Whether the mode splits the page into columns (`PSM_COL_FIND_ENABLED`).
+pub fn Psm.is_col_find_enabled(psm: Psm) -> bool {
+    psm is .AutoOsd | .AutoOnly | .Auto
+}
+
+/// Whether the mode looks for scattered text (`PSM_SPARSE`).
+pub fn Psm.is_sparse(psm: Psm) -> bool {
+    psm is .SparseText | .SparseTextOsd
+}
+
+/// Whether the mode splits the page into blocks at all (`PSM_BLOCK_FIND_ENABLED`).
+pub fn Psm.is_block_find_enabled(psm: Psm) -> bool {
+    psm.is_col_find_enabled() || psm == .SingleColumn
+}
+
+/// Whether the mode treats the whole image as a single text line.
+pub fn Psm.is_single_line(psm: Psm) -> bool {
+    psm is .SingleLine | .SingleWord | .CircleWord | .SingleChar | .RawLine
+}
+
+/// Whether the recognizer gets the whole image instead of a crop around the ink.
+pub fn Psm.is_full_image(psm: Psm) -> bool {
+    psm is .SingleWord | .SingleChar | .RawLine
+}
+
+/// Page segmentation choices.
+@derive(Copy)
+pub struct Options {
+    pub psm: Psm
+    /// Resolution in pixels per inch, 70 to 2400; 0 estimates it from the size of the text.
+    pub dpi: u32
+    /// Orders side-by-side columns and words from right to left.
+    pub right_to_left: bool
+    /// Binarizes with Sauvola's adaptive threshold instead of Otsu's global one.
+    pub use_sauvola: bool
+    /// Levels skewed pages before looking for lines.
+    pub deskew: bool
+    /// Finds rule lines and keeps them out of the text.
+    pub remove_lines: bool
+    /// Finds photos and keeps them out of the text.
+    pub remove_images: bool
+    /// Pixels added on every side of a line crop, Tesseract's `kImagePadding`.
+    pub line_padding: i32
+}
+
+/// Fully automatic segmentation (`--psm 3`) of a left-to-right page at 300 dpi.
+pub fn Options.default() -> Options {
+    Options {
+        psm: .Auto
+        dpi: 300
+        right_to_left: false
+        use_sauvola: false
+        deskew: true
+        remove_lines: true
+        remove_images: true
+        line_padding: 4
+    }
+}
+
+/// The defaults with another segmentation mode.
+pub fn Options.with_psm(psm: Psm) -> Options {
+    Options { psm, ..Options.default() }
+}
+
+/// What a block holds.
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Text
+    HorizontalLine
+    VerticalLine
+    Image
+    Table
+    Equation
+}
+
+/// Writing direction of a line.
+@derive(Copy, Eq, Show)
+pub enum TextDirection {
+    LeftToRight
+    RightToLeft
+    Vertical
+}
+
+/// Baseline and letter heights of a text line, in pixels.
+@derive(Copy, Eq, Show)
+pub struct LineMetrics {
+    /// Baseline slope, `dy / dx` with `y` pointing down.
+    pub baseline_slope: f32
+    /// Baseline `y` at the left edge of the line's box.
+    pub baseline_y: f32
+    /// Baseline at the left edge relative to the bottom of the box, as in hOCR; usually negative.
+    pub baseline_intercept: i32
+    pub x_height: f32
+    /// Ascender height above the x-height.
+    pub ascenders: f32
+    /// Descender depth below the baseline, as a positive number.
+    pub descenders: f32
+    /// Row height: x-height plus ascenders plus descenders.
+    pub x_size: f32
+}
+
+/// One text line. Boxes refer to `Page.deskewed_gray`.
+pub struct TextLine {
+    /// Tight box around all ink of the line, accents and dots included.
+    pub box: tess.img.Rect
+    /// Area to cut from `Page.deskewed_gray` for the recognizer: `box` grown to the full letter
+    /// height and padded, but never into another line's box.
+    pub crop_box: tess.img.Rect
+    pub metrics: LineMetrics
+    /// Word boxes in reading order.
+    pub word_boxes: Vec<tess.img.Rect>
+    pub direction: TextDirection
+    /// Connected components in the line.
+    pub blob_count: u32
+}
+
+/// One paragraph, with its lines from top to bottom.
+pub struct Paragraph {
+    pub box: tess.img.Rect
+    pub lines: Vec<TextLine>
+    pub is_ltr: bool
+}
+
+/// One layout block. Rule lines and images have no paragraphs.
+pub struct Block {
+    pub kind: BlockKind
+    pub box: tess.img.Rect
+    pub paragraphs: Vec<Paragraph>
+    /// Whether the text was set vertically; its boxes then refer to the turned page.
+    pub is_vertical: bool
+}
+
+/// Lines of all paragraphs.
+pub fn Block.line_count(block: Block) -> u64 {
+    let total: u64 = 0
+    for paragraph in block.paragraphs {
+        total += paragraph.lines.len()
+    }
+    total
+}
+
+/// A binarized page with rule lines and photos taken out of its text.
+pub struct CleanResult {
+    /// The page as binarized.
+    pub binary: tess.img.BinaryImage
+    /// Only the text: what `tess.osd` should look at.
+    pub text_binary: tess.img.BinaryImage
+    pub horizontal_lines: Vec<tess.img.Rect>
+    pub vertical_lines: Vec<tess.img.Rect>
+    pub image_regions: Vec<tess.img.Rect>
+}
+
+/// How the input image was turned to level its text.
+///
+/// `quarter_turns` clockwise quarter turns come first, then `skew_angle_deg` degrees clockwise
+/// around the center of the turned image.
+@derive(Copy, Eq, Show)
+pub struct DeskewInfo {
+    pub quarter_turns: u32
+    pub skew_angle_deg: f32
+}
+
+/// The segmented page. All boxes refer to `deskewed_gray`; `Page.source_rect` maps them back.
+pub struct Page {
+    /// Size of `deskewed_gray`.
+    pub width: u32
+    pub height: u32
+    /// The given resolution, or the estimated one.
+    pub dpi: u32
+    /// Clockwise rotation in degrees that leveled the page; 0 if it was left alone.
+    pub skew_angle_deg: f32
+    /// Clockwise quarter turns applied before that: 3 for vertical text, otherwise 0.
+    pub quarter_turns: u32
+    /// The page image that the recognizer should cut `TextLine.crop_box` from.
+    pub deskewed_gray: tess.img.GrayImage
+    /// Its text without rule lines and photos.
+    pub text_binary: tess.img.BinaryImage
+    /// Blocks in reading order.
+    pub blocks: Vec<Block>
+}
+
+/// How the page was turned.
+pub fn Page.deskew_info(page: Page) -> DeskewInfo {
+    DeskewInfo { quarter_turns: page.quarter_turns, skew_angle_deg: page.skew_angle_deg }
+}
+
+/// Text lines of all blocks.
+pub fn Page.line_count(page: Page) -> u64 {
+    let total: u64 = 0
+    for block in page.blocks {
+        total += block.line_count()
+    }
+    total
+}

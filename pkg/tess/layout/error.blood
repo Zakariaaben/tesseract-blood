@@ -1,0 +1,14 @@
+namespace tess.layout
+
+/// Errors returned by page segmentation.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The page image has no pixels.
+    EmptyImage
+    /// No page segmentation mode has this number.
+    InvalidPsm { value: u32 }
+    /// The resolution is neither 0 (estimate it) nor within Tesseract's credible 70 to 2400.
+    InvalidDpi { dpi: u32 }
+    /// An image operation failed.
+    Image(tess.img.Error)
+}

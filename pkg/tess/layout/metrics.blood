@@ -1,0 +1,281 @@
+namespace tess.layout
+
+// Limits of Tesseract's row making (`makerow.cpp`), relative to the x-height.
+/// Heights of capitals and ascenders.
+priv const MIN_ASCENDER_RATIO: f32 = 1.25
+priv const MAX_ASCENDER_RATIO: f32 = 1.8
+/// Depths of descenders.
+priv const MIN_DESCENDER_RATIO: f32 = 0.25
+priv const MAX_DESCENDER_RATIO: f32 = 0.6
+/// Least number of letters of x-height, and of ascenders, as shares of the most common height.
+priv const X_HEIGHT_SHARE: f32 = 0.4
+priv const ASCENDER_SHARE: f32 = 0.08
+/// How far a row's x-height may be from the block's to count as the same.
+priv const X_HEIGHT_MARGIN: f32 = 0.1
+/// Ascenders and descenders of a typical font, `CCStruct`'s fractions over the x-height.
+priv const TYPICAL_RISE: f32 = 0.5
+priv const TYPICAL_DROP: f32 = 0.5
+
+/// Straight baseline `y = slope * x + intercept` in image coordinates.
+@derive(Copy)
+priv struct Baseline {
+    pub slope: f32
+    pub intercept: f32
+}
+
+@inline
+priv fn baseline_at(line: Baseline, x: f32) -> f32 {
+    line.slope * x + line.intercept
+}
+
+/// Letter heights of a row, in pixels.
+@derive(Copy)
+priv struct Heights {
+    pub x_height: f32
+    pub ascenders: f32
+    pub descenders: f32
+}
+
+/// Fits the line that most letters stand on, by least squares over the letters near it.
+priv fn fit_baseline(letters: [Blob], height: f32) -> Baseline {
+    let count = letters.len()
+    // A few letters say where the baseline is, but not how it slopes.
+    let slope = if count >= 6 { typical_slope(letters) } else { 0.0f32 }
+    let tolerance = std.num.max(0.12f32 * height, 1.5f32)
+    let line = Baseline { slope, intercept: common_offset(letters, slope, tolerance) }
+    if count < 6 {
+        return line
+    }
+    for _ in 0..3u32 {
+        let near = [
+            blob for blob in letters
+            if (blob.box.bottom.to_f32() - baseline_at(line, center_x(blob.box))).abs() <= tolerance
+        ]
+        let .Some(better) = least_squares(near, height) else { break }
+        if (better.slope - slope).abs() > 0.02f32 {
+            break
+        }
+        line = better
+    }
+    line
+}
+
+/// Median slope between the bottoms of letters half a row apart.
+priv fn typical_slope(letters: [Blob]) -> f32 {
+    let half = letters.len() / 2
+    let slopes: Vec<f32> = []
+    for i in 0..letters.len() - half {
+        let (a, b) = (letters[i].box, letters[i + half].box)
+        let run = center_x(b) - center_x(a)
+        if run > 0.0f32 {
+            slopes.push((b.bottom - a.bottom).to_f32() / run)
+        }
+    }
+    std.num.clamp(median_of(move slopes), -0.15f32, 0.15f32)
+}
+
+/// The offset of the line with the given slope that the most letters stand on, within
+/// `tolerance`.
+priv fn common_offset(letters: [Blob], slope: f32, tolerance: f32) -> f32 {
+    let offsets = [blob.box.bottom.to_f32() - slope * center_x(blob.box) for blob in letters]
+    offsets.sort()
+    let best_from: u64 = 0
+    let best_to: u64 = 0
+    let to: u64 = 0
+    for from in 0..offsets.len() {
+        while to < offsets.len() && offsets[to] - offsets[from] <= tolerance {
+            to += 1
+        }
+        // On a tie the higher line wins: the lower one is that of the descenders.
+        if to - from > best_to - best_from {
+            best_from = from
+            best_to = to
+        }
+    }
+    let sum = 0.0f32
+    for i in best_from..best_to {
+        sum += offsets[i]
+    }
+    sum / (best_to - best_from).to_f32()
+}
+
+/// Least-squares line through the bottoms of letters, or `.None` for too short a stretch.
+priv fn least_squares(letters: [Blob], height: f32) -> Option<Baseline> {
+    if letters.len() < 4 {
+        return .None
+    }
+    let origin = center_x(letters[0].box)
+    let reach = center_x(letters[letters.len() - 1].box) - origin
+    if reach < 5.0f32 * height {
+        return .None
+    }
+    let (n, sum_x, sum_y, sum_xx, sum_xy) = (letters.len().to_f64(), 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for blob in letters {
+        let x = (center_x(blob.box) - origin).to_f64()
+        let y = blob.box.bottom.to_f64()
+        sum_x += x
+        sum_y += y
+        sum_xx += x * x
+        sum_xy += x * y
+    }
+    let spread = n * sum_xx - sum_x * sum_x
+    if spread <= 0.0 {
+        return .None
+    }
+    let slope = (n * sum_xy - sum_x * sum_y) / spread
+    let intercept = (sum_y - slope * sum_x) / n - slope * origin.to_f64()
+    .Some(Baseline { slope: slope.to_f32(), intercept: intercept.to_f32() })
+}
+
+/// Letter heights of every row of a block. Rows whose own letters leave the x-height open, such as
+/// lines of capitals or digits, follow the other rows (`compute_block_xheight` and
+/// `correct_row_xheight`).
+priv fn measure_heights(rows: [Row]) -> Vec<Heights> {
+    let own = [row_heights(row) for row in rows]
+    let typical = block_heights(own)
+    [corrected(heights, typical) for heights in own]
+}
+
+/// Letter heights of one row by itself; ascenders or descenders it does not show are 0.
+priv fn row_heights(row: Row) -> Heights {
+    let limit = (3.0f32 * row.height).to_u64()
+    let least = (0.25f32 * row.height).to_u64()
+    let tops: Vec<u32> = Vec.filled(limit + 1, 0u32)
+    // Letters that hang in the air, such as quotes, have no x-height.
+    let floating: Vec<u32> = Vec.filled(limit + 1, 0u32)
+    for blob in row.letters {
+        let top = baseline_at(row.baseline, center_x(blob.box)) - blob.box.top.to_f32()
+        let bucket = std.num.max(top + 0.5f32, 0.0f32).to_u64()
+        if bucket >= std.num.max(least, 1) && bucket <= limit {
+            tops[bucket] = tops[bucket] + 1
+            if height_of(blob.box).to_f32() < 0.75f32 * top {
+                floating[bucket] = floating[bucket] + 1
+            }
+        }
+    }
+    let grounded = [tops[i] - floating[i] for i in 0..tops.len()]
+    let most: u32 = 0
+    for i in 1..tops.len() {
+        most = std.num.max(most, near_count(grounded, i))
+    }
+    if most == 0 {
+        return Heights { x_height: row.height, ascenders: 0.0f32, descenders: 0.0f32 }
+    }
+
+    // The most common height that has another, ascender-like height above it.
+    let (x_height, ascenders, best) = (0.0f32, 0.0f32, 0u32)
+    for x in 1..tops.len() {
+        let count = near_count(grounded, x)
+        if count <= best || count.to_f32() < X_HEIGHT_SHARE * most.to_f32() {
+            continue
+        }
+        let center = near_mean(grounded, x)
+        let (tall, tall_count) = (0u64, 0u32)
+        for asc in x + 1..tops.len() {
+            let ratio = asc.to_f32() / center
+            if ratio > MIN_ASCENDER_RATIO && ratio < MAX_ASCENDER_RATIO && near_count(tops, asc) > tall_count {
+                tall = asc
+                tall_count = near_count(tops, asc)
+            }
+        }
+        if tall_count.to_f32() >= std.num.max(ASCENDER_SHARE * most.to_f32(), 1.0f32) {
+            x_height = center
+            ascenders = near_mean(tops, tall) - center
+            best = count
+        }
+    }
+    if best == 0 {
+        for x in 1..tops.len() {
+            if near_count(grounded, x) == most {
+                x_height = near_mean(grounded, x)
+                break
+            }
+        }
+    }
+    Heights { x_height, ascenders, descenders: descender_depth(row, x_height) }
+}
+
+/// Letters whose height is within about 3% of `at`.
+priv fn near_count(counts: [u32], at: u64) -> u32 {
+    let slack = at / 32
+    let total: u32 = 0
+    for i in at - slack..std.num.min(at + slack + 1, counts.len()) {
+        total += counts[i]
+    }
+    total
+}
+
+/// Mean height of the letters that `near_count` counts.
+priv fn near_mean(counts: [u32], at: u64) -> f32 {
+    let slack = at / 32
+    let (total, sum) = (0u32, 0.0f32)
+    for i in at - slack..std.num.min(at + slack + 1, counts.len()) {
+        total += counts[i]
+        sum += counts[i].to_f32() * i.to_f32()
+    }
+    if total == 0 { at.to_f32() } else { sum / total.to_f32() }
+}
+
+/// Typical depth of a row's descenders, or 0 if it has none.
+priv fn descender_depth(row: Row, x_height: f32) -> f32 {
+    let depths: Vec<f32> = []
+    for blob in row.letters {
+        let depth = blob.box.bottom.to_f32() - baseline_at(row.baseline, center_x(blob.box))
+        if depth >= MIN_DESCENDER_RATIO * x_height && depth <= MAX_DESCENDER_RATIO * x_height {
+            depths.push(depth)
+        }
+    }
+    median_of(move depths)
+}
+
+/// Letter heights that the rows of a block have in common.
+priv fn block_heights(rows: [Heights]) -> Heights {
+    let with_both = [row for row in rows if row.ascenders > 0.0f32]
+    if !with_both.is_empty() {
+        let x_height = median_of([row.x_height for row in with_both])
+        let drops = [row.descenders for row in with_both if row.descenders > 0.0f32]
+        return Heights {
+            x_height
+            ascenders: median_of([row.ascenders for row in with_both])
+            descenders: if drops.is_empty() { TYPICAL_DROP * x_height } else { median_of(move drops) }
+        }
+    }
+    let with_drops = [row for row in rows if row.descenders > 0.0f32]
+    if !with_drops.is_empty() {
+        let x_height = median_of([row.x_height for row in with_drops])
+        return Heights {
+            x_height
+            ascenders: TYPICAL_RISE * x_height
+            descenders: median_of([row.descenders for row in with_drops])
+        }
+    }
+    // Neither: all capitals or digits.
+    let height = median_of([row.x_height for row in rows])
+    let x_height = height / (1.0f32 + TYPICAL_RISE)
+    Heights { x_height, ascenders: height - x_height, descenders: TYPICAL_DROP * x_height }
+}
+
+/// Completes a row's heights from those of its block.
+priv fn corrected(row: Heights, block: Heights) -> Heights {
+    let rise = block.ascenders / block.x_height
+    let drop = block.descenders / block.x_height
+    if row.ascenders > 0.0f32 {
+        let descenders = if row.descenders > 0.0f32 { row.descenders } else { row.x_height * drop }
+        return Heights { descenders, ..row }
+    }
+    let is_normal = is_same_height(row.x_height, block.x_height)
+    let is_capital = is_same_height(row.x_height, block.x_height + block.ascenders)
+    if is_normal || is_capital {
+        return block
+    }
+    if row.descenders > 0.0f32 {
+        return Heights { ascenders: row.x_height * rise, ..row }
+    }
+    // Capitals of another size.
+    let x_height = row.x_height / (1.0f32 + rise)
+    Heights { x_height, ascenders: row.x_height - x_height, descenders: x_height * drop }
+}
+
+priv fn is_same_height(a: f32, b: f32) -> bool {
+    (a - b).abs() <= X_HEIGHT_MARGIN * b
+}

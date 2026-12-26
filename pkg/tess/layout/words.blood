@@ -1,0 +1,74 @@
+namespace tess.layout
+
+/// Gap between words, in x-heights, for lines too short to tell.
+priv const TYPICAL_WORD_GAP: f32 = 0.45
+/// Narrowest mean gap between words, in x-heights.
+priv const MIN_WORD_GAP: f32 = 0.4
+
+/// Where the limit lies between the mean letter gap (0) and the mean word gap (1). Letter gaps
+/// vary more, for example around a `1`.
+priv const WORD_GAP_POSITION: f32 = 0.6
+
+/// Groups the components of a row into words at the wider of its two kinds of gaps.
+/// Returns the boxes from left to right.
+priv fn find_words(row: Row, x_height: f32) -> Vec<Edges> {
+    let parts = [blob.box for blob in row.letters]
+    for blob in row.marks {
+        parts.push(blob.box)
+    }
+    parts.sort_by { a, b => a.left.cmp(b.left) }
+    let gaps: Vec<f32> = []
+    let right = parts[0].right
+    for part in parts {
+        if part.left > right {
+            gaps.push((part.left - right).to_f32() / x_height)
+        }
+        right = std.num.max(right, part.right)
+    }
+    let limit = word_gap(move gaps) * x_height
+
+    let words: Vec<Edges> = [parts[0]]
+    right = parts[0].right
+    for part in parts {
+        if (part.left - right).to_f32() > limit {
+            words.push(part)
+        } else {
+            let last = words.len() - 1
+            words[last] = joined(words[last], part)
+        }
+        right = std.num.max(right, part.right)
+    }
+    words
+}
+
+/// The gap that best separates the gaps between letters from those between words (Otsu's
+/// criterion). `gaps` are in x-heights.
+priv fn word_gap(move gaps: Vec<f32>) -> f32 {
+    if gaps.len() < 2 {
+        return TYPICAL_WORD_GAP
+    }
+    gaps.sort()
+    // Very wide gaps are all the same: between words.
+    let widths = [std.num.min(gap, 1.0f32) for gap in gaps]
+    let total = 0.0f32
+    for width in widths {
+        total += width
+    }
+    let count = widths.len().to_f32()
+    let (below, best_score, limit) = (0.0f32, 0.0f32, TYPICAL_WORD_GAP)
+    for i in 1..widths.len() {
+        below += widths[i - 1]
+        let narrow = below / i.to_f32()
+        let wide = (total - below) / (count - i.to_f32())
+        let score = i.to_f32() * (count - i.to_f32()) * (wide - narrow) * (wide - narrow)
+        if score > best_score {
+            best_score = score
+            limit = if wide >= 2.0f32 * narrow && wide >= MIN_WORD_GAP {
+                narrow + WORD_GAP_POSITION * (wide - narrow)
+            } else {
+                TYPICAL_WORD_GAP
+            }
+        }
+    }
+    limit
+}
