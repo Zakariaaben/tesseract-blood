@@ -1,0 +1,72 @@
+namespace tess.img
+
+/// Scalar per-pixel reference for `pack_up_to` and `pack_below`.
+priv fn pack_by_pixel(row: [u8], limits: [u8], inclusive: bool) -> Vec<u32> {
+    let wpl = (row.len() + 31) / 32
+    let words: Vec<u32> = Vec.filled(wpl, 0u32)
+    for x in 0..row.len() {
+        let on = if inclusive { row[x] <= limits[x] } else { row[x] < limits[x] }
+        if on {
+            words[x / 32] = words[x / 32] | (0x8000_0000u32 >> (x & 31).to_u32())
+        }
+    }
+    words
+}
+
+test "SIMD pack_up_to and pack_below match the per-pixel reference" {
+    let widths: [u64; 12] = [0, 1, 2, 7, 15, 31, 32, 33, 63, 64, 65, 137]
+    let thresholds: [u8; 6] = [0u8, 1u8, 127u8, 128u8, 254u8, 255u8]
+    for width in widths {
+        let row: Vec<u8> = Vec.with_capacity(width)
+        let limits: Vec<u8> = Vec.with_capacity(width)
+        for x in 0..width {
+            row.push(((x * 37 + 13) & 255).to_u8())
+            limits.push(((x * 53 + 7) & 255).to_u8())
+        }
+        let wpl = (width + 31) / 32
+
+        for highest in thresholds {
+            let got: Vec<u32> = Vec.filled(wpl, 0xFFFF_FFFFu32)
+            pack_up_to(mut got.view_of_mut(), row.view_of(), highest)
+            let flat = Vec.filled(width, highest)
+            let expected = pack_by_pixel(row.view_of(), flat.view_of(), true)
+            assert got == expected
+        }
+
+        let got_below: Vec<u32> = Vec.filled(wpl, 0xFFFF_FFFFu32)
+        pack_below(mut got_below.view_of_mut(), row.view_of(), limits.view_of())
+        let expected_below = pack_by_pixel(row.view_of(), limits.view_of(), false)
+        assert got_below == expected_below
+    }
+}
+
+test "fast float rounding helpers match saturating casts on edge values" {
+    let f32_samples: [f32; 16] = [
+        -100000.9f32, -10.5f32, -1.999f32, -1.0f32, -0.5f32, -0.001f32, -0.0f32, 0.0f32,
+        0.001f32, 0.5f32, 1.0f32, 1.5f32, 2.5f32, 127.5f32, 254.5f32, 4194303.9f32,
+    ]
+    for v in f32_samples {
+        assert whole(v) == v.to_i32()
+    }
+
+    let byte_samples: [f32; 14] = [
+        -100.0f32, -0.5f32, -0.0f32, 0.0f32, 0.499f32, 0.5f32, 1.5f32, 2.5f32,
+        127.5f32, 128.5f32, 254.499f32, 254.5f32, 255.0f32, 999.0f32,
+    ]
+    for v in byte_samples {
+        assert rounded_byte(v) == (v.to_f64() + 0.5).to_u8()
+    }
+    assert rounded_byte(0.0f32 / 0.0f32) == 0u8
+
+    let f64_samples: [f64; 10] = [
+        -3.0e9, -2147483648.0, -12345.9, -0.5, 0.0, 0.5, 12345.9, 2147483647.0, 3.0e9, 0.0 / 0.0,
+    ]
+    for v in f64_samples {
+        assert whole_f64(v) == v.to_i32()
+    }
+
+    let u64_samples: [u64; 6] = [0, 1, 255, 65536, 1_000_000_000, 4_503_599_627_370_495]
+    for n in u64_samples {
+        assert exact_f64(n) == n.to_f64()
+    }
+}
