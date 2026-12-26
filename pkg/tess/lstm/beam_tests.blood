@@ -723,10 +723,16 @@ test "English and French lines are both read well with both languages loaded" {
             // French did better, so it comes first on the next line.
             assert multi.preferred() == 1
             multi.reset()
+            assert multi.preferred() == 0
+            // Clean English dictionary words stay on English (index 0).
+            let english = load_line("$lines/en_07_large.png")?
+            assert multi.recognize_line_decoded(english, full_box(english), options)?.text
+                == "Pack my box with five dozen liquor jugs."
+            assert multi.preferred() == 0
+            // Even on a line where English emits a stray leading quote, eng+fra recovers it cleanly.
             let pangram = load_line("$lines/en_01_pangram.png")?
             assert multi.recognize_line_decoded(pangram, full_box(pangram), options)?.text
-                .ends_with("The quick brown fox jumps over the lazy dog.")
-            assert multi.preferred() == 0
+                == "The quick brown fox jumps over the lazy dog."
         }
     }
 }
