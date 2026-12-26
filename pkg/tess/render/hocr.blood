@@ -1,0 +1,211 @@
+namespace tess.render
+
+/// Running 1-based element numbers of one hOCR page.
+@derive(Copy)
+priv struct HocrIds {
+    priv page: u32
+    priv block: u32 = 1
+    priv paragraph: u32 = 1
+    priv line: u32 = 1
+    priv word: u32 = 1
+}
+
+/// Renders `pages` as one hOCR 1.2 XHTML document, matching `TessHOcrRenderer`.
+///
+/// Right-to-left paragraphs carry `dir='rtl'`, as do right-to-left lines inside left-to-right
+/// paragraphs. Words carry `dir` only where it differs from their surroundings.
+pub fn render_hocr(pages: [Page], options: RenderOptions) -> str {
+    let out = ""
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"\n")
+    out.push("    \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n")
+    out.push("<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\" lang=\"en\">\n <head>\n  <title>")
+    push_escaped(mut out, options.title)
+    out.push("</title>\n")
+    out.push("  <meta http-equiv=\"Content-Type\" content=\"text/html;charset=utf-8\"/>\n")
+    out.push("  <meta name='ocr-system' content='")
+    push_escaped(mut out, options.creator)
+    out.push("' />\n")
+    out.push("  <meta name='ocr-capabilities' content='ocr_page ocr_carea ocr_par ocr_line ocrx_word ocrp_dir ocrp_lang ocrp_wconf")
+    if options.hocr_font_info {
+        out.push(" ocrp_font ocrp_fsize")
+    }
+    out.push("'/>\n </head>\n <body>\n")
+    for page in pages {
+        push_page_hocr(mut out, page, options)
+    }
+    out.push(" </body>\n</html>\n")
+    out
+}
+
+priv fn push_page_hocr(mut out: str, page: Page, options: RenderOptions) {
+    let index = page_index(page)
+    let ids = HocrIds { page: index + 1 }
+    out.push("  <div class='ocr_page' id='page_${ids.page}' title='image \"")
+    push_escaped(mut out, if page.image_name.is_empty() { "unknown" } else { page.image_name })
+    out.push("\"; bbox 0 0 ${page.width} ${page.height}; ppageno $index; scan_res ${page.y_dpi} ${page.y_dpi}'>\n")
+    for block in page.blocks {
+        match block.kind {
+            .Image => push_picture_hocr(mut out, "ocr_photo", mut ids, block)
+            .HorizontalLine | .VerticalLine => push_picture_hocr(mut out, "ocr_separator", mut ids, block)
+            .Text | .Table | .Equation => push_block_hocr(mut out, page, block, options, mut ids)
+        }
+    }
+    out.push("  </div>\n")
+}
+
+/// Picture or rule line. Tesseract reports the box of its first placeholder line, not of the block.
+priv fn push_picture_hocr(mut out: str, class: str, mut ids: HocrIds, block: Block) {
+    out.push("   <div class='$class' id='block_${ids.page}_${ids.block}' title=\"")
+    let has_line = !block.paragraphs.is_empty() && !block.paragraphs[0].lines.is_empty()
+    push_bbox(mut out, if has_line { block.paragraphs[0].lines[0].box } else { block.box })
+    out.push("\"></div>\n")
+    ids.block += 1
+}
+
+priv fn push_block_hocr(mut out: str, page: Page, block: Block, options: RenderOptions, mut ids: HocrIds) {
+    if !block_has_words(block) {
+        return
+    }
+    out.push("   <div class='ocr_carea' id='block_${ids.page}_${ids.block}' title=\"")
+    push_bbox(mut out, block.box)
+    out.push("\">")
+    for paragraph in block.paragraphs {
+        if !paragraph_has_words(paragraph) {
+            continue
+        }
+        out.push("\n    <p class='ocr_par'")
+        if !paragraph.is_ltr {
+            out.push(" dir='rtl'")
+        }
+        out.push(" id='par_${ids.page}_${ids.paragraph}'")
+        if !page.lang.is_empty() {
+            out.push(" lang='")
+            push_escaped(mut out, page.lang)
+            out.push("'")
+        }
+        out.push(" title=\"")
+        push_bbox(mut out, paragraph.box)
+        out.push("\">")
+        for line in paragraph.lines {
+            push_line_hocr(mut out, line, paragraph.is_ltr, options, mut ids)
+        }
+        out.push("\n    </p>\n")
+        ids.paragraph += 1
+    }
+    out.push("   </div>\n")
+    ids.block += 1
+}
+
+priv fn push_line_hocr(mut out: str, line: Line, paragraph_is_ltr: bool, options: RenderOptions, mut ids: HocrIds) {
+    if line.words.is_empty() {
+        return
+    }
+    out.push("\n     <span class='ocr_line'")
+    let opposes_paragraph = paragraph_is_ltr && line.direction == .RightToLeft
+    if opposes_paragraph {
+        out.push(" dir='rtl'")
+    }
+    out.push(" id='line_${ids.page}_${ids.line}' title=\"")
+    push_bbox(mut out, line.box)
+    // The baseline of a vertical line has no slope to report.
+    if line.direction != .Vertical && line.box.width() > 0 {
+        out.push("; baseline ")
+        push_general(mut out, round_to_thousandths(line.baseline_slope.to_f64()))
+        out.push(" ${line.baseline_intercept}")
+    }
+    out.push("; x_size ")
+    push_general(mut out, line.x_size.to_f64())
+    out.push("; x_descenders ")
+    push_general(mut out, line.descenders.to_f64())
+    out.push("; x_ascenders ")
+    push_general(mut out, line.ascenders.to_f64())
+    out.push("\">")
+    let flow = line_flow(line, paragraph_is_ltr)
+    let context: Strong = if paragraph_is_ltr && !opposes_paragraph { .LeftToRight } else { .RightToLeft }
+    for i in 0..line.words.len() {
+        push_word_hocr(mut out, line.words[i], flow.words[i], context, options, mut ids)
+    }
+    out.push("\n     </span>")
+    ids.line += 1
+}
+
+priv fn push_word_hocr(
+    mut out: str,
+    word: Word,
+    flow: WordFlow,
+    context: Strong,
+    options: RenderOptions,
+    mut ids: HocrIds,
+) {
+    out.push("\n      <span class='ocrx_word' id='word_${ids.page}_${ids.word}' title='")
+    push_bbox(mut out, word.box)
+    out.push("; x_wconf ${whole_percent(word.confidence)}")
+    if options.hocr_font_info {
+        if !word.font_name.is_empty() {
+            out.push("; x_font ")
+            push_escaped(mut out, word.font_name)
+        }
+        out.push("; x_fsize ${word.font_size}")
+    }
+    out.push("'")
+    let direction = strong_direction(word)
+    if direction != context {
+        match direction {
+            .LeftToRight => out.push(" dir='ltr'")
+            .RightToLeft => out.push(" dir='rtl'")
+            .Neutral | .Mixed => ()
+        }
+    }
+    out.push(">")
+    if word.is_bold {
+        out.push("<strong>")
+    }
+    if word.is_italic {
+        out.push("<em>")
+    }
+    let has_boxes = options.hocr_char_boxes && !word.symbols.is_empty()
+    if has_boxes {
+        push_symbols_hocr(mut out, word.symbols, flow)
+    } else {
+        push_prefix_mark(mut out, flow)
+        push_escaped(mut out, word.text)
+        push_suffix_mark(mut out, flow)
+    }
+    if word.is_italic {
+        out.push("</em>")
+    }
+    if word.is_bold {
+        out.push("</strong>")
+    }
+    if options.hocr_char_boxes {
+        out.push("\n      ")
+    }
+    out.push("</span>")
+    ids.word += 1
+}
+
+/// One `ocrx_cinfo` box per symbol, with the word's directional marks inside the outer ones.
+priv fn push_symbols_hocr(mut out: str, symbols: [Symbol], flow: WordFlow) {
+    for i in 0..symbols.len() {
+        if symbols[i].text.is_empty() {
+            continue
+        }
+        let box = symbols[i].box
+        out.push("\n       <span class='ocrx_cinfo' title='x_bboxes ${box.left} ${box.top} ${box.right} ${box.bottom}; x_conf ")
+        push_general(mut out, symbols[i].confidence.to_f64())
+        out.push("'>")
+        if i == 0 {
+            push_prefix_mark(mut out, flow)
+        }
+        push_escaped(mut out, symbols[i].text)
+        if i + 1 == symbols.len() {
+            push_suffix_mark(mut out, flow)
+        }
+        out.push("</span>")
+    }
+}
+
+priv fn push_bbox(mut out: str, box: BBox) {
+    out.push("bbox ${box.left} ${box.top} ${box.right} ${box.bottom}")
+}

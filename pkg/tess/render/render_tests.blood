@@ -1,0 +1,597 @@
+namespace tess.render
+
+/// A PDF taken apart by its cross-reference table.
+priv struct PdfFile {
+    priv bytes: Vec<u8>
+    /// Offset of each object by number; entry 0 is unused.
+    priv offsets: Vec<u64>
+}
+
+/// Parses a PDF through `startxref`, asserting that its header, cross-reference table, and trailer
+/// agree with the bytes they describe.
+priv fn parse_pdf(move bytes: Vec<u8>) -> PdfFile fails { std.Malformed, std.Overflow } {
+    let n = bytes.len()
+    assert std.bytes.starts_with(bytes, "%PDF-1.5\n%")
+    // The second line needs four high bytes to mark the file as binary.
+    for i in 10..14u64 {
+        assert bytes[i] >= 128
+    }
+    assert std.bytes.ends_with(bytes, "\n%%EOF\n")
+    let .Some(marker) = std.bytes.rfind(bytes, "startxref\n") else {
+        assert false
+        fail std.Malformed { at: 0 }
+    }
+    let at = marker + 10
+    let start = std.bytes.parse_u64(bytes, 10, mut at)?
+    assert std.bytes.starts_with(bytes[start..n], "xref\n0 ")
+    at = start + 7
+    let count = std.bytes.parse_u64(bytes, 10, mut at)?
+    at += 1
+    assert std.bytes.starts_with(bytes[at..n], "0000000000 65535 f \n")
+    let offsets: Vec<u64> = [0]
+    for id in 1..count {
+        // Entries are exactly 20 bytes long.
+        let entry = at + 20 * id
+        let digits = entry
+        let offset = std.bytes.parse_u64(bytes, 10, mut digits)?
+        assert digits == entry + 10
+        assert std.bytes.starts_with(bytes[digits..n], " 00000 n \n")
+        assert std.bytes.starts_with(bytes[offset..n], "$id 0 obj\n")
+        assert offset > offsets[id - 1]
+        offsets.push(offset)
+    }
+    let trailer = std.text.from_utf8_lossy(bytes[at + 20 * count..n])
+    assert trailer.starts_with("trailer\n<<\n  /Size $count\n  /Root 1 0 R\n  /Info ${count - 1} 0 R\n>>\n")
+    PdfFile { bytes, offsets }
+}
+
+priv fn PdfFile.object_count(file: PdfFile) -> u64 { file.offsets.len() - 1 }
+
+/// Dictionary of an object, as text.
+priv fn PdfFile.dictionary(file: PdfFile, id: u64) -> str {
+    let n = file.bytes.len()
+    let end = std.num.min(
+        std.bytes.find(file.bytes, file.offsets[id], n, "\nendobj\n"),
+        std.bytes.find(file.bytes, file.offsets[id], n, "\nstream\n"),
+    )
+    std.text.from_utf8_lossy(file.bytes.view_of()[file.offsets[id]..end])
+}
+
+/// Raw stream data of an object, asserting that `/Length` is exact.
+priv fn PdfFile.stream_data(file: PdfFile, id: u64) -> [u8] fails { std.Malformed, std.Overflow } {
+    let n = file.bytes.len()
+    let start = std.bytes.find(file.bytes, file.offsets[id], n, "\nstream\n") + 8
+    let key = std.bytes.find(file.bytes, file.offsets[id], start, "/Length ")
+    assert key < start
+    let at = key + 8
+    let length = std.bytes.parse_u64(file.bytes, 10, mut at)?
+    assert std.bytes.starts_with(file.bytes[start + length..n], "\nendstream\nendobj\n")
+    file.bytes.view_of()[start..start + length]
+}
+
+priv fn PdfFile.inflated_bytes(file: PdfFile, id: u64) -> Vec<u8> fails {
+    std.Malformed, std.Overflow, std.compress.deflate.Error
+} {
+    assert file.dictionary(id).contains("/Filter /FlateDecode")
+    std.compress.deflate.inflate_zlib(file.stream_data(id)?, std.compress.deflate.Options.default())?
+}
+
+/// Decompressed text stream of an object.
+priv fn inflated_text(file: PdfFile, id: u64) -> str fails {
+    std.Malformed, std.Overflow, std.compress.deflate.Error
+} {
+    std.text.from_utf8(file.inflated_bytes(id)?)?
+}
+
+/// Checks that `document` is well-formed XML as far as these renderers can get it wrong: tags nest,
+/// attributes are quoted, and no special character is left bare.
+priv fn assert_well_formed(document: str) {
+    let open: Vec<str> = []
+    let at: u64 = 0
+    while at < document.len() {
+        let byte = document.byte(at)
+        assert byte >= 0x20 || byte == '\n' || byte == '\t'
+        if byte == '&' {
+            let end = std.text.find_byte_in(document, at, document.len(), ';')
+            let entity = document[at + 1..end]
+            assert entity == "amp" || entity == "lt" || entity == "gt" || entity == "quot" || entity == "#39"
+            at = end + 1
+            continue
+        }
+        assert byte != '>'
+        if byte != '<' {
+            at += 1
+            continue
+        }
+        // Find the end of the tag, skipping over quoted attribute values.
+        let end = at + 1
+        let quote: u8 = 0
+        while quote != 0 || document.byte(end) != '>' {
+            let inner = document.byte(end)
+            assert inner != '<'
+            if quote == 0 && (inner == '"' || inner == '\'') {
+                quote = inner
+            } else if inner == quote {
+                quote = 0
+            }
+            end += 1
+        }
+        let tag = document[at + 1..end]
+        if tag.starts_with("/") {
+            assert !open.is_empty()
+            let expected = open[open.len() - 1].clone()
+            assert std.text.trim(tag[1..]) == expected
+            open.truncate(open.len() - 1)
+        } else if !tag.starts_with("?") && !tag.starts_with("!") && !tag.ends_with("/") {
+            let (_, name_end) = std.text.next_word(tag, 0)
+            open.push(tag[..name_end].clone())
+        }
+        at = end + 1
+    }
+    assert open.is_empty()
+}
+
+/// Word without symbols, 10 pixels high, for tests that only care about text and position.
+priv fn plain(text: str, direction: TextDirection, left: i32, right: i32) -> Word {
+    Word { text: text.clone(), box: box_of([left, 20, right, 30]), confidence: 90.0f32, symbols: [], direction }
+}
+
+/// Word with one symbol per character, each 10 pixels wide, laid out right to left.
+priv fn arabic_word(text: str, right: i32) -> Word {
+    let symbols: Vec<Symbol> = []
+    let edge = right
+    for c in text.chars() {
+        symbols.push(symbol(std.text.from_scalar(c), [edge - 10, 20, edge, 30], 90.0f32))
+        edge -= 10
+    }
+    spelled(.RightToLeft, [edge, 20, right, 30], 90.0f32, 0, move symbols)
+}
+
+priv fn line_of(direction: TextDirection, move words: Vec<Word>) -> Line {
+    Line {
+        box: box_of([10, 20, 190, 30])
+        baseline_slope: 0.0f32
+        baseline_intercept: -2
+        x_size: 10.5f32
+        ascenders: 2.0f32
+        descenders: 2.25f32
+        words
+        direction
+    }
+}
+
+priv fn paragraph_of(is_ltr: bool, move lines: Vec<Line>) -> Paragraph {
+    Paragraph { box: box_of([10, 20, 190, 30]), lines, is_ltr }
+}
+
+priv fn text_block(move paragraphs: Vec<Paragraph>) -> Block {
+    Block { kind: .Text, box: box_of([10, 20, 190, 30]), paragraphs }
+}
+
+priv fn page_of(move blocks: Vec<Block>) -> Page {
+    Page { page_num: 1, width: 200, height: 100, x_dpi: 72, y_dpi: 72, image_name: "", lang: "", blocks }
+}
+
+/// One-line page at 72 dpi, so that pixels are points.
+priv fn line_page(is_ltr: bool, move words: Vec<Word>) -> Page {
+    let direction: TextDirection = if is_ltr { .LeftToRight } else { .RightToLeft }
+    page_of([text_block([paragraph_of(is_ltr, [line_of(direction, move words)])])])
+}
+
+test "BBox measures and detects empty boxes" {
+    let box = BBox { left: 3, top: 5, right: 10, bottom: 25 }
+    assert box.width() == 7 && box.height() == 20 && !box.is_empty()
+    assert BBox { left: 3, top: 5, right: 3, bottom: 25 }.is_empty()
+    assert BBox { left: 3, top: 25, right: 10, bottom: 5 }.is_empty()
+}
+
+test "documents without pages render as empty documents" {
+    let none: Vec<Page> = []
+    assert render_text(none) == ""
+    assert render_tsv(none) == "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+    assert render_box(none) == "" && render_wordstr_box(none) == "" && render_lstm_box(none) == ""
+    let hocr = render_hocr(none, RenderOptions.default())
+    assert_well_formed(hocr)
+    assert hocr.contains("<meta name='ocr-system' content='tesseract-blood $VERSION' />")
+    let alto = render_alto(none, RenderOptions.default())
+    assert_well_formed(alto)
+    assert alto.contains("<softwareName>tesseract-blood</softwareName>\n\t\t\t\t\t<softwareVersion>$VERSION</softwareVersion>")
+    let pdf = try render_pdf(none, [], RenderOptions.default())
+    assert pdf is .Err(.EmptyDocument)
+}
+
+test "pages, blocks, paragraphs, and lines without words are skipped" {
+    let pages = [page_of([
+        text_block([]),
+        text_block([paragraph_of(true, [line_of(.LeftToRight, [])])]),
+        text_block([
+            paragraph_of(true, []),
+            paragraph_of(true, [line_of(.LeftToRight, []), line_of(.LeftToRight, [plain("a", .LeftToRight, 10, 20)])]),
+        ]),
+    ])]
+    assert render_text(pages) == "a\n"
+    let rows = render_tsv(pages).lines()
+    assert rows.len() == 6
+    assert rows[2] == "2\t1\t1\t0\t0\t0\t10\t20\t180\t10\t-1\t"
+    assert rows[5] == "5\t1\t1\t1\t1\t1\t10\t20\t10\t10\t90.000000\ta"
+    let hocr = render_hocr(pages, RenderOptions.default())
+    assert std.text.count(hocr, "ocr_carea' id") == 1 && std.text.count(hocr, "ocr_line' id") == 1
+    assert std.text.count(render_alto(pages, RenderOptions.default()), "<TextLine") == 1
+    assert std.text.count(render_wordstr_box(pages), "WordStr") == 1
+    assert render_text([page_of([]), page_of([])]) == "\x0c"
+}
+
+test "text separates words, lines, paragraphs, and pages" {
+    let two_lines = paragraph_of(true, [
+        line_of(.LeftToRight, [plain("a", .LeftToRight, 10, 20), plain("", .LeftToRight, 20, 25), plain("b", .LeftToRight, 30, 40)]),
+        line_of(.LeftToRight, [plain("c", .LeftToRight, 10, 20)]),
+    ])
+    let last = paragraph_of(true, [line_of(.LeftToRight, [plain("d", .LeftToRight, 10, 20)])])
+    let first_page = page_of([text_block([move two_lines, move last])])
+    // A picture after a paragraph still closes it with an empty line, as in Tesseract.
+    let picture = Block { kind: .Image, box: box_of([0, 0, 9, 9]), paragraphs: [] }
+    let second_page = page_of([
+        text_block([paragraph_of(true, [line_of(.LeftToRight, [plain("e", .LeftToRight, 10, 20)])])]),
+        move picture,
+    ])
+    assert render_text([first_page, second_page]) == "a b\nc\n\nd\n\x0ce\n\n"
+}
+
+test "reading order of mixed directions matches CalculateTextlineOrder" {
+    // Compared with C++ Tesseract over all 43,688 sequences of up to seven words; these are the
+    // distinct cases.
+    let ltr = [Strong.LeftToRight, .RightToLeft, .Neutral, .RightToLeft, .Neutral, .LeftToRight, .Mixed]
+    assert reading_steps(ltr, true) == [
+        ReadingStep.Word(0), .RunStart, .Word(3), .Word(2), .Word(1), .RunEnd, .Word(4), .Word(5), .Word(6), .MixedWord,
+    ]
+    let rtl = [Strong.RightToLeft, .LeftToRight, .LeftToRight, .RightToLeft]
+    assert reading_steps(rtl, false) == [
+        ReadingStep.Word(3), .RunStart, .Word(1), .Word(2), .RunEnd, .Word(0),
+    ]
+    // Neutral words at the right edge join the left-to-right run beside them.
+    let edge = [Strong.RightToLeft, .LeftToRight, .Neutral, .Mixed, .LeftToRight, .Neutral]
+    assert reading_steps(edge, false) == [
+        ReadingStep.RunStart, .Word(1), .Word(2), .Word(3), .MixedWord, .Word(4), .Word(5), .RunEnd, .Word(0),
+    ]
+    assert reading_steps([Strong.Neutral, .Neutral], false) == [ReadingStep.Word(1), .Word(0)]
+    assert reading_steps([], true).is_empty()
+}
+
+test "directional marks surround runs against the paragraph direction" {
+    // Reading order: مرحبا "open source" 42 نص, right to left on the page.
+    let rtl = line_page(false, [
+        arabic_word("مرحبا", 190),
+        plain("open", .LeftToRight, 60, 90),
+        plain("source", .LeftToRight, 95, 130),
+        plain("42", .LeftToRight, 40, 50),
+        arabic_word("نص", 35),
+    ])
+    assert render_text([rtl]) == "مرحبا \u{200E}open source\u{200F} 42 نص\n"
+
+    let ltr = line_page(true, [
+        plain("see", .LeftToRight, 10, 40),
+        arabic_word("نص", 190),
+        arabic_word("عربي", 150),
+        plain("here", .LeftToRight, 195, 199),
+    ])
+    assert render_text([ltr]) == "see \u{200F}نص عربي\u{200E} here\n"
+
+    // A word that mixes directions is followed by the mark of its surroundings.
+    assert render_text([line_page(false, [plain("Aع", .RightToLeft, 10, 40)])]) == "Aع\u{200F}\n"
+    assert render_text([line_page(true, [plain("Aع", .RightToLeft, 10, 40)])]) == "Aع\u{200E}\n"
+}
+
+test "character classes cover Latin, Arabic, Hebrew, digits, and punctuation" {
+    assert bidi_class('A') == .LeftToRight && bidi_class('é') == .LeftToRight && bidi_class('漢') == .LeftToRight
+    assert bidi_class('ع') == .RightToLeft && bidi_class('א') == .RightToLeft && bidi_class('ﷲ') == .RightToLeft
+    assert bidi_class('7') == .EuropeanNumber && bidi_class('٣') == .ArabicNumber
+    assert bidi_class('-') == .NumberSeparator && bidi_class('.') == .CommonSeparator
+    assert bidi_class('%') == .NumberTerminator && bidi_class('€') == .NumberTerminator
+    assert bidi_class('!') == .OtherNeutral && bidi_class(0x064e) == .Unclassified
+    assert bidi_class(0) == .Unclassified && bidi_class(0x1f600) == .OtherNeutral && bidi_class(0x10ffff) == .LeftToRight
+}
+
+test "box files list right-to-left symbols from left to right" {
+    // Numbers keep their order inside right-to-left words, along with their separators and signs.
+    let pages = [line_page(false, [arabic_word("سعر12.5%", 190)])]
+    let expected = "1 150 70 160 80 0\n2 140 70 150 80 0\n. 130 70 140 80 0\n5 120 70 130 80 0\n% 110 70 120 80 0\n"
+    assert render_box(pages) == "${expected}ر 160 70 170 80 0\nع 170 70 180 80 0\nس 180 70 190 80 0\n"
+    assert render_wordstr_box(pages) == "WordStr 10 70 190 80 0 #12.5%رعس \n\t 191 70 195 80 0\n"
+    assert render_lstm_box(pages).starts_with("1 10 70 195 80 0\n2 10 70 195 80 0\n")
+    // Neutral characters between digits belong to the number; those at its edge do not.
+    let neutral = line_page(false, [arabic_word("ع1!2!", 190)])
+    assert render_wordstr_box([neutral]).contains(" #!1!2ع \n")
+    // A hyphen joins digits only, so these letters are read as two runs.
+    let latin = line_page(false, [arabic_word("عA-b", 190)])
+    assert render_wordstr_box([latin]).contains(" #b-Aع \n")
+}
+
+test "box files handle blanks, missing symbols, and page numbers" {
+    let blank = spelled(.LeftToRight, [10, 20, 30, 30], 5.0f32, 0, [symbol(" ", [10, 20, 30, 30], 5.0f32)])
+    let pages = [Page {
+        page_num: 3
+        ..line_page(true, [move blank, plain("ab", .LeftToRight, 40, 60)])
+    }]
+    // Tesseract writes a rejected (blank) symbol as `~`. Words without symbols get one box.
+    assert render_box(pages) == "~ 10 70 30 80 2\nab 40 70 60 80 2\n"
+    assert render_lstm_box(pages) == "  10 70 195 80 2\n  10 70 195 80 2\nab 10 70 195 80 2\n\t 10 70 195 80 2\n"
+}
+
+test "pictures and rule lines appear in every layout format" {
+    let pages = [page_of([
+        Block { kind: .Image, box: box_of([10, 20, 110, 60]), paragraphs: [] },
+        Block { kind: .HorizontalLine, box: box_of([0, 70, 200, 72]), paragraphs: [] },
+        Block { kind: .VerticalLine, box: box_of([150, 0, 152, 60]), paragraphs: [] },
+    ])]
+    let hocr = render_hocr(pages, RenderOptions.default())
+    assert_well_formed(hocr)
+    assert hocr.contains("   <div class='ocr_photo' id='block_1_1' title=\"bbox 10 20 110 60\"></div>\n")
+    assert hocr.contains("   <div class='ocr_separator' id='block_1_2' title=\"bbox 0 70 200 72\"></div>\n")
+    assert hocr.contains("   <div class='ocr_separator' id='block_1_3' title=\"bbox 150 0 152 60\"></div>\n")
+    let alto = render_alto(pages, RenderOptions.default())
+    assert_well_formed(alto)
+    assert alto.contains("\t\t\t\t<Illustration ID=\"cblock_0\" HPOS=\"10\" VPOS=\"20\" WIDTH=\"100\" HEIGHT=\"40\"></Illustration>\n")
+    assert alto.contains("\t\t\t\t<GraphicalElement ID=\"cblock_1\" HPOS=\"0\" VPOS=\"70\" WIDTH=\"200\" HEIGHT=\"2\"></GraphicalElement >\n")
+    let rows = render_tsv(pages).lines()
+    assert rows.len() == 2 + 3 * 4
+    assert rows[2] == "2\t1\t1\t0\t0\t0\t10\t20\t100\t40\t-1\t"
+    assert rows[5] == "5\t1\t1\t1\t1\t1\t10\t20\t100\t40\t95.000000\t "
+    assert render_box(pages).starts_with("~ 10 40 110 80 0\n~ 0 28 200 30 0\n")
+    assert render_text(pages) == ""
+}
+
+test "a placeholder line supplied for a picture gives its hOCR box" {
+    let picture = Block {
+        kind: .Image
+        box: box_of([10, 20, 110, 60])
+        paragraphs: [paragraph_of(true, [line_of(.LeftToRight, [plain(" ", .LeftToRight, 10, 190)])])]
+    }
+    let pages = [page_of([move picture])]
+    assert render_hocr(pages, RenderOptions.default()).contains("'ocr_photo' id='block_1_1' title=\"bbox 10 20 190 30\"")
+    assert render_tsv(pages).lines()[5] == "5\t1\t1\t1\t1\t1\t10\t20\t180\t10\t90.000000\t "
+    assert render_text(pages) == ""
+}
+
+test "XML output escapes text, names, and titles" {
+    let word = Word { font_name: "A&B", font_size: 9, ..plain("<a href=\"x\">'&\x01", .LeftToRight, 10, 40) }
+    let pages = [Page { image_name: "a<b>&'c'.png", lang: "e&g", ..line_page(true, [move word]) }]
+    let options = RenderOptions {
+        title: "<T>"
+        creator: "maker & co <1>"
+        hocr_font_info: true
+        ..RenderOptions.default()
+    }
+    let hocr = render_hocr(pages, options)
+    assert_well_formed(hocr)
+    assert hocr.contains(">&lt;a href=&quot;x&quot;&gt;&#39;&amp;</span>")
+    assert hocr.contains("<title>&lt;T&gt;</title>") && hocr.contains("content='maker &amp; co &lt;1&gt;'")
+    assert hocr.contains("title='image \"a&lt;b&gt;&amp;&#39;c&#39;.png\"; bbox") && hocr.contains(" lang='e&amp;g'")
+    assert hocr.contains("; x_wconf 90; x_font A&amp;B; x_fsize 9'") && hocr.contains(" ocrp_font ocrp_fsize'/>")
+    let alto = render_alto(pages, options)
+    assert_well_formed(alto)
+    assert alto.contains("CONTENT=\"&lt;a href=&quot;x&quot;&gt;&#39;&amp;\"/>")
+    assert alto.contains("<fileName>a&lt;b&gt;&amp;&#39;c&#39;.png</fileName>")
+    assert alto.contains("<softwareName>maker &amp; co</softwareName>") && alto.contains("<softwareVersion>&lt;1&gt;<")
+}
+
+test "hOCR reports direction only where it changes" {
+    let rtl = render_hocr(
+        [line_page(false, [arabic_word("نص", 190), plain("Blood", .LeftToRight, 60, 90), plain("42", .LeftToRight, 40, 50)])],
+        RenderOptions.default(),
+    )
+    assert_well_formed(rtl)
+    assert rtl.contains("<p class='ocr_par' dir='rtl' id='par_1_1' title=")
+    assert rtl.contains("<span class='ocr_line' id='line_1_1'")
+    assert rtl.contains("id='word_1_1' title='bbox 170 20 190 30; x_wconf 90'>نص</span>")
+    assert rtl.contains("id='word_1_2' title='bbox 60 20 90 30; x_wconf 90' dir='ltr'>\u{200E}Blood\u{200F}</span>")
+    assert rtl.contains("id='word_1_3' title='bbox 40 20 50 30; x_wconf 90'>42</span>")
+
+    // Right-to-left line in a left-to-right paragraph.
+    let words: Vec<Word> = [arabic_word("نص", 190), plain("Blood", .LeftToRight, 60, 90)]
+    let page = page_of([text_block([paragraph_of(true, [line_of(.RightToLeft, move words)])])])
+    let mixed = render_hocr([page], RenderOptions.default())
+    assert mixed.contains("<p class='ocr_par' id='par_1_1'") && mixed.contains("<span class='ocr_line' dir='rtl' id='line_1_1'")
+    assert mixed.contains("x_wconf 90'>\u{200F}نص\u{200E}</span>") && mixed.contains("x_wconf 90' dir='ltr'>Blood</span>")
+}
+
+test "hOCR marks bold and italic words and leaves out unknown details" {
+    let word = Word { is_bold: true, is_italic: true, ..plain("x", .LeftToRight, 10, 20) }
+    let pages = [line_page(true, [move word])]
+    let hocr = render_hocr(pages, RenderOptions.default())
+    assert hocr.contains("><strong><em>x</em></strong></span>")
+    assert hocr.contains("title='image \"unknown\"; bbox 0 0 200 100; ppageno 0; scan_res 72 72'")
+    assert hocr.contains("<p class='ocr_par' id='par_1_1' title=")
+    assert hocr.contains("bbox 10 20 190 30; baseline 0 -2; x_size 10.5; x_descenders 2.25; x_ascenders 2\">")
+    // Symbol boxes fall back to the word's text when there are no symbols.
+    let boxed = render_hocr(pages, RenderOptions { hocr_char_boxes: true, ..RenderOptions.default() })
+    assert boxed.contains("><strong><em>x</em></strong>\n      </span>")
+}
+
+test "ALTO names styles and numbers pages after the first" {
+    let words: Vec<Word> = [
+        Word { is_bold: true, ..plain("b", .LeftToRight, 10, 20) },
+        Word { is_italic: true, ..plain("i", .LeftToRight, 30, 40) },
+        Word { is_bold: true, is_italic: true, confidence: 100.0f32, ..plain("bi", .LeftToRight, 50, 60) },
+    ]
+    let page = Page { page_num: 2, ..line_page(true, move words) }
+    let alto = render_alto([page], RenderOptions { creator: "scanner", ..RenderOptions.default() })
+    assert_well_formed(alto)
+    assert alto.contains("PHYSICAL_IMG_NR=\"1\" ID=\"page_1\"") && alto.contains("<ComposedBlock ID=\"cblock_1_0\"")
+    assert alto.contains("<TextBlock ID=\"block_1_0\"") && alto.contains("<TextLine ID=\"line_1_0\"")
+    assert alto.contains("WC=\"0.90\" CONTENT=\"b\" STYLE=\"bold\"/><SP WIDTH=\"10\" VPOS=\"20\" HPOS=\"20\"/>\n")
+    assert alto.contains("CONTENT=\"i\" STYLE=\"italics\"/>")
+    assert alto.contains("<String ID=\"string_1_2\" HPOS=\"50\"") && alto.contains("WC=\"1.00\" CONTENT=\"bi\" STYLE=\"bold italics\"/>\n")
+    assert alto.contains("<softwareName>scanner</softwareName>\n\t\t\t\t\t<softwareVersion></softwareVersion>")
+}
+
+test "sample pages give well-formed XML with one element per word" {
+    let pages = sample_pages()
+    let options = RenderOptions { hocr_char_boxes: true, hocr_font_info: true, ..RenderOptions.default() }
+    let hocr = render_hocr(pages, options)
+    assert_well_formed(hocr)
+    assert_well_formed(render_hocr(pages, RenderOptions.default()))
+    let alto = render_alto(pages, options)
+    assert_well_formed(alto)
+    let words = pages.fold(0u64) { n, page => n + word_count(page) }
+    assert words == 27
+    assert std.text.count(hocr, "class='ocrx_word'") == words && std.text.count(alto, "<String ") == words
+}
+
+test "numbers print like C++ streams with eight digits" {
+    let cases: Vec<(f64, str)> = [
+        (0.0, "0"),
+        (-0.0, "-0"),
+        (52.0, "52"),
+        (41.25, "41.25"),
+        (8.1025641025641, "8.1025641"),
+        (-0.002, "-0.002"),
+        (1000.03125, "1000.0312"),
+        (99999999.0, "99999999"),
+        (100000000.0, "1e+08"),
+        (123456789.0, "1.2345679e+08"),
+        (0.0001, "0.0001"),
+        (0.00001234, "1.234e-05"),
+        (9.99999999, "10"),
+    ]
+    for (x, expected) in cases {
+        let out = ""
+        push_general(mut out, x)
+        assert out == expected
+    }
+    let operand = ""
+    push_operand(mut operand, -0.0002)
+    push_operand(mut operand, 886.6285714)
+    assert operand == "0886.629"
+    assert whole_percent(96.99f32) == 96 && whole_percent(-3.0f32) == 0 && whole_percent(250.0f32) == 100
+}
+
+test "PDF embeds the font, Unicode map, and lossless page images" {
+    let pages = sample_pages()
+    let pixels: Vec<u8> = [(i % 251).to_u8() for i in 0..351 * 216u64]
+    let gray = tess.img.GrayImage.from_raw(351, 216, move pixels)?
+    let images: Vec<Option<tess.img.GrayImage>> = [.Some(move gray), .None, .Some(tess.img.GrayImage.filled(1, 1, 7u8)?)]
+    let options = RenderOptions { title: "Été 😀", creator: "maker (1)", ..RenderOptions.default() }
+    let file = parse_pdf(render_pdf(pages, images, options)?)?
+
+    assert file.object_count() == 17
+    assert file.dictionary(1).contains("/Type /Catalog\n  /Pages 2 0 R")
+    assert file.dictionary(2).contains("/Kids [ 9 0 R 12 0 R 14 0 R ]\n  /Count 3")
+    let font = file.dictionary(3)
+    assert font.contains("/Subtype /Type0") && font.contains("/Encoding /Identity-H")
+    assert font.contains("/DescendantFonts [ 4 0 R ]") && font.contains("/ToUnicode 6 0 R")
+    let cid_font = file.dictionary(4)
+    assert cid_font.contains("/Subtype /CIDFontType2") && cid_font.contains("/CIDToGIDMap 5 0 R")
+    assert cid_font.contains("/FontDescriptor 7 0 R") && cid_font.contains("/DW 500")
+    assert file.dictionary(7).contains("/FontFile2 8 0 R")
+
+    // Every character draws glyph 1.
+    let glyphs = file.inflated_bytes(5)?
+    assert glyphs.len() == 131072
+    for i in 0..65536u64 {
+        assert glyphs[2 * i] == 0 && glyphs[2 * i + 1] == 1
+    }
+    let map = inflated_text(file, 6)?
+    assert map.contains("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n100 beginbfrange\n<0000> <00FF> <0000>\n")
+    assert map.contains("<0600> <06FF> <0600>\n") && map.contains("<FF00> <FFFF> <FF00>\nendbfrange\nendcmap\n")
+    let font_file = file.stream_data(8)?
+    assert font_file.len() == 572 && file.dictionary(8).contains("/Length1 572")
+    assert std.bytes.eq(font_file, GLYPHLESS_FONT) && std.bytes.starts_with(font_file, b"\x00\x01\x00\x00\x00\x0a")
+
+    assert file.dictionary(9).contains("/MediaBox [0 0 361.03 222.17]\n  /Contents 10 0 R")
+    assert file.dictionary(9).contains("/XObject << /Im1 11 0 R >>")
+    let image = file.dictionary(11)
+    assert image.contains("/Subtype /Image\n  /Width 351\n  /Height 216\n  /ColorSpace /DeviceGray\n  /BitsPerComponent 8")
+    assert images[0] is .Some(source) && file.inflated_bytes(11)? == source.pixels
+    // The second page has no picture, so it must not refer to one.
+    assert !file.dictionary(12).contains("/XObject") && !inflated_text(file, 13)?.contains("Do")
+    assert file.inflated_bytes(16)? == [7u8]
+
+    let info = file.dictionary(17)
+    assert info.contains("/Title <FEFF00C9007400E90020D83DDE00>") && info.contains("/Producer <FEFF006D0061006B006500720020002800310029>")
+}
+
+test "text-only PDF keeps the text layer and drops the images" {
+    let pages = sample_pages()
+    let options = RenderOptions { text_only_pdf: true, ..RenderOptions.default() }
+    let file = parse_pdf(render_pdf(pages, [], options)?)?
+    assert file.object_count() == 8 + 3 * 2 + 1
+    for id in [9u64, 11, 13] {
+        assert !file.dictionary(id).contains("/XObject")
+    }
+    let french = inflated_text(file, 12)?
+    assert french.starts_with("q 393.943 0 0 182.057 0 0 cm Q\nBT\n3 Tr ")
+    // L'été, à, Noël
+    assert french.contains("<004C002700E9007400E90020>") && french.contains("<00E00020>")
+    assert french.contains("<004E006F00EB006C0020>")
+    // Arabic text stays in reading order, mirrored so that it advances leftwards.
+    assert inflated_text(file, 14)?.contains("3 Tr -1 0 0 1 ") && inflated_text(file, 14)?.contains("<062A06270631064A062E0020>")
+    assert render_pdf(pages, [], options)? == render_pdf(pages, [], options)?
+}
+
+test "PDF keeps characters outside the BMP searchable" {
+    let page = line_page(true, [plain("a😀𝔸", .LeftToRight, 10, 40), plain("😀", .LeftToRight, 50, 60)])
+    let options = RenderOptions { text_only_pdf: true, ..RenderOptions.default() }
+    let file = parse_pdf(render_pdf([page], [], options)?)?
+    let map = inflated_text(file, 6)?
+    assert map.contains("2 beginbfchar\n<D800> <D83DDE00>\n<D801> <D835DD38>\nendbfchar\n")
+    assert !map.contains("<D800> <D8FF>") && map.contains("<D700> <D7FF> <D700>\n<E000> <E0FF> <E000>\n")
+    let content = inflated_text(file, 10)?
+    assert content.contains("<0061D800D8010020>") && content.contains("<D800>")
+}
+
+test "PDF places text by baseline, direction, and font size" {
+    let options = RenderOptions { text_only_pdf: true, ..RenderOptions.default() }
+    // 30 points for 3 glyphs at half of 8 points each: 250 percent. The baseline is 72 points up.
+    let flat = line_page(true, [plain("abc", .LeftToRight, 10, 40), Word { font_size: 12, ..plain("d", .LeftToRight, 60, 66) }])
+    assert inflated_text(parse_pdf(render_pdf([flat], [], options)?)?, 10)?
+        == "q 200 0 0 100 0 0 cm Q\nBT\n3 Tr 1 0 0 1 10 72 Tm /f-0-0 8 Tf 250 Tz [ <0061006200630020> ] TJ 50 0 Td /f-0-0 12 Tf 100 Tz [ <0064> ] TJ \nET\n"
+
+    // A baseline that climbs by 45 degrees rotates the text matrix.
+    let steep = Line {
+        box: box_of([10, 20, 60, 80])
+        baseline_slope: -1.0f32
+        baseline_intercept: -10
+        ..line_of(.LeftToRight, [Word { box: box_of([10, 20, 60, 80]), ..plain("ab", .LeftToRight, 0, 0) }])
+    }
+    let tilted = page_of([text_block([paragraph_of(true, [move steep])])])
+    assert inflated_text(parse_pdf(render_pdf([tilted], [], options)?)?, 10)?.contains("3 Tr 0.707 0.707 -0.707 0.707 10 30 Tm")
+
+    // Vertical text runs down the page along the line's left edge.
+    let column = Line {
+        box: box_of([50, 10, 70, 90])
+        baseline_intercept: -4
+        ..line_of(.Vertical, [Word { box: box_of([50, 10, 70, 90]), ..plain("縦書", .Vertical, 0, 0) }])
+    }
+    let vertical = [page_of([text_block([paragraph_of(true, [move column])])])]
+    assert inflated_text(parse_pdf(render_pdf(vertical, [], options)?)?, 10)?.contains("3 Tr 0 -1 1 0 54 90 Tm /f-0-0 8 Tf 1000 Tz [ <7E2666F8> ] TJ")
+    assert !render_hocr(vertical, options).contains("baseline")
+}
+
+test "slightly tilted PDF baselines are levelled" {
+    // One pixel of rise is under two points at 72 dpi; three pixels are not.
+    assert flattened(Baseline { x1: 0, y1: 50, x2: 100, y2: 51 }, 72).y2 == 50
+    assert flattened(Baseline { x1: 0, y1: 50, x2: 100, y2: 53 }, 72).y2 == 53
+    assert flattened(Baseline { x1: 0, y1: 50, x2: 1, y2: 51 }, 72).y2 == 51
+}
+
+test "PDF rejects invalid pages and images" {
+    let options = RenderOptions.default()
+    let pages = [line_page(true, [plain("a", .LeftToRight, 10, 20)])]
+    let missing = try render_pdf(pages, [], options)
+    assert missing is .Err(.InvalidPage { .. })
+    let flat = try render_pdf([Page { height: 0, ..line_page(true, []) }], [.None], options)
+    assert flat is .Err(.InvalidPage { .. })
+    let unscaled = try render_pdf([Page { y_dpi: 0, ..line_page(true, []) }], [.None], options)
+    assert unscaled is .Err(.InvalidPage { .. })
+    for slope in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 1e30f32] {
+        let line = Line { baseline_slope: slope, ..line_of(.LeftToRight, [plain("a", .LeftToRight, 10, 20)]) }
+        let broken = try render_pdf([page_of([text_block([paragraph_of(true, [move line])])])], [.None], options)
+        assert broken is .Err(.InvalidPage { .. })
+    }
+    let short = tess.img.GrayImage { width: 4, height: 4, pixels: [1u8, 2, 3] }
+    let truncated = try render_pdf(pages, [.Some(move short)], options)
+    assert truncated is .Err(.ImageEncode(.BufferSizeMismatch { expected: 16, actual: 3 }))
+    let hollow = tess.img.GrayImage { width: 0, height: 4, pixels: [] }
+    let empty = try render_pdf(pages, [.Some(move hollow)], options)
+    assert empty is .Err(.ImageEncode(.EmptyImage))
+}

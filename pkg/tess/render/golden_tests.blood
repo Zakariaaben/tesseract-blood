@@ -1,0 +1,1075 @@
+// Expected output below is verbatim from C++ Tesseract 5.5.5, and the pages hold what its result
+// iterator reported for the same three images: English, French, and Arabic lines set in 16-18 pt.
+namespace tess.render
+
+priv fn box_of(edges: [i32; 4]) -> BBox {
+    BBox { left: edges[0], top: edges[1], right: edges[2], bottom: edges[3] }
+}
+
+priv fn symbol(text: str, edges: [i32; 4], confidence: f32) -> Symbol {
+    Symbol { text: text.clone(), box: box_of(edges), confidence }
+}
+
+/// Word whose text is that of its symbols.
+priv fn spelled(
+    direction: TextDirection,
+    edges: [i32; 4],
+    confidence: f32,
+    font_size: i32,
+    move symbols: Vec<Symbol>,
+) -> Word {
+    let text = ""
+    for s in symbols {
+        text.push(s.text)
+    }
+    Word { text, box: box_of(edges), confidence, symbols, direction, font_size }
+}
+
+priv fn english_page() -> Page {
+    Page {
+        page_num: 1
+        width: 351
+        height: 216
+        x_dpi: 70
+        y_dpi: 70
+        image_name: "page1.png"
+        lang: "eng"
+        blocks: [
+            Block {
+                kind: .Text
+                box: box_of([31, 37, 320, 103])
+                paragraphs: [
+                    Paragraph {
+                        box: box_of([31, 37, 320, 103])
+                        is_ltr: true
+                        lines: [
+                            Line {
+                                box: box_of([33, 37, 320, 68])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -7
+                                x_size: 31.0f32
+                                ascenders: 6.0f32
+                                descenders: 7.0f32
+                                direction: .LeftToRight
+                                words: [
+                                    spelled(.LeftToRight, [33, 37, 90, 61], 93.2722244f32, 32, [
+                                        symbol("F", [33, 38, 49, 61], 99.5711975f32),
+                                        symbol("i", [52, 37, 55, 61], 99.5741425f32),
+                                        symbol("s", [58, 43, 72, 61], 99.485611f32),
+                                        symbol("h", [76, 37, 90, 61], 99.5685349f32),
+                                    ]),
+                                    spelled(.LeftToRight, [103, 38, 124, 61], 93.1926727f32, 32, [
+                                        symbol("&", [103, 38, 124, 61], 99.0275269f32),
+                                    ]),
+                                    spelled(.LeftToRight, [134, 37, 210, 68], 93.2809296f32, 32, [
+                                        symbol("c", [134, 43, 149, 61], 99.5715485f32),
+                                        symbol("h", [152, 37, 166, 61], 99.5741577f32),
+                                        symbol("i", [171, 37, 174, 61], 99.5412674f32),
+                                        symbol("p", [178, 43, 193, 68], 99.5015182f32),
+                                        symbol("s", [196, 43, 210, 61], 99.5681458f32),
+                                    ]),
+                                    spelled(.LeftToRight, [223, 39, 320, 61], 92.0572357f32, 32, [
+                                        symbol("<", [223, 42, 239, 58], 99.0281372f32),
+                                        symbol("c", [241, 43, 256, 61], 98.8653183f32),
+                                        symbol("o", [258, 43, 274, 61], 98.9237823f32),
+                                        symbol("s", [277, 43, 291, 61], 98.8962555f32),
+                                        symbol("t", [293, 39, 302, 61], 99.0368881f32),
+                                        symbol(">", [304, 42, 320, 58], 98.9887314f32),
+                                    ]),
+                                ]
+                            },
+                            Line {
+                                box: box_of([31, 75, 261, 103])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -3
+                                x_size: 31.8803101f32
+                                ascenders: 7.0f32
+                                descenders: 6.8803091f32
+                                direction: .LeftToRight
+                                words: [
+                                    spelled(.LeftToRight, [31, 76, 115, 100], 96.0301056f32, 33, [
+                                        symbol("a", [31, 82, 49, 100], 99.5482941f32),
+                                        symbol("b", [51, 76, 66, 100], 99.5642014f32),
+                                        symbol("o", [69, 82, 85, 100], 99.5182877f32),
+                                        symbol("u", [89, 82, 103, 100], 99.5439529f32),
+                                        symbol("t", [106, 78, 115, 100], 99.5642242f32),
+                                    ]),
+                                    spelled(.LeftToRight, [125, 75, 184, 103], 94.7631683f32, 33, [
+                                        symbol("\"", [125, 77, 134, 84], 99.4075089f32),
+                                        symbol("$$", [136, 75, 154, 103], 99.5590439f32),
+                                        symbol("5", [157, 77, 172, 100], 99.5722733f32),
+                                        symbol("\"", [175, 77, 184, 84], 99.2518845f32),
+                                    ]),
+                                    spelled(.LeftToRight, [197, 82, 261, 100], 96.5391464f32, 33, [
+                                        symbol("n", [197, 82, 211, 100], 99.5606613f32),
+                                        symbol("o", [215, 82, 231, 100], 99.5055923f32),
+                                        symbol("w", [233, 82, 257, 100], 99.5400543f32),
+                                        symbol(".", [258, 96, 261, 100], 99.5333557f32),
+                                    ]),
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            },
+            Block {
+                kind: .Text
+                box: box_of([33, 154, 258, 185])
+                paragraphs: [
+                    Paragraph {
+                        box: box_of([33, 154, 258, 185])
+                        is_ltr: true
+                        lines: [
+                            Line {
+                                box: box_of([33, 154, 258, 185])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -7
+                                x_size: 31.0f32
+                                ascenders: 6.0f32
+                                descenders: 7.0f32
+                                direction: .LeftToRight
+                                words: [
+                                    spelled(.LeftToRight, [33, 155, 69, 178], 92.3933334f32, 32, [
+                                        symbol("I", [33, 155, 36, 178], 99.3258057f32),
+                                        symbol("t", [39, 156, 48, 178], 98.9133301f32),
+                                        symbol("'", [50, 155, 53, 162], 99.516922f32),
+                                        symbol("s", [55, 160, 69, 178], 99.5390549f32),
+                                    ]),
+                                    spelled(.LeftToRight, [82, 155, 165, 178], 95.9216385f32, 32, [
+                                        symbol("1", [82, 155, 97, 178], 99.4173737f32),
+                                        symbol("0", [100, 155, 116, 178], 99.5500793f32),
+                                        symbol("0", [119, 155, 135, 178], 99.5703278f32),
+                                        symbol("%", [138, 155, 165, 178], 99.5415192f32),
+                                    ]),
+                                    spelled(.LeftToRight, [177, 154, 258, 185], 96.664711f32, 32, [
+                                        symbol("g", [177, 160, 192, 185], 99.5281448f32),
+                                        symbol("o", [196, 160, 212, 178], 99.5456619f32),
+                                        symbol("o", [215, 160, 231, 178], 99.5564117f32),
+                                        symbol("d", [227, 154, 241, 185], 99.5235291f32),
+                                        symbol(".", [234, 154, 258, 178], 99.5632553f32),
+                                    ]),
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            },
+        ]
+    }
+}
+
+priv fn french_page() -> Page {
+    Page {
+        page_num: 2
+        width: 383
+        height: 177
+        x_dpi: 70
+        y_dpi: 70
+        image_name: "page2.png"
+        lang: "fra"
+        blocks: [
+            Block {
+                kind: .Text
+                box: box_of([33, 37, 350, 68])
+                paragraphs: [
+                    Paragraph {
+                        box: box_of([33, 37, 350, 68])
+                        is_ltr: true
+                        lines: [
+                            Line {
+                                box: box_of([33, 37, 350, 68])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -7
+                                x_size: 31.0f32
+                                ascenders: 6.0f32
+                                descenders: 7.0f32
+                                direction: .LeftToRight
+                                words: [
+                                    spelled(.LeftToRight, [33, 37, 100, 61], 96.4216995f32, 32, [
+                                        symbol("L", [33, 38, 47, 61], 99.570488f32),
+                                        symbol("'", [51, 38, 54, 45], 99.5597916f32),
+                                        symbol("é", [56, 37, 72, 61], 99.5719833f32),
+                                        symbol("t", [74, 39, 83, 61], 99.5735321f32),
+                                        symbol("é", [84, 37, 100, 61], 99.57444f32),
+                                    ]),
+                                    spelled(.LeftToRight, [112, 37, 130, 61], 96.393425f32, 32, [
+                                        symbol("à", [112, 37, 130, 61], 99.5744324f32),
+                                    ]),
+                                    spelled(.LeftToRight, [142, 37, 206, 61], 93.2857895f32, 32, [
+                                        symbol("N", [142, 38, 160, 61], 99.5744629f32),
+                                        symbol("o", [164, 43, 180, 61], 99.5134125f32),
+                                        symbol("ë", [175, 37, 192, 61], 99.5621262f32),
+                                        symbol("l", [183, 37, 206, 61], 99.5163422f32),
+                                    ]),
+                                    spelled(.LeftToRight, [220, 43, 223, 61], 92.8102722f32, 32, [
+                                        symbol(":", [220, 43, 223, 61], 98.9728928f32),
+                                    ]),
+                                    spelled(.LeftToRight, [236, 37, 299, 68], 96.5676651f32, 32, [
+                                        symbol("d", [236, 37, 251, 61], 99.5734329f32),
+                                        symbol("é", [255, 37, 271, 61], 99.5096664f32),
+                                        symbol("j", [272, 37, 278, 68], 99.5666199f32),
+                                        symbol("à", [281, 37, 299, 61], 99.571434f32),
+                                    ]),
+                                    spelled(.LeftToRight, [308, 43, 350, 61], 95.797493f32, 32, [
+                                        symbol("v", [308, 43, 324, 61], 99.3996429f32),
+                                        symbol("u", [327, 43, 341, 61], 99.5048752f32),
+                                        symbol(".", [347, 57, 350, 61], 99.5165787f32),
+                                    ]),
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            },
+            Block {
+                kind: .Text
+                box: box_of([32, 115, 248, 146])
+                paragraphs: [
+                    Paragraph {
+                        box: box_of([32, 115, 248, 146])
+                        is_ltr: true
+                        lines: [
+                            Line {
+                                box: box_of([32, 115, 248, 146])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -7
+                                x_size: 31.0f32
+                                ascenders: 6.0f32
+                                descenders: 7.0f32
+                                direction: .LeftToRight
+                                words: [
+                                    spelled(.LeftToRight, [32, 116, 138, 146], 93.3006363f32, 32, [
+                                        symbol("G", [32, 116, 53, 139], 99.5520096f32),
+                                        symbol("a", [57, 121, 75, 139], 99.5681152f32),
+                                        symbol("r", [77, 121, 86, 139], 99.5703201f32),
+                                        symbol("ç", [87, 121, 102, 146], 99.5425034f32),
+                                        symbol("o", [104, 121, 120, 139], 99.5718842f32),
+                                        symbol("n", [124, 121, 138, 139], 99.5662918f32),
+                                    ]),
+                                    spelled(.LeftToRight, [151, 116, 172, 139], 92.9963455f32, 32, [
+                                        symbol("&", [151, 116, 172, 139], 98.9994812f32),
+                                    ]),
+                                    spelled(.LeftToRight, [181, 115, 248, 139], 96.1343231f32, 32, [
+                                        symbol("f", [181, 115, 190, 139], 99.5705185f32),
+                                        symbol("o", [191, 121, 207, 139], 99.5443726f32),
+                                        symbol("r", [211, 121, 220, 139], 99.5742493f32),
+                                        symbol("ê", [221, 115, 237, 139], 99.5740204f32),
+                                        symbol("t", [239, 117, 248, 139], 99.4477615f32),
+                                    ]),
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            },
+        ]
+    }
+}
+
+priv fn arabic_page() -> Page {
+    Page {
+        page_num: 3
+        width: 354
+        height: 320
+        x_dpi: 70
+        y_dpi: 70
+        image_name: "page3.png"
+        lang: "ara"
+        blocks: [
+            Block {
+                kind: .Text
+                box: box_of([29, 42, 323, 138])
+                paragraphs: [
+                    Paragraph {
+                        box: box_of([29, 46, 323, 138])
+                        is_ltr: false
+                        lines: [
+                            Line {
+                                box: box_of([29, 42, 323, 86])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -15
+                                x_size: 28.0f32
+                                ascenders: 8.0f32
+                                descenders: 7.0f32
+                                direction: .RightToLeft
+                                words: [
+                                    spelled(.RightToLeft, [249, 42, 323, 86], 96.7664185f32, 29, [
+                                        symbol("ت", [305, 46, 323, 71], 99.558609f32),
+                                        symbol("ا", [295, 42, 307, 86], 99.538063f32),
+                                        symbol("ر", [287, 59, 301, 79], 99.5688019f32),
+                                        symbol("ي", [253, 51, 286, 82], 99.5661316f32),
+                                        symbol("خ", [249, 42, 269, 86], 99.5504456f32),
+                                    ]),
+                                    spelled(.RightToLeft, [178, 42, 239, 86], 92.0335388f32, 29, [
+                                        symbol("ا", [236, 46, 239, 71], 98.8619308f32),
+                                        symbol("ل", [215, 42, 227, 86], 99.0360336f32),
+                                        symbol("ي", [194, 46, 231, 79], 98.9767532f32),
+                                        symbol("و", [187, 42, 202, 86], 98.9724655f32),
+                                        symbol("م", [178, 58, 192, 82], 99.0381393f32),
+                                    ]),
+                                    spelled(.LeftToRight, [138, 50, 161, 71], 86.9438248f32, 29, [
+                                        symbol("١", [138, 50, 161, 71], 98.1348343f32),
+                                    ]),
+                                    spelled(.RightToLeft, [29, 56, 123, 79], 91.3828506f32, 29, [
+                                        symbol("د", [110, 56, 123, 71], 99.0255585f32),
+                                        symbol("ي", [89, 56, 106, 79], 98.9979248f32),
+                                        symbol("س", [73, 56, 90, 79], 98.7892685f32),
+                                        symbol("م", [29, 57, 107, 79], 98.9610672f32),
+                                        symbol("ب", [43, 56, 60, 79], 98.7689819f32),
+                                        symbol("ر", [29, 56, 44, 79], 99.0159912f32),
+                                    ]),
+                                ]
+                            },
+                            Line {
+                                box: box_of([33, 109, 214, 138])
+                                baseline_slope: 0.0f32
+                                baseline_intercept: -2
+                                x_size: 36.2045441f32
+                                ascenders: 10.431818f32
+                                descenders: 9.20454597f32
+                                direction: .RightToLeft
+                                words: [
+                                    spelled(.RightToLeft, [133, 111, 214, 136], 90.8864899f32, 37, [
+                                        symbol("ا", [211, 111, 214, 136], 99.0400085f32),
+                                        symbol("ل", [169, 111, 206, 136], 99.0115891f32),
+                                        symbol("س", [172, 111, 187, 136], 98.828743f32),
+                                        symbol("ا", [158, 111, 173, 136], 98.6980743f32),
+                                        symbol("ع", [133, 114, 165, 136], 99.0419235f32),
+                                        symbol("ة", [133, 111, 145, 136], 99.0244751f32),
+                                    ]),
+                                    spelled(.RightToLeft, [33, 109, 120, 138], 93.2721252f32, 37, [
+                                        symbol("1", [33, 109, 48, 136], 99.5245209f32),
+                                        symbol("4", [52, 109, 71, 136], 99.5733261f32),
+                                        symbol(":", [74, 121, 78, 138], 99.4912338f32),
+                                        symbol("3", [82, 109, 99, 136], 99.5603256f32),
+                                        symbol("0", [103, 109, 120, 136], 99.3992844f32),
+                                    ]),
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            },
+            Block {
+                kind: .Text
+                box: box_of([33, 241, 192, 277])
+                paragraphs: [
+                    Paragraph {
+                        box: box_of([33, 241, 192, 277])
+                        is_ltr: false
+                        lines: [
+                            Line {
+                                box: box_of([33, 241, 192, 277])
+                                baseline_slope: -0.0188679245f32
+                                baseline_intercept: 0
+                                x_size: 44.0f32
+                                ascenders: 15.0f32
+                                descenders: 8.0f32
+                                direction: .RightToLeft
+                                words: [
+                                    spelled(.RightToLeft, [121, 241, 192, 274], 91.8139572f32, 45, [
+                                        symbol("م", [161, 253, 192, 274], 98.9416504f32),
+                                        symbol("ر", [162, 241, 176, 274], 99.0412369f32),
+                                        symbol("ح", [149, 241, 163, 274], 98.9942932f32),
+                                        symbol("ب", [121, 241, 160, 274], 98.8305664f32),
+                                        symbol("ا", [123, 241, 137, 274], 98.996727f32),
+                                    ]),
+                                    spelled(.RightToLeft, [33, 241, 108, 277], 92.3117218f32, 45, [
+                                        symbol("ب", [94, 241, 108, 274], 99.0228958f32),
+                                        symbol("ا", [90, 241, 101, 277], 98.9903793f32),
+                                        symbol("ل", [81, 241, 91, 277], 99.0433121f32),
+                                        symbol("ع", [61, 241, 89, 266], 98.9016724f32),
+                                        symbol("ا", [55, 241, 68, 277], 99.0417404f32),
+                                        symbol("ل", [33, 241, 56, 277], 99.037384f32),
+                                        symbol("م", [33, 241, 42, 277], 99.0398254f32),
+                                    ]),
+                                ]
+                            },
+                        ]
+                    },
+                ]
+            },
+        ]
+    }
+}
+
+priv fn sample_pages() -> Vec<Page> {
+    [english_page(), french_page(), arabic_page()]
+}
+
+test "plain text matches C++ Tesseract" {
+    let expected: Vec<str> = [
+        "Fish & chips <cost>",
+        "about \"$$5\" now.",
+        "",
+        "It's 100% good.",
+        "\x0cL'été à Noël : déjà vu.",
+        "",
+        "Garçon & forêt",
+        "\x0cتاريخ اليوم \u{200E}١\u{200F} ديسمبر",
+        "الساعة 14:30",
+        "",
+        "مرحبا بالعالم",
+        "",
+    ]
+    assert render_text(sample_pages()) == std.text.join(expected, "\n")
+}
+
+test "TSV matches C++ Tesseract" {
+    let expected: Vec<str> = [
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+        "1\t1\t0\t0\t0\t0\t0\t0\t351\t216\t-1\t",
+        "2\t1\t1\t0\t0\t0\t31\t37\t289\t66\t-1\t",
+        "3\t1\t1\t1\t0\t0\t31\t37\t289\t66\t-1\t",
+        "4\t1\t1\t1\t1\t0\t33\t37\t287\t31\t-1\t",
+        "5\t1\t1\t1\t1\t1\t33\t37\t57\t24\t93.272224\tFish",
+        "5\t1\t1\t1\t1\t2\t103\t38\t21\t23\t93.192673\t&",
+        "5\t1\t1\t1\t1\t3\t134\t37\t76\t31\t93.280930\tchips",
+        "5\t1\t1\t1\t1\t4\t223\t39\t97\t22\t92.057236\t<cost>",
+        "4\t1\t1\t1\t2\t0\t31\t75\t230\t28\t-1\t",
+        "5\t1\t1\t1\t2\t1\t31\t76\t84\t24\t96.030106\tabout",
+        "5\t1\t1\t1\t2\t2\t125\t75\t59\t28\t94.763168\t\"$$5\"",
+        "5\t1\t1\t1\t2\t3\t197\t82\t64\t18\t96.539146\tnow.",
+        "2\t1\t2\t0\t0\t0\t33\t154\t225\t31\t-1\t",
+        "3\t1\t2\t1\t0\t0\t33\t154\t225\t31\t-1\t",
+        "4\t1\t2\t1\t1\t0\t33\t154\t225\t31\t-1\t",
+        "5\t1\t2\t1\t1\t1\t33\t155\t36\t23\t92.393333\tIt's",
+        "5\t1\t2\t1\t1\t2\t82\t155\t83\t23\t95.921638\t100%",
+        "5\t1\t2\t1\t1\t3\t177\t154\t81\t31\t96.664711\tgood.",
+        "1\t2\t0\t0\t0\t0\t0\t0\t383\t177\t-1\t",
+        "2\t2\t1\t0\t0\t0\t33\t37\t317\t31\t-1\t",
+        "3\t2\t1\t1\t0\t0\t33\t37\t317\t31\t-1\t",
+        "4\t2\t1\t1\t1\t0\t33\t37\t317\t31\t-1\t",
+        "5\t2\t1\t1\t1\t1\t33\t37\t67\t24\t96.421700\tL'été",
+        "5\t2\t1\t1\t1\t2\t112\t37\t18\t24\t96.393425\tà",
+        "5\t2\t1\t1\t1\t3\t142\t37\t64\t24\t93.285789\tNoël",
+        "5\t2\t1\t1\t1\t4\t220\t43\t3\t18\t92.810272\t:",
+        "5\t2\t1\t1\t1\t5\t236\t37\t63\t31\t96.567665\tdéjà",
+        "5\t2\t1\t1\t1\t6\t308\t43\t42\t18\t95.797493\tvu.",
+        "2\t2\t2\t0\t0\t0\t32\t115\t216\t31\t-1\t",
+        "3\t2\t2\t1\t0\t0\t32\t115\t216\t31\t-1\t",
+        "4\t2\t2\t1\t1\t0\t32\t115\t216\t31\t-1\t",
+        "5\t2\t2\t1\t1\t1\t32\t116\t106\t30\t93.300636\tGarçon",
+        "5\t2\t2\t1\t1\t2\t151\t116\t21\t23\t92.996346\t&",
+        "5\t2\t2\t1\t1\t3\t181\t115\t67\t24\t96.134323\tforêt",
+        "1\t3\t0\t0\t0\t0\t0\t0\t354\t320\t-1\t",
+        "2\t3\t1\t0\t0\t0\t29\t42\t294\t96\t-1\t",
+        "3\t3\t1\t1\t0\t0\t29\t46\t294\t92\t-1\t",
+        "4\t3\t1\t1\t1\t0\t29\t42\t294\t44\t-1\t",
+        "5\t3\t1\t1\t1\t1\t249\t42\t74\t44\t96.766418\tتاريخ",
+        "5\t3\t1\t1\t1\t2\t178\t42\t61\t44\t92.033539\tاليوم",
+        "5\t3\t1\t1\t1\t3\t138\t50\t23\t21\t86.943825\t\u{200E}١\u{200F}",
+        "5\t3\t1\t1\t1\t4\t29\t56\t94\t23\t91.382851\tديسمبر",
+        "4\t3\t1\t1\t2\t0\t33\t109\t181\t29\t-1\t",
+        "5\t3\t1\t1\t2\t1\t133\t111\t81\t25\t90.886490\tالساعة",
+        "5\t3\t1\t1\t2\t2\t33\t109\t87\t29\t93.272125\t14:30",
+        "2\t3\t2\t0\t0\t0\t33\t241\t159\t36\t-1\t",
+        "3\t3\t2\t1\t0\t0\t33\t241\t159\t36\t-1\t",
+        "4\t3\t2\t1\t1\t0\t33\t241\t159\t36\t-1\t",
+        "5\t3\t2\t1\t1\t1\t121\t241\t71\t33\t91.813957\tمرحبا",
+        "5\t3\t2\t1\t1\t2\t33\t241\t75\t36\t92.311722\tبالعالم",
+        "",
+    ]
+    assert render_tsv(sample_pages()) == std.text.join(expected, "\n")
+}
+
+test "box file matches C++ Tesseract" {
+    let expected: Vec<str> = [
+        "F 33 155 49 178 0",
+        "i 52 155 55 179 0",
+        "s 58 155 72 173 0",
+        "h 76 155 90 179 0",
+        "& 103 155 124 178 0",
+        "c 134 155 149 173 0",
+        "h 152 155 166 179 0",
+        "i 171 155 174 179 0",
+        "p 178 148 193 173 0",
+        "s 196 155 210 173 0",
+        "< 223 158 239 174 0",
+        "c 241 155 256 173 0",
+        "o 258 155 274 173 0",
+        "s 277 155 291 173 0",
+        "t 293 155 302 177 0",
+        "> 304 158 320 174 0",
+        "a 31 116 49 134 0",
+        "b 51 116 66 140 0",
+        "o 69 116 85 134 0",
+        "u 89 116 103 134 0",
+        "t 106 116 115 138 0",
+        "\" 125 132 134 139 0",
+        "$$ 136 113 154 141 0",
+        "5 157 116 172 139 0",
+        "\" 175 132 184 139 0",
+        "n 197 116 211 134 0",
+        "o 215 116 231 134 0",
+        "w 233 116 257 134 0",
+        ". 258 116 261 120 0",
+        "I 33 38 36 61 0",
+        "t 39 38 48 60 0",
+        "' 50 54 53 61 0",
+        "s 55 38 69 56 0",
+        "1 82 38 97 61 0",
+        "0 100 38 116 61 0",
+        "0 119 38 135 61 0",
+        "% 138 38 165 61 0",
+        "g 177 31 192 56 0",
+        "o 196 38 212 56 0",
+        "o 215 38 231 56 0",
+        "d 227 31 241 62 0",
+        ". 234 38 258 62 0",
+        "L 33 116 47 139 1",
+        "' 51 132 54 139 1",
+        "é 56 116 72 140 1",
+        "t 74 116 83 138 1",
+        "é 84 116 100 140 1",
+        "à 112 116 130 140 1",
+        "N 142 116 160 139 1",
+        "o 164 116 180 134 1",
+        "ë 175 116 192 140 1",
+        "l 183 116 206 140 1",
+        ": 220 116 223 134 1",
+        "d 236 116 251 140 1",
+        "é 255 116 271 140 1",
+        "j 272 109 278 140 1",
+        "à 281 116 299 140 1",
+        "v 308 116 324 134 1",
+        "u 327 116 341 134 1",
+        ". 347 116 350 120 1",
+        "G 32 38 53 61 1",
+        "a 57 38 75 56 1",
+        "r 77 38 86 56 1",
+        "ç 87 31 102 56 1",
+        "o 104 38 120 56 1",
+        "n 124 38 138 56 1",
+        "& 151 38 172 61 1",
+        "f 181 38 190 62 1",
+        "o 191 38 207 56 1",
+        "r 211 38 220 56 1",
+        "ê 221 38 237 62 1",
+        "t 239 38 248 60 1",
+        "ر 29 241 44 264 2",
+        "ب 43 241 60 264 2",
+        "م 29 241 107 263 2",
+        "س 73 241 90 264 2",
+        "ي 89 241 106 264 2",
+        "د 110 249 123 264 2",
+        "١ 138 249 161 270 2",
+        "م 178 238 192 262 2",
+        "و 187 234 202 278 2",
+        "ي 194 241 231 274 2",
+        "ل 215 234 227 278 2",
+        "ا 236 249 239 274 2",
+        "خ 249 234 269 278 2",
+        "ي 253 238 286 269 2",
+        "ر 287 241 301 261 2",
+        "ا 295 234 307 278 2",
+        "ت 305 249 323 274 2",
+        "1 33 184 48 211 2",
+        "4 52 184 71 211 2",
+        ": 74 182 78 199 2",
+        "3 82 184 99 211 2",
+        "0 103 184 120 211 2",
+        "ة 133 184 145 209 2",
+        "ع 133 184 165 206 2",
+        "ا 158 184 173 209 2",
+        "س 172 184 187 209 2",
+        "ل 169 184 206 209 2",
+        "ا 211 184 214 209 2",
+        "م 33 43 42 79 2",
+        "ل 33 43 56 79 2",
+        "ا 55 43 68 79 2",
+        "ع 61 54 89 79 2",
+        "ل 81 43 91 79 2",
+        "ا 90 43 101 79 2",
+        "ب 94 46 108 79 2",
+        "ا 123 46 137 79 2",
+        "ب 121 46 160 79 2",
+        "ح 149 46 163 79 2",
+        "ر 162 46 176 79 2",
+        "م 161 46 192 67 2",
+        "",
+    ]
+    assert render_box(sample_pages()) == std.text.join(expected, "\n")
+}
+
+test "WordStr box file matches C++ Tesseract" {
+    let expected: Vec<str> = [
+        "WordStr 33 148 320 179 0 #Fish & chips <cost> ",
+        "\t 321 148 325 179 0",
+        "WordStr 31 113 261 141 0 #about \"$$5\" now. ",
+        "\t 262 113 266 141 0",
+        "WordStr 33 31 258 62 0 #It's 100% good. ",
+        "\t 259 31 263 62 0",
+        "WordStr 33 109 350 140 1 #L'été à Noël : déjà vu. ",
+        "\t 351 109 355 140 1",
+        "WordStr 32 31 248 62 1 #Garçon & forêt ",
+        "\t 249 31 253 62 1",
+        "WordStr 29 234 323 278 2 #ربمسيد ١ مويلا خيرات ",
+        "\t 324 234 328 278 2",
+        "WordStr 33 182 214 211 2 #14:30 ةعاسلا ",
+        "\t 215 182 219 211 2",
+        "WordStr 33 43 192 79 2 #ملاعلاب ابحرم ",
+        "\t 193 43 197 79 2",
+        "",
+    ]
+    assert render_wordstr_box(sample_pages()) == std.text.join(expected, "\n")
+}
+
+test "LSTM box file matches C++ Tesseract" {
+    let expected: Vec<str> = [
+        "F 33 148 325 179 0",
+        "i 33 148 325 179 0",
+        "s 33 148 325 179 0",
+        "h 33 148 325 179 0",
+        "  33 148 325 179 0",
+        "& 33 148 325 179 0",
+        "  33 148 325 179 0",
+        "c 33 148 325 179 0",
+        "h 33 148 325 179 0",
+        "i 33 148 325 179 0",
+        "p 33 148 325 179 0",
+        "s 33 148 325 179 0",
+        "  33 148 325 179 0",
+        "< 33 148 325 179 0",
+        "c 33 148 325 179 0",
+        "o 33 148 325 179 0",
+        "s 33 148 325 179 0",
+        "t 33 148 325 179 0",
+        "> 33 148 325 179 0",
+        "\t 33 148 325 179 0",
+        "a 31 113 266 141 0",
+        "b 31 113 266 141 0",
+        "o 31 113 266 141 0",
+        "u 31 113 266 141 0",
+        "t 31 113 266 141 0",
+        "  31 113 266 141 0",
+        "\" 31 113 266 141 0",
+        "$$ 31 113 266 141 0",
+        "5 31 113 266 141 0",
+        "\" 31 113 266 141 0",
+        "  31 113 266 141 0",
+        "n 31 113 266 141 0",
+        "o 31 113 266 141 0",
+        "w 31 113 266 141 0",
+        ". 31 113 266 141 0",
+        "\t 31 113 266 141 0",
+        "I 33 31 263 62 0",
+        "t 33 31 263 62 0",
+        "' 33 31 263 62 0",
+        "s 33 31 263 62 0",
+        "  33 31 263 62 0",
+        "1 33 31 263 62 0",
+        "0 33 31 263 62 0",
+        "0 33 31 263 62 0",
+        "% 33 31 263 62 0",
+        "  33 31 263 62 0",
+        "g 33 31 263 62 0",
+        "o 33 31 263 62 0",
+        "o 33 31 263 62 0",
+        "d 33 31 263 62 0",
+        ". 33 31 263 62 0",
+        "\t 33 31 263 62 0",
+        "L 33 109 355 140 1",
+        "' 33 109 355 140 1",
+        "é 33 109 355 140 1",
+        "t 33 109 355 140 1",
+        "é 33 109 355 140 1",
+        "  33 109 355 140 1",
+        "à 33 109 355 140 1",
+        "  33 109 355 140 1",
+        "N 33 109 355 140 1",
+        "o 33 109 355 140 1",
+        "ë 33 109 355 140 1",
+        "l 33 109 355 140 1",
+        "  33 109 355 140 1",
+        ": 33 109 355 140 1",
+        "  33 109 355 140 1",
+        "d 33 109 355 140 1",
+        "é 33 109 355 140 1",
+        "j 33 109 355 140 1",
+        "à 33 109 355 140 1",
+        "  33 109 355 140 1",
+        "v 33 109 355 140 1",
+        "u 33 109 355 140 1",
+        ". 33 109 355 140 1",
+        "\t 33 109 355 140 1",
+        "G 32 31 253 62 1",
+        "a 32 31 253 62 1",
+        "r 32 31 253 62 1",
+        "ç 32 31 253 62 1",
+        "o 32 31 253 62 1",
+        "n 32 31 253 62 1",
+        "  32 31 253 62 1",
+        "& 32 31 253 62 1",
+        "  32 31 253 62 1",
+        "f 32 31 253 62 1",
+        "o 32 31 253 62 1",
+        "r 32 31 253 62 1",
+        "ê 32 31 253 62 1",
+        "t 32 31 253 62 1",
+        "\t 32 31 253 62 1",
+        "ر 29 234 328 278 2",
+        "ب 29 234 328 278 2",
+        "م 29 234 328 278 2",
+        "س 29 234 328 278 2",
+        "ي 29 234 328 278 2",
+        "د 29 234 328 278 2",
+        "  29 234 328 278 2",
+        "١ 29 234 328 278 2",
+        "  29 234 328 278 2",
+        "م 29 234 328 278 2",
+        "و 29 234 328 278 2",
+        "ي 29 234 328 278 2",
+        "ل 29 234 328 278 2",
+        "ا 29 234 328 278 2",
+        "  29 234 328 278 2",
+        "خ 29 234 328 278 2",
+        "ي 29 234 328 278 2",
+        "ر 29 234 328 278 2",
+        "ا 29 234 328 278 2",
+        "ت 29 234 328 278 2",
+        "\t 29 234 328 278 2",
+        "1 33 182 219 211 2",
+        "4 33 182 219 211 2",
+        ": 33 182 219 211 2",
+        "3 33 182 219 211 2",
+        "0 33 182 219 211 2",
+        "  33 182 219 211 2",
+        "ة 33 182 219 211 2",
+        "ع 33 182 219 211 2",
+        "ا 33 182 219 211 2",
+        "س 33 182 219 211 2",
+        "ل 33 182 219 211 2",
+        "ا 33 182 219 211 2",
+        "\t 33 182 219 211 2",
+        "م 33 43 197 79 2",
+        "ل 33 43 197 79 2",
+        "ا 33 43 197 79 2",
+        "ع 33 43 197 79 2",
+        "ل 33 43 197 79 2",
+        "ا 33 43 197 79 2",
+        "ب 33 43 197 79 2",
+        "  33 43 197 79 2",
+        "ا 33 43 197 79 2",
+        "ب 33 43 197 79 2",
+        "ح 33 43 197 79 2",
+        "ر 33 43 197 79 2",
+        "م 33 43 197 79 2",
+        "\t 33 43 197 79 2",
+        "",
+    ]
+    assert render_lstm_box(sample_pages()) == std.text.join(expected, "\n")
+}
+
+test "hOCR matches C++ Tesseract" {
+    let options = RenderOptions { title: "T <&\"'> é", creator: "tesseract 5.5.5", ..RenderOptions.default() }
+    let expected: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"",
+        "    \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">",
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\" lang=\"en\">",
+        " <head>",
+        "  <title>T &lt;&amp;&quot;&#39;&gt; é</title>",
+        "  <meta http-equiv=\"Content-Type\" content=\"text/html;charset=utf-8\"/>",
+        "  <meta name='ocr-system' content='tesseract 5.5.5' />",
+        "  <meta name='ocr-capabilities' content='ocr_page ocr_carea ocr_par ocr_line ocrx_word ocrp_dir ocrp_lang ocrp_wconf'/>",
+        " </head>",
+        " <body>",
+        "  <div class='ocr_page' id='page_1' title='image \"page1.png\"; bbox 0 0 351 216; ppageno 0; scan_res 70 70'>",
+        "   <div class='ocr_carea' id='block_1_1' title=\"bbox 31 37 320 103\">",
+        "    <p class='ocr_par' id='par_1_1' lang='eng' title=\"bbox 31 37 320 103\">",
+        "     <span class='ocr_line' id='line_1_1' title=\"bbox 33 37 320 68; baseline 0 -7; x_size 31; x_descenders 7; x_ascenders 6\">",
+        "      <span class='ocrx_word' id='word_1_1' title='bbox 33 37 90 61; x_wconf 93'>Fish</span>",
+        "      <span class='ocrx_word' id='word_1_2' title='bbox 103 38 124 61; x_wconf 93'>&amp;</span>",
+        "      <span class='ocrx_word' id='word_1_3' title='bbox 134 37 210 68; x_wconf 93'>chips</span>",
+        "      <span class='ocrx_word' id='word_1_4' title='bbox 223 39 320 61; x_wconf 92'>&lt;cost&gt;</span>",
+        "     </span>",
+        "     <span class='ocr_line' id='line_1_2' title=\"bbox 31 75 261 103; baseline 0 -3; x_size 31.88031; x_descenders 6.8803091; x_ascenders 7\">",
+        "      <span class='ocrx_word' id='word_1_5' title='bbox 31 76 115 100; x_wconf 96'>about</span>",
+        "      <span class='ocrx_word' id='word_1_6' title='bbox 125 75 184 103; x_wconf 94'>&quot;$$5&quot;</span>",
+        "      <span class='ocrx_word' id='word_1_7' title='bbox 197 82 261 100; x_wconf 96'>now.</span>",
+        "     </span>",
+        "    </p>",
+        "   </div>",
+        "   <div class='ocr_carea' id='block_1_2' title=\"bbox 33 154 258 185\">",
+        "    <p class='ocr_par' id='par_1_2' lang='eng' title=\"bbox 33 154 258 185\">",
+        "     <span class='ocr_line' id='line_1_3' title=\"bbox 33 154 258 185; baseline 0 -7; x_size 31; x_descenders 7; x_ascenders 6\">",
+        "      <span class='ocrx_word' id='word_1_8' title='bbox 33 155 69 178; x_wconf 92'>It&#39;s</span>",
+        "      <span class='ocrx_word' id='word_1_9' title='bbox 82 155 165 178; x_wconf 95'>100%</span>",
+        "      <span class='ocrx_word' id='word_1_10' title='bbox 177 154 258 185; x_wconf 96'>good.</span>",
+        "     </span>",
+        "    </p>",
+        "   </div>",
+        "  </div>",
+        "  <div class='ocr_page' id='page_2' title='image \"page2.png\"; bbox 0 0 383 177; ppageno 1; scan_res 70 70'>",
+        "   <div class='ocr_carea' id='block_2_1' title=\"bbox 33 37 350 68\">",
+        "    <p class='ocr_par' id='par_2_1' lang='fra' title=\"bbox 33 37 350 68\">",
+        "     <span class='ocr_line' id='line_2_1' title=\"bbox 33 37 350 68; baseline 0 -7; x_size 31; x_descenders 7; x_ascenders 6\">",
+        "      <span class='ocrx_word' id='word_2_1' title='bbox 33 37 100 61; x_wconf 96'>L&#39;été</span>",
+        "      <span class='ocrx_word' id='word_2_2' title='bbox 112 37 130 61; x_wconf 96'>à</span>",
+        "      <span class='ocrx_word' id='word_2_3' title='bbox 142 37 206 61; x_wconf 93'>Noël</span>",
+        "      <span class='ocrx_word' id='word_2_4' title='bbox 220 43 223 61; x_wconf 92'>:</span>",
+        "      <span class='ocrx_word' id='word_2_5' title='bbox 236 37 299 68; x_wconf 96'>déjà</span>",
+        "      <span class='ocrx_word' id='word_2_6' title='bbox 308 43 350 61; x_wconf 95'>vu.</span>",
+        "     </span>",
+        "    </p>",
+        "   </div>",
+        "   <div class='ocr_carea' id='block_2_2' title=\"bbox 32 115 248 146\">",
+        "    <p class='ocr_par' id='par_2_2' lang='fra' title=\"bbox 32 115 248 146\">",
+        "     <span class='ocr_line' id='line_2_2' title=\"bbox 32 115 248 146; baseline 0 -7; x_size 31; x_descenders 7; x_ascenders 6\">",
+        "      <span class='ocrx_word' id='word_2_7' title='bbox 32 116 138 146; x_wconf 93'>Garçon</span>",
+        "      <span class='ocrx_word' id='word_2_8' title='bbox 151 116 172 139; x_wconf 92'>&amp;</span>",
+        "      <span class='ocrx_word' id='word_2_9' title='bbox 181 115 248 139; x_wconf 96'>forêt</span>",
+        "     </span>",
+        "    </p>",
+        "   </div>",
+        "  </div>",
+        "  <div class='ocr_page' id='page_3' title='image \"page3.png\"; bbox 0 0 354 320; ppageno 2; scan_res 70 70'>",
+        "   <div class='ocr_carea' id='block_3_1' title=\"bbox 29 42 323 138\">",
+        "    <p class='ocr_par' dir='rtl' id='par_3_1' lang='ara' title=\"bbox 29 46 323 138\">",
+        "     <span class='ocr_line' id='line_3_1' title=\"bbox 29 42 323 86; baseline 0 -15; x_size 28; x_descenders 7; x_ascenders 8\">",
+        "      <span class='ocrx_word' id='word_3_1' title='bbox 249 42 323 86; x_wconf 96'>تاريخ</span>",
+        "      <span class='ocrx_word' id='word_3_2' title='bbox 178 42 239 86; x_wconf 92'>اليوم</span>",
+        "      <span class='ocrx_word' id='word_3_3' title='bbox 138 50 161 71; x_wconf 86' dir='ltr'>\u{200E}١\u{200F}</span>",
+        "      <span class='ocrx_word' id='word_3_4' title='bbox 29 56 123 79; x_wconf 91'>ديسمبر</span>",
+        "     </span>",
+        "     <span class='ocr_line' id='line_3_2' title=\"bbox 33 109 214 138; baseline 0 -2; x_size 36.204544; x_descenders 9.204546; x_ascenders 10.431818\">",
+        "      <span class='ocrx_word' id='word_3_5' title='bbox 133 111 214 136; x_wconf 90'>الساعة</span>",
+        "      <span class='ocrx_word' id='word_3_6' title='bbox 33 109 120 138; x_wconf 93'>14:30</span>",
+        "     </span>",
+        "    </p>",
+        "   </div>",
+        "   <div class='ocr_carea' id='block_3_2' title=\"bbox 33 241 192 277\">",
+        "    <p class='ocr_par' dir='rtl' id='par_3_2' lang='ara' title=\"bbox 33 241 192 277\">",
+        "     <span class='ocr_line' id='line_3_3' title=\"bbox 33 241 192 277; baseline -0.019 0; x_size 44; x_descenders 8; x_ascenders 15\">",
+        "      <span class='ocrx_word' id='word_3_7' title='bbox 121 241 192 274; x_wconf 91'>مرحبا</span>",
+        "      <span class='ocrx_word' id='word_3_8' title='bbox 33 241 108 277; x_wconf 92'>بالعالم</span>",
+        "     </span>",
+        "    </p>",
+        "   </div>",
+        "  </div>",
+        " </body>",
+        "</html>",
+        "",
+    ]
+    assert render_hocr(sample_pages(), options) == std.text.join(expected, "\n")
+}
+
+test "hOCR symbol boxes and font size match C++ Tesseract" {
+    let options = RenderOptions { hocr_font_info: true, hocr_char_boxes: true, ..RenderOptions.default() }
+    let expected: Vec<str> = [
+        "     <span class='ocr_line' id='line_3_1' title=\"bbox 29 42 323 86; baseline 0 -15; x_size 28; x_descenders 7; x_ascenders 8\">",
+        "      <span class='ocrx_word' id='word_3_1' title='bbox 249 42 323 86; x_wconf 96; x_fsize 29'>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 305 46 323 71; x_conf 99.558609'>ت</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 295 42 307 86; x_conf 99.538063'>ا</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 287 59 301 79; x_conf 99.568802'>ر</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 253 51 286 82; x_conf 99.566132'>ي</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 249 42 269 86; x_conf 99.550446'>خ</span>",
+        "      </span>",
+        "      <span class='ocrx_word' id='word_3_2' title='bbox 178 42 239 86; x_wconf 92; x_fsize 29'>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 236 46 239 71; x_conf 98.861931'>ا</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 215 42 227 86; x_conf 99.036034'>ل</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 194 46 231 79; x_conf 98.976753'>ي</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 187 42 202 86; x_conf 98.972466'>و</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 178 58 192 82; x_conf 99.038139'>م</span>",
+        "      </span>",
+        "      <span class='ocrx_word' id='word_3_3' title='bbox 138 50 161 71; x_wconf 86; x_fsize 29' dir='ltr'>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 138 50 161 71; x_conf 98.134834'>\u{200E}١\u{200F}</span>",
+        "      </span>",
+        "      <span class='ocrx_word' id='word_3_4' title='bbox 29 56 123 79; x_wconf 91; x_fsize 29'>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 110 56 123 71; x_conf 99.025558'>د</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 89 56 106 79; x_conf 98.997925'>ي</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 73 56 90 79; x_conf 98.789268'>س</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 29 57 107 79; x_conf 98.961067'>م</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 43 56 60 79; x_conf 98.768982'>ب</span>",
+        "       <span class='ocrx_cinfo' title='x_bboxes 29 56 44 79; x_conf 99.015991'>ر</span>",
+        "      </span>",
+        "     </span>",
+    ]
+    assert line_between(render_hocr(sample_pages(), options), "line_3_1", "line_3_2") == std.text.join(expected, "\n")
+}
+
+test "ALTO matches C++ Tesseract" {
+    let options = RenderOptions { title: "T <&\"'> é", creator: "Tesseract 5.5.5", ..RenderOptions.default() }
+    let expected: Vec<str> = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v3#\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.loc.gov/standards/alto/ns-v3# http://www.loc.gov/alto/v3/alto-3-0.xsd\">",
+        "\t<Description>",
+        "\t\t<MeasurementUnit>pixel</MeasurementUnit>",
+        "\t\t<sourceImageInformation>",
+        "\t\t\t<fileName>page1.png</fileName>",
+        "\t\t</sourceImageInformation>",
+        "\t\t<OCRProcessing ID=\"OCR_0\">",
+        "\t\t\t<ocrProcessingStep>",
+        "\t\t\t\t<processingSoftware>",
+        "\t\t\t\t\t<softwareName>Tesseract</softwareName>",
+        "\t\t\t\t\t<softwareVersion>5.5.5</softwareVersion>",
+        "\t\t\t\t</processingSoftware>",
+        "\t\t\t</ocrProcessingStep>",
+        "\t\t</OCRProcessing>",
+        "\t</Description>",
+        "\t<Layout>",
+        "\t\t<Page WIDTH=\"351\" HEIGHT=\"216\" PHYSICAL_IMG_NR=\"0\" ID=\"page_0\">",
+        "\t\t\t<PrintSpace HPOS=\"0\" VPOS=\"0\" WIDTH=\"351\" HEIGHT=\"216\">",
+        "\t\t\t\t<ComposedBlock ID=\"cblock_0\" HPOS=\"31\" VPOS=\"37\" WIDTH=\"289\" HEIGHT=\"66\">",
+        "\t\t\t\t\t<TextBlock ID=\"block_0\" HPOS=\"31\" VPOS=\"37\" WIDTH=\"289\" HEIGHT=\"66\">",
+        "\t\t\t\t\t\t<TextLine ID=\"line_0\" HPOS=\"33\" VPOS=\"37\" WIDTH=\"287\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_0\" HPOS=\"33\" VPOS=\"37\" WIDTH=\"57\" HEIGHT=\"24\" WC=\"0.93\" CONTENT=\"Fish\"/><SP WIDTH=\"13\" VPOS=\"37\" HPOS=\"90\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1\" HPOS=\"103\" VPOS=\"38\" WIDTH=\"21\" HEIGHT=\"23\" WC=\"0.93\" CONTENT=\"&amp;\"/><SP WIDTH=\"10\" VPOS=\"38\" HPOS=\"124\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_2\" HPOS=\"134\" VPOS=\"37\" WIDTH=\"76\" HEIGHT=\"31\" WC=\"0.93\" CONTENT=\"chips\"/><SP WIDTH=\"13\" VPOS=\"37\" HPOS=\"210\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_3\" HPOS=\"223\" VPOS=\"39\" WIDTH=\"97\" HEIGHT=\"22\" WC=\"0.92\" CONTENT=\"&lt;cost&gt;\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t\t<TextLine ID=\"line_1\" HPOS=\"31\" VPOS=\"75\" WIDTH=\"230\" HEIGHT=\"28\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_4\" HPOS=\"31\" VPOS=\"76\" WIDTH=\"84\" HEIGHT=\"24\" WC=\"0.96\" CONTENT=\"about\"/><SP WIDTH=\"10\" VPOS=\"76\" HPOS=\"115\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_5\" HPOS=\"125\" VPOS=\"75\" WIDTH=\"59\" HEIGHT=\"28\" WC=\"0.94\" CONTENT=\"&quot;$$5&quot;\"/><SP WIDTH=\"13\" VPOS=\"75\" HPOS=\"184\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_6\" HPOS=\"197\" VPOS=\"82\" WIDTH=\"64\" HEIGHT=\"18\" WC=\"0.96\" CONTENT=\"now.\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t</TextBlock>",
+        "\t\t\t\t</ComposedBlock>",
+        "\t\t\t\t<ComposedBlock ID=\"cblock_1\" HPOS=\"33\" VPOS=\"154\" WIDTH=\"225\" HEIGHT=\"31\">",
+        "\t\t\t\t\t<TextBlock ID=\"block_1\" HPOS=\"33\" VPOS=\"154\" WIDTH=\"225\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t<TextLine ID=\"line_2\" HPOS=\"33\" VPOS=\"154\" WIDTH=\"225\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_7\" HPOS=\"33\" VPOS=\"155\" WIDTH=\"36\" HEIGHT=\"23\" WC=\"0.92\" CONTENT=\"It&#39;s\"/><SP WIDTH=\"13\" VPOS=\"155\" HPOS=\"69\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_8\" HPOS=\"82\" VPOS=\"155\" WIDTH=\"83\" HEIGHT=\"23\" WC=\"0.95\" CONTENT=\"100%\"/><SP WIDTH=\"12\" VPOS=\"155\" HPOS=\"165\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_9\" HPOS=\"177\" VPOS=\"154\" WIDTH=\"81\" HEIGHT=\"31\" WC=\"0.96\" CONTENT=\"good.\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t</TextBlock>",
+        "\t\t\t\t</ComposedBlock>",
+        "\t\t\t</PrintSpace>",
+        "\t\t</Page>",
+        "\t\t<Page WIDTH=\"383\" HEIGHT=\"177\" PHYSICAL_IMG_NR=\"1\" ID=\"page_1\">",
+        "\t\t\t<PrintSpace HPOS=\"0\" VPOS=\"0\" WIDTH=\"383\" HEIGHT=\"177\">",
+        "\t\t\t\t<ComposedBlock ID=\"cblock_1_0\" HPOS=\"33\" VPOS=\"37\" WIDTH=\"317\" HEIGHT=\"31\">",
+        "\t\t\t\t\t<TextBlock ID=\"block_1_0\" HPOS=\"33\" VPOS=\"37\" WIDTH=\"317\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t<TextLine ID=\"line_1_0\" HPOS=\"33\" VPOS=\"37\" WIDTH=\"317\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_0\" HPOS=\"33\" VPOS=\"37\" WIDTH=\"67\" HEIGHT=\"24\" WC=\"0.96\" CONTENT=\"L&#39;été\"/><SP WIDTH=\"12\" VPOS=\"37\" HPOS=\"100\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_1\" HPOS=\"112\" VPOS=\"37\" WIDTH=\"18\" HEIGHT=\"24\" WC=\"0.96\" CONTENT=\"à\"/><SP WIDTH=\"12\" VPOS=\"37\" HPOS=\"130\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_2\" HPOS=\"142\" VPOS=\"37\" WIDTH=\"64\" HEIGHT=\"24\" WC=\"0.93\" CONTENT=\"Noël\"/><SP WIDTH=\"14\" VPOS=\"37\" HPOS=\"206\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_3\" HPOS=\"220\" VPOS=\"43\" WIDTH=\"3\" HEIGHT=\"18\" WC=\"0.92\" CONTENT=\":\"/><SP WIDTH=\"13\" VPOS=\"43\" HPOS=\"223\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_4\" HPOS=\"236\" VPOS=\"37\" WIDTH=\"63\" HEIGHT=\"31\" WC=\"0.96\" CONTENT=\"déjà\"/><SP WIDTH=\"9\" VPOS=\"37\" HPOS=\"299\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_5\" HPOS=\"308\" VPOS=\"43\" WIDTH=\"42\" HEIGHT=\"18\" WC=\"0.95\" CONTENT=\"vu.\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t</TextBlock>",
+        "\t\t\t\t</ComposedBlock>",
+        "\t\t\t\t<ComposedBlock ID=\"cblock_1_1\" HPOS=\"32\" VPOS=\"115\" WIDTH=\"216\" HEIGHT=\"31\">",
+        "\t\t\t\t\t<TextBlock ID=\"block_1_1\" HPOS=\"32\" VPOS=\"115\" WIDTH=\"216\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t<TextLine ID=\"line_1_1\" HPOS=\"32\" VPOS=\"115\" WIDTH=\"216\" HEIGHT=\"31\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_6\" HPOS=\"32\" VPOS=\"116\" WIDTH=\"106\" HEIGHT=\"30\" WC=\"0.93\" CONTENT=\"Garçon\"/><SP WIDTH=\"13\" VPOS=\"116\" HPOS=\"138\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_7\" HPOS=\"151\" VPOS=\"116\" WIDTH=\"21\" HEIGHT=\"23\" WC=\"0.92\" CONTENT=\"&amp;\"/><SP WIDTH=\"9\" VPOS=\"116\" HPOS=\"172\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_1_8\" HPOS=\"181\" VPOS=\"115\" WIDTH=\"67\" HEIGHT=\"24\" WC=\"0.96\" CONTENT=\"forêt\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t</TextBlock>",
+        "\t\t\t\t</ComposedBlock>",
+        "\t\t\t</PrintSpace>",
+        "\t\t</Page>",
+        "\t\t<Page WIDTH=\"354\" HEIGHT=\"320\" PHYSICAL_IMG_NR=\"2\" ID=\"page_2\">",
+        "\t\t\t<PrintSpace HPOS=\"0\" VPOS=\"0\" WIDTH=\"354\" HEIGHT=\"320\">",
+        "\t\t\t\t<ComposedBlock ID=\"cblock_2_0\" HPOS=\"29\" VPOS=\"42\" WIDTH=\"294\" HEIGHT=\"96\">",
+        "\t\t\t\t\t<TextBlock ID=\"block_2_0\" HPOS=\"29\" VPOS=\"46\" WIDTH=\"294\" HEIGHT=\"92\">",
+        "\t\t\t\t\t\t<TextLine ID=\"line_2_0\" HPOS=\"29\" VPOS=\"42\" WIDTH=\"294\" HEIGHT=\"44\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_0\" HPOS=\"249\" VPOS=\"42\" WIDTH=\"74\" HEIGHT=\"44\" WC=\"0.96\" CONTENT=\"تاريخ\"/><SP WIDTH=\"-145\" VPOS=\"42\" HPOS=\"323\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_1\" HPOS=\"178\" VPOS=\"42\" WIDTH=\"61\" HEIGHT=\"44\" WC=\"0.92\" CONTENT=\"اليوم\"/><SP WIDTH=\"-101\" VPOS=\"42\" HPOS=\"239\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_2\" HPOS=\"138\" VPOS=\"50\" WIDTH=\"23\" HEIGHT=\"21\" WC=\"0.86\" CONTENT=\"\u{200E}١\u{200F}\"/><SP WIDTH=\"-132\" VPOS=\"50\" HPOS=\"161\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_3\" HPOS=\"29\" VPOS=\"56\" WIDTH=\"94\" HEIGHT=\"23\" WC=\"0.91\" CONTENT=\"ديسمبر\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t\t<TextLine ID=\"line_2_1\" HPOS=\"33\" VPOS=\"109\" WIDTH=\"181\" HEIGHT=\"29\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_4\" HPOS=\"133\" VPOS=\"111\" WIDTH=\"81\" HEIGHT=\"25\" WC=\"0.90\" CONTENT=\"الساعة\"/><SP WIDTH=\"-181\" VPOS=\"111\" HPOS=\"214\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_5\" HPOS=\"33\" VPOS=\"109\" WIDTH=\"87\" HEIGHT=\"29\" WC=\"0.93\" CONTENT=\"14:30\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t</TextBlock>",
+        "\t\t\t\t</ComposedBlock>",
+        "\t\t\t\t<ComposedBlock ID=\"cblock_2_1\" HPOS=\"33\" VPOS=\"241\" WIDTH=\"159\" HEIGHT=\"36\">",
+        "\t\t\t\t\t<TextBlock ID=\"block_2_1\" HPOS=\"33\" VPOS=\"241\" WIDTH=\"159\" HEIGHT=\"36\">",
+        "\t\t\t\t\t\t<TextLine ID=\"line_2_2\" HPOS=\"33\" VPOS=\"241\" WIDTH=\"159\" HEIGHT=\"36\">",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_6\" HPOS=\"121\" VPOS=\"241\" WIDTH=\"71\" HEIGHT=\"33\" WC=\"0.91\" CONTENT=\"مرحبا\"/><SP WIDTH=\"-159\" VPOS=\"241\" HPOS=\"192\"/>",
+        "\t\t\t\t\t\t\t<String ID=\"string_2_7\" HPOS=\"33\" VPOS=\"241\" WIDTH=\"75\" HEIGHT=\"36\" WC=\"0.92\" CONTENT=\"بالعالم\"/>",
+        "\t\t\t\t\t\t</TextLine>",
+        "\t\t\t\t\t</TextBlock>",
+        "\t\t\t\t</ComposedBlock>",
+        "\t\t\t</PrintSpace>",
+        "\t\t</Page>",
+        "\t</Layout>",
+        "</alto>",
+        "",
+    ]
+    assert render_alto(sample_pages(), options) == std.text.join(expected, "\n")
+}
+
+test "PDF text layer matches C++ Tesseract" {
+    let blank = [Option.Some(tess.img.GrayImage.filled(2, 2, 255u8)?) for _ in 0..3u64]
+    let file = parse_pdf(render_pdf(sample_pages(), blank, RenderOptions.default())?)?
+    let contents = [
+        inflated_text(file, 10)?,
+        inflated_text(file, 13)?,
+        inflated_text(file, 16)?,
+    ]
+    let english: Vec<str> = [
+        "q 361.029 0 0 222.171 0 0 cm /Im1 Do Q",
+        "BT",
+        "3 Tr 1 0 0 1 33.943 159.257 Tm /f-0-0 32 Tf 91.608 Tz [ <00460069007300680020> ] TJ 72 0 Td 135 Tz [ <00260020> ] TJ 31.886 0 Td 97.714 Tz [ <006300680069007000730020> ] TJ 91.543 0 Td 103.928 Tz [ <003C0063006F00730074003E0020> ] TJ ",
+        " -197.486 -40.114 Td /f-0-0 33 Tf 104.728 Tz [ <00610062006F007500740020> ] TJ 96.686 0 Td 91.948 Tz [ <00220024003500220020> ] TJ 74.057 0 Td 99.74 Tz [ <006E006F0077002E0020> ] TJ ",
+        "ET",
+        "BT",
+        "3 Tr 1 0 0 1 33.943 38.914 Tm /f-0-0 32 Tf 57.858 Tz [ <00490074002700730020> ] TJ 50.4 0 Td 133.392 Tz [ <00310030003000250020> ] TJ 97.714 0 Td 104.142 Tz [ <0067006F006F0064002E> ] TJ ",
+        "ET",
+        "",
+    ]
+    let french: Vec<str> = [
+        "q 393.943 0 0 182.057 0 0 cm /Im1 Do Q",
+        "BT",
+        "3 Tr 1 0 0 1 33.943 119.257 Tm /f-0-0 32 Tf 86.142 Tz [ <004C002700E9007400E90020> ] TJ 81.257 0 Td 115.714 Tz [ <00E00020> ] TJ 30.857 0 Td 102.858 Tz [ <004E006F00EB006C0020> ] TJ 80.229 0 Td 19.286 Tz [ <003A0020> ] TJ 16.457 0 Td 101.25 Tz [ <006400E9006A00E00020> ] TJ 74.057 0 Td 90 Tz [ <00760075002E0020> ] TJ ",
+        "ET",
+        "BT",
+        "3 Tr 1 0 0 1 32.914 39.029 Tm /f-0-0 32 Tf 113.572 Tz [ <00470061007200E7006F006E0020> ] TJ 122.4 0 Td 135 Tz [ <00260020> ] TJ 30.857 0 Td 86.142 Tz [ <0066006F007200EA0074> ] TJ ",
+        "ET",
+        "",
+    ]
+    let arabic: Vec<str> = [
+        "q 364.114 0 0 329.143 0 0 cm /Im1 Do Q",
+        "BT",
+        "3 Tr -1 0 0 1 332.229 255.971 Tm /f-0-0 29 Tf 104.986 Tz [ <062A06270631064A062E0020> ] TJ 86.4 0 Td 86.542 Tz [ <06270644064A064806450020> ] TJ 1 0 0 1 141.943 255.971 Tm 54.384 Tz [ <200E0661200F0020> ] TJ -1 0 0 1 126.514 255.971 Tm 111.134 Tz [ <062F064A06330645062806310020> ] TJ ",
+        " -93.6 -66.857 Td /f-0-0 37 Tf 75.058 Tz [ <0627064406330627063906290020> ] TJ 96.686 0 Td 96.742 Tz [ <00310034003A003300300020> ] TJ ",
+        "ET",
+        "BT",
+        "3 Tr -1 -0.019 -0.019 1 197.486 47.171 Tm /f-0-0 45 Tf 64.92 Tz [ <06450631062D062806270020> ] TJ 86.404 0 Td 48.998 Tz [ <0628062706440639062706440645> ] TJ ",
+        "ET",
+        "",
+    ]
+    assert contents[0] == std.text.join(english, "\n")
+    assert contents[1] == std.text.join(french, "\n")
+    // The last Arabic line is slightly tilted. Tesseract measures its words on an
+    // unrounded baseline that `Line` does not carry.
+    assert_same_operators(contents[2], std.text.join(arabic, "\n"), 0.05f64)
+}
+
+/// Checks that two content streams match except for numbers that differ by at most `tolerance`.
+priv fn assert_same_operators(actual: str, expected: str, tolerance: f64) {
+    let ours = actual.split(" ")
+    let theirs = expected.split(" ")
+    assert ours.len() == theirs.len()
+    for i in 0..ours.len() {
+        if ours[i] != theirs[i] {
+            let difference = (std.num.parse_f64(ours[i]) ?? std.f64.INFINITY)
+                - (std.num.parse_f64(theirs[i]) ?? 0.0f64)
+            assert difference.abs() <= tolerance
+        }
+    }
+}
+
+/// The lines of `document` from the one that opens element `from` up to the one that opens `to`.
+priv fn line_between(document: str, from: str, to: str) -> str {
+    let picked: Vec<str> = []
+    let is_inside = false
+    for line in document.lines() {
+        if line.contains(from) {
+            is_inside = true
+        }
+        if line.contains(to) {
+            is_inside = false
+        }
+        if is_inside {
+            picked.push(line.clone())
+        }
+    }
+    std.text.join(picked, "\n")
+}

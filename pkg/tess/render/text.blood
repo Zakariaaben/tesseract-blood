@@ -1,0 +1,64 @@
+namespace tess.render
+
+/// Form feed that Tesseract writes before every page but the first (`page_separator`).
+priv const PAGE_SEPARATOR: str = "\x0c"
+
+/// Renders `pages` as UTF-8 plain text, matching `TessTextRenderer`.
+///
+/// Words are joined by one space and every line ends in a newline. A paragraph is followed by an
+/// empty line unless nothing comes after it on its page, and pages are separated by a form feed.
+pub fn render_text(pages: [Page]) -> str {
+    let out = ""
+    for i in 0..pages.len() {
+        if i > 0 {
+            out.push(PAGE_SEPARATOR)
+        }
+        push_page_text(mut out, pages[i])
+    }
+    out
+}
+
+priv fn push_page_text(mut out: str, page: Page) {
+    let after_paragraph = false
+    for block in page.blocks {
+        // Any following block closes the paragraph, even an image.
+        if after_paragraph {
+            out.push("\n")
+            after_paragraph = false
+        }
+        if !block.kind.is_text() {
+            continue
+        }
+        for paragraph in block.paragraphs {
+            if !paragraph_has_words(paragraph) {
+                continue
+            }
+            if after_paragraph {
+                out.push("\n")
+            }
+            for line in paragraph.lines {
+                push_line_text(mut out, line, paragraph.is_ltr)
+            }
+            after_paragraph = true
+        }
+    }
+}
+
+priv fn push_line_text(mut out: str, line: Line, paragraph_is_ltr: bool) {
+    if line.words.is_empty() {
+        return
+    }
+    let flow = line_flow(line, paragraph_is_ltr)
+    let is_first = true
+    for i in 0..line.words.len() {
+        if line.words[i].text.is_empty() {
+            continue
+        }
+        if !is_first {
+            out.push(" ")
+        }
+        push_marked_text(mut out, line.words[i].text, flow.words[i])
+        is_first = false
+    }
+    out.push("\n")
+}

@@ -1,0 +1,135 @@
+namespace tess.render
+
+/// Stands in for a space inside a symbol, which would break the box format (`kTesseractReject`).
+priv const REJECT: str = "~"
+
+/// How far right of a line its end-of-line box extends.
+priv const LINE_END_PADDING: i64 = 5
+
+/// Renders `pages` as Tesseract box files (`TessBoxTextRenderer`): `symbol left bottom right top page`
+/// per symbol, in left-to-right page order with a bottom-left origin and 0-based page numbers.
+///
+/// A word without symbols is written as one box.
+pub fn render_box(pages: [Page]) -> str {
+    let out = ""
+    each_text_line(pages) { page, paragraph, line =>
+        push_line_boxes(mut out, page, line, paragraph.is_ltr)
+    }
+    out
+}
+
+/// Renders `pages` as one `WordStr` box per line, followed by the line's text and an end-of-line tab
+/// box, matching `TessWordStrBoxRenderer`. Text is in left-to-right page order.
+pub fn render_wordstr_box(pages: [Page]) -> str {
+    let out = ""
+    each_text_line(pages) { page, paragraph, line =>
+        push_line_wordstr(mut out, page, line, paragraph.is_ltr)
+    }
+    out
+}
+
+/// Renders `pages` as LSTM training boxes, matching `TessLSTMBoxRenderer`: every symbol, word space,
+/// and end-of-line tab carries the box of its whole line.
+pub fn render_lstm_box(pages: [Page]) -> str {
+    let out = ""
+    each_text_line(pages) { page, paragraph, line =>
+        push_line_lstm(mut out, page, line, paragraph.is_ltr)
+    }
+    out
+}
+
+/// Visits every line that holds words, in reading order. Pictures and rule lines count as one blank
+/// word.
+priv fn each_text_line(pages: [Page], visit: (Page, Paragraph, Line) -> ()) {
+    for page in pages {
+        for block in page.blocks {
+            if !block.kind.is_text() && !block_has_words(block) {
+                let blank = placeholder(block)
+                visit(page, blank, blank.lines[0])
+            }
+            for paragraph in block.paragraphs {
+                for line in paragraph.lines {
+                    if !line.words.is_empty() {
+                        visit(page, paragraph, line)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn push_line_boxes(mut out: str, page: Page, line: Line, paragraph_is_ltr: bool) {
+    let flow = line_flow(line, paragraph_is_ltr)
+    for w in flow.visual {
+        let word = line.words[w]
+        if word.symbols.is_empty() {
+            push_symbol_box(mut out, page, word.text, word.box)
+        }
+        for s in visual_symbols(word.symbols, flow.words[w].is_ltr) {
+            push_symbol_box(mut out, page, word.symbols[s].text, word.symbols[s].box)
+        }
+    }
+}
+
+priv fn push_symbol_box(mut out: str, page: Page, text: str, box: BBox) {
+    if text.is_empty() {
+        return
+    }
+    out.push(text.replace(" ", REJECT))
+    push_flipped(mut out, page, box.left.to_i64(), box.right.to_i64(), box)
+    out.push("\n")
+}
+
+priv fn push_line_wordstr(mut out: str, page: Page, line: Line, paragraph_is_ltr: bool) {
+    let right = line.box.right.to_i64()
+    out.push("WordStr")
+    push_flipped(mut out, page, line.box.left.to_i64(), right, line.box)
+    out.push(" #")
+    let flow = line_flow(line, paragraph_is_ltr)
+    for w in flow.visual {
+        let word = line.words[w]
+        if word.symbols.is_empty() {
+            out.push(word.text)
+        }
+        for s in visual_symbols(word.symbols, flow.words[w].is_ltr) {
+            out.push(word.symbols[s].text)
+        }
+        out.push(" ")
+    }
+    out.push("\n\t")
+    push_flipped(mut out, page, right + 1, right + LINE_END_PADDING, line.box)
+    out.push("\n")
+}
+
+priv fn push_line_lstm(mut out: str, page: Page, line: Line, paragraph_is_ltr: bool) {
+    let flow = line_flow(line, paragraph_is_ltr)
+    for i in 0..flow.visual.len() {
+        if i > 0 {
+            push_lstm_row(mut out, page, " ", line.box)
+        }
+        let word = line.words[flow.visual[i]]
+        if word.symbols.is_empty() {
+            push_lstm_row(mut out, page, word.text, line.box)
+        }
+        for s in visual_symbols(word.symbols, flow.words[flow.visual[i]].is_ltr) {
+            push_lstm_row(mut out, page, word.symbols[s].text, line.box)
+        }
+    }
+    push_lstm_row(mut out, page, "\t", line.box)
+}
+
+priv fn push_lstm_row(mut out: str, page: Page, text: str, line_box: BBox) {
+    if text.is_empty() {
+        return
+    }
+    out.push(text)
+    push_flipped(mut out, page, line_box.left.to_i64(), line_box.right.to_i64() + LINE_END_PADDING, line_box)
+    out.push("\n")
+}
+
+/// Appends ` left bottom right top page` with the vertical extent of `box` measured from the bottom
+/// of the page.
+priv fn push_flipped(mut out: str, page: Page, left: i64, right: i64, box: BBox) {
+    let height = page.height.to_i64()
+    out.push(" $left ${height - box.bottom.to_i64()} $right ${height - box.top.to_i64()} ${page_index(page)}")
+}

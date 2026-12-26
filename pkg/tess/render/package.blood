@@ -1,0 +1,9 @@
+/// Pure-Blood renderers for Tesseract's OCR output formats: plain text, TSV, hOCR, ALTO 3.0,
+/// searchable PDF, and the `box`, `wordstrbox`, and `lstmbox` training formats.
+Package {
+    name: "tess.render"
+    src: "."
+    caps: []
+    deps: [Dep { name: "tess.img" }]
+    test_caps: [.Fs]
+}

@@ -1,0 +1,392 @@
+namespace tess.render
+
+/// Left-to-right and right-to-left marks, as inserted by Tesseract's `ResultIterator`.
+priv const LRM: str = "\u{200E}"
+priv const RLM: str = "\u{200F}"
+
+/// Bidirectional classes that Tesseract's reading-order rules tell apart.
+@derive(Copy, Eq, Show)
+priv enum BidiClass {
+    LeftToRight
+    RightToLeft
+    EuropeanNumber
+    NumberSeparator
+    NumberTerminator
+    ArabicNumber
+    CommonSeparator
+    OtherNeutral
+    Unclassified
+}
+
+/// Overall strong direction of a word (`StrongScriptDirection`).
+@derive(Copy, Eq, Show)
+priv enum Strong {
+    Neutral
+    LeftToRight
+    RightToLeft
+    Mixed
+}
+
+/// How one word sits in the bidirectional layout of its line.
+@derive(Copy, Eq, Show)
+priv struct WordFlow {
+    /// Opens a run that reads against the paragraph direction.
+    priv starts_run: bool
+    /// Direction the word is read in: the paragraph's, or the opposite one inside such a run.
+    priv is_ltr: bool
+    /// Mark to append after the word.
+    priv suffix: Suffix
+}
+
+@derive(Copy, Eq, Show)
+priv enum Suffix { None, Lrm, Rlm }
+
+/// Bidirectional layout of one line.
+priv struct LineFlow {
+    /// Per word, in reading order.
+    priv words: Vec<WordFlow>
+    /// Word indices from left to right on the page.
+    priv visual: Vec<u64>
+}
+
+/// Lays out `line` within a paragraph of the given direction.
+priv fn line_flow(line: Line, paragraph_is_ltr: bool) -> LineFlow {
+    let n = line.words.len()
+    let directions = [strong_direction(word) for word in line.words]
+    let words: Vec<WordFlow> = Vec.with_capacity(n)
+    for _ in 0..n {
+        words.push(WordFlow { starts_run: false, is_ltr: paragraph_is_ltr, suffix: .None })
+    }
+    let visual: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        visual.push(i)
+    }
+    if paragraph_is_ltr && !directions.contains(.RightToLeft) && !directions.contains(.Mixed) {
+        return LineFlow { words, visual }
+    }
+
+    // Words of equal position keep the paragraph's order.
+    visual.sort_by { a, b =>
+        match line.words[a].box.left.cmp(line.words[b].box.left) {
+            .Equal => if paragraph_is_ltr { a.cmp(b) } else { b.cmp(a) }
+            order => order
+        }
+    }
+    let visual_directions = [directions[i] for i in visual]
+    let steps = reading_steps(visual_directions, paragraph_is_ltr)
+    let in_run = false
+    for at in 0..steps.len() {
+        match steps[at] {
+            .RunStart => { in_run = true }
+            .RunEnd => { in_run = false }
+            .MixedWord => ()
+            .Word(position) => {
+                let is_ltr = paragraph_is_ltr != in_run
+                words[visual[position]] = WordFlow {
+                    starts_run: at > 0 && steps[at - 1] == .RunStart
+                    is_ltr
+                    suffix: suffix_after(steps, at, is_ltr, paragraph_is_ltr)
+                }
+            }
+        }
+    }
+    LineFlow { words, visual }
+}
+
+/// Mark that follows the word at `steps[at]` (`ResultIterator::AppendSuffixMarks`).
+priv fn suffix_after(steps: [ReadingStep], at: u64, is_ltr: bool, paragraph_is_ltr: bool) -> Suffix {
+    let last = at
+    while last + 1 < steps.len() && !(steps[last + 1] is .Word(_)) {
+        last += 1
+    }
+    match steps[last] {
+        .MixedWord => if is_ltr { .Lrm } else { .Rlm }
+        .RunEnd => if paragraph_is_ltr { .Lrm } else { .Rlm }
+        .Word(_) | .RunStart => .None
+    }
+}
+
+/// One entry of the reading order that Tesseract computes for a line.
+@derive(Copy, Eq, Show)
+priv enum ReadingStep {
+    /// Word at this left-to-right position.
+    Word(u64)
+    /// The preceding word mixes both directions.
+    MixedWord
+    /// The words up to the next `RunEnd` read against the paragraph direction.
+    RunStart
+    RunEnd
+}
+
+/// Reading order of words given their strong directions from left to right
+/// (`ResultIterator::CalculateTextlineOrder`).
+priv fn reading_steps(directions: [Strong], paragraph_is_ltr: bool) -> Vec<ReadingStep> {
+    let steps: Vec<ReadingStep> = Vec.with_capacity(directions.len() + 2)
+    let n = directions.len()
+    if n == 0 {
+        return steps
+    }
+    let major: Strong = if paragraph_is_ltr { .LeftToRight } else { .RightToLeft }
+    let minor: Strong = if paragraph_is_ltr { .RightToLeft } else { .LeftToRight }
+    // `at` counts words in the paragraph direction; `position` maps it to a left-to-right position.
+    let at: u64 = 0
+    if !paragraph_is_ltr {
+        at = push_leading_ltr_run(mut steps, directions)
+    }
+    while at < n {
+        if directions[position(at, n, paragraph_is_ltr)] != minor {
+            push_word(mut steps, directions, position(at, n, paragraph_is_ltr))
+            at += 1
+            continue
+        }
+        // The run extends to the last minor word before the next major one.
+        let end = at
+        let probe = at + 1
+        while probe < n && directions[position(probe, n, paragraph_is_ltr)] != major {
+            if directions[position(probe, n, paragraph_is_ltr)] == minor {
+                end = probe
+            }
+            probe += 1
+        }
+        steps.push(.RunStart)
+        let k = end + 1
+        while k > at {
+            k -= 1
+            steps.push(.Word(position(k, n, paragraph_is_ltr)))
+        }
+        steps.push(.RunEnd)
+        at = end + 1
+    }
+    steps
+}
+
+@inline
+priv fn position(at: u64, n: u64, paragraph_is_ltr: bool) -> u64 {
+    if paragraph_is_ltr { at } else { n - 1 - at }
+}
+
+priv fn push_word(mut steps: Vec<ReadingStep>, directions: [Strong], at: u64) {
+    steps.push(.Word(at))
+    if directions[at] == .Mixed {
+        steps.push(.MixedWord)
+    }
+}
+
+/// In a right-to-left paragraph, neutral words at the right edge that follow a left-to-right word
+/// belong to its run. Returns how many words that run covers, counted from the right.
+priv fn push_leading_ltr_run(mut steps: Vec<ReadingStep>, directions: [Strong]) -> u64 {
+    let n = directions.len()
+    if directions[n - 1] != .Neutral {
+        return 0
+    }
+    let left = n - 1
+    while left > 0 && directions[left] == .Neutral {
+        left -= 1
+    }
+    if directions[left] != .LeftToRight {
+        return 0
+    }
+    let probe = left
+    while probe > 0 && directions[probe - 1] != .RightToLeft {
+        probe -= 1
+        if directions[probe] == .LeftToRight {
+            left = probe
+        }
+    }
+    steps.push(.RunStart)
+    for at in left..n {
+        push_word(mut steps, directions, at)
+    }
+    steps.push(.RunEnd)
+    n - left
+}
+
+/// Symbol indices of a word from left to right on the page, undoing the reordering done by
+/// `ResultIterator::CalculateBlobOrder`: right-to-left text is reversed except for the numbers and
+/// left-to-right runs inside it. Where two layouts read the same, as around the signs in `1%-2`, this
+/// picks the one that keeps the number together.
+priv fn visual_symbols(symbols: [Symbol], is_ltr: bool) -> Vec<u64> {
+    let n = symbols.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    if is_ltr {
+        for i in 0..n {
+            order.push(i)
+        }
+        return order
+    }
+    let keeps_order = ltr_runs([first_class(symbol.text) for symbol in symbols])
+    let end = n
+    while end > 0 {
+        let start = end - 1
+        if keeps_order[start] {
+            while start > 0 && keeps_order[start - 1] {
+                start -= 1
+            }
+        }
+        for i in start..end {
+            order.push(i)
+        }
+        end = start
+    }
+    order
+}
+
+/// Marks the symbols that keep left-to-right order inside right-to-left text.
+priv fn ltr_runs(move classes: Vec<BidiClass>) -> Vec<bool> {
+    let n = classes.len()
+    // A lone separator between two digits, and terminators next to digits, count as digits.
+    for i in 1..n {
+        if i + 1 < n && classes[i - 1] == .EuropeanNumber && classes[i + 1] == .EuropeanNumber
+            && classes[i] is .NumberSeparator | .CommonSeparator
+        {
+            classes[i] = .EuropeanNumber
+        }
+    }
+    for i in 0..n {
+        if i > 0 && classes[i] == .NumberTerminator && classes[i - 1] == .EuropeanNumber {
+            classes[i] = .EuropeanNumber
+        }
+    }
+    let back = n
+    while back > 1 {
+        back -= 1
+        if classes[back - 1] == .NumberTerminator && classes[back] == .EuropeanNumber {
+            classes[back - 1] = .EuropeanNumber
+        }
+    }
+    // Runs start and end on a letter or digit and may hold separators and neutrals in between.
+    let keeps = Vec.filled<bool>(n, false)
+    let i: u64 = 0
+    while i < n {
+        if !(classes[i] is .LeftToRight | .EuropeanNumber) {
+            i += 1
+            continue
+        }
+        let last = i
+        let probe = i + 1
+        while probe < n
+            && classes[probe] is .LeftToRight | .EuropeanNumber | .CommonSeparator | .OtherNeutral
+        {
+            if classes[probe] is .LeftToRight | .EuropeanNumber {
+                last = probe
+            }
+            probe += 1
+        }
+        for k in i..=last {
+            keeps[k] = true
+        }
+        i = last + 1
+    }
+    keeps
+}
+
+/// Direction of a word's strong characters (`LTRResultIterator::WordDirection`). The word's own
+/// `direction` decides between left and right; its text decides whether it is neutral or mixed.
+priv fn strong_direction(word: Word) -> Strong {
+    let has_ltr = false
+    let has_rtl = false
+    for c in word.text.chars() {
+        match bidi_class(c) {
+            .LeftToRight | .ArabicNumber => { has_ltr = true }
+            .RightToLeft => { has_rtl = true }
+            .EuropeanNumber | .NumberSeparator | .NumberTerminator | .CommonSeparator | .OtherNeutral
+            | .Unclassified => ()
+        }
+    }
+    if has_ltr && has_rtl {
+        return .Mixed
+    }
+    if !has_ltr && !has_rtl {
+        return .Neutral
+    }
+    match word.direction {
+        .LeftToRight => .LeftToRight
+        .RightToLeft => .RightToLeft
+        .Vertical => if has_rtl { .RightToLeft } else { .LeftToRight }
+    }
+}
+
+/// Class of a symbol: that of its first code point, as in Tesseract's unicharsets.
+priv fn first_class(text: str) -> BidiClass {
+    if text.is_empty() {
+        return .Unclassified
+    }
+    bidi_class(std.text.decode_char(text, 0).c)
+}
+
+/// Bidirectional class of code point `c`, by binary search in `BIDI_RUNS`.
+priv fn bidi_class(c: u32) -> BidiClass {
+    let low: u64 = 0
+    let high = BIDI_RUNS.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if BIDI_RUNS[middle] >> 4u32 <= c {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    match BIDI_RUNS[low] & 0xfu32 {
+        0 => .LeftToRight
+        1 => .RightToLeft
+        2 => .EuropeanNumber
+        3 => .NumberSeparator
+        4 => .NumberTerminator
+        5 => .ArabicNumber
+        6 => .CommonSeparator
+        10 => .OtherNeutral
+        _ => .Unclassified
+    }
+}
+
+/// `Bidi_Class` of Unicode 16.0 as sorted runs of `first_code_point << 4 | class`. The low digit is
+/// Tesseract's `UNICHARSET::Direction` code, with `AL` folded into `R` (1) and every class the
+/// reading-order rules ignore folded into 15. Combining marks outside the general and
+/// right-to-left blocks take the class of the run around them.
+priv const BIDI_RUNS: [u32; 443] = [
+    0x0000f, 0x0021a, 0x00234, 0x0026a, 0x002b3, 0x002c6, 0x002d3, 0x002e6, 0x00302, 0x003a6,
+    0x003ba, 0x00410, 0x005ba, 0x00610, 0x007ba, 0x007ff, 0x00a06, 0x00a1a, 0x00a24, 0x00a6a,
+    0x00aa0, 0x00aba, 0x00adf, 0x00aea, 0x00b04, 0x00b22, 0x00b4a, 0x00b50, 0x00b6a, 0x00b92,
+    0x00ba0, 0x00bba, 0x00c00, 0x00d7a, 0x00d80, 0x00f7a, 0x00f80, 0x02b9a, 0x02bb0, 0x02c2a,
+    0x02d00, 0x02d2a, 0x02e00, 0x02e5a, 0x02ee0, 0x02efa, 0x0300f, 0x03700, 0x0374a, 0x03760,
+    0x037ea, 0x037f0, 0x0384a, 0x03860, 0x0387a, 0x03880, 0x03f6a, 0x03f70, 0x0483f, 0x048a0,
+    0x058aa, 0x058f4, 0x0591f, 0x05be1, 0x05bff, 0x05c01, 0x05c1f, 0x05c31, 0x05c4f, 0x05c61,
+    0x05c7f, 0x05d01, 0x06005, 0x0606a, 0x06081, 0x06094, 0x060b1, 0x060c6, 0x060d1, 0x060ea,
+    0x0610f, 0x061b1, 0x064bf, 0x06605, 0x066a4, 0x066b5, 0x066d1, 0x0670f, 0x06711, 0x06d6f,
+    0x06dd5, 0x06dea, 0x06dff, 0x06e51, 0x06e7f, 0x06e9a, 0x06eaf, 0x06ee1, 0x06f02, 0x06fa1,
+    0x0711f, 0x07121, 0x0730f, 0x074d1, 0x07a6f, 0x07b11, 0x07ebf, 0x07f41, 0x07f6a, 0x07fa1,
+    0x07fdf, 0x07fe1, 0x0816f, 0x081a1, 0x081bf, 0x08241, 0x0825f, 0x08281, 0x0829f, 0x08301,
+    0x0859f, 0x085e1, 0x08905, 0x0897f, 0x08a01, 0x08caf, 0x08e25, 0x08e3f, 0x09030, 0x09f24,
+    0x09f40, 0x09fb4, 0x09fc0, 0x0af14, 0x0af90, 0x0bf3a, 0x0bf94, 0x0bfaa, 0x0c010, 0x0c78a,
+    0x0c7f0, 0x0e3f4, 0x0e400, 0x0f3aa, 0x0f3e0, 0x1390a, 0x13a00, 0x1400a, 0x14010, 0x1680f,
+    0x16810, 0x169ba, 0x16a00, 0x17db4, 0x17dc0, 0x17f0a, 0x18100, 0x1940a, 0x19460, 0x19dea,
+    0x1a000, 0x1fbda, 0x1fbe0, 0x1fbfa, 0x1fc20, 0x1fcda, 0x1fd00, 0x1fdda, 0x1fe00, 0x1feda,
+    0x1ff20, 0x1ffda, 0x2000f, 0x200e0, 0x200f1, 0x2010a, 0x2028f, 0x202f6, 0x20304, 0x2035a,
+    0x20446, 0x2045a, 0x205ff, 0x20702, 0x20710, 0x20742, 0x207a3, 0x207ca, 0x207f0, 0x20802,
+    0x208a3, 0x208ca, 0x20900, 0x20a04, 0x2100a, 0x21020, 0x2103a, 0x21070, 0x2108a, 0x210a0,
+    0x2114a, 0x21150, 0x2116a, 0x21190, 0x211ea, 0x21240, 0x2125a, 0x21260, 0x2127a, 0x21280,
+    0x2129a, 0x212a0, 0x212e4, 0x212f0, 0x213aa, 0x213c0, 0x2140a, 0x21450, 0x214aa, 0x214e0,
+    0x2150a, 0x21600, 0x2189a, 0x22123, 0x22134, 0x2214a, 0x23360, 0x237ba, 0x23950, 0x2396a,
+    0x24882, 0x249c0, 0x24eaa, 0x26ac0, 0x26ada, 0x28000, 0x2900a, 0x2c000, 0x2ce5a, 0x2ceb0,
+    0x2cf9a, 0x2d000, 0x2e00a, 0x3000f, 0x3001a, 0x30050, 0x3008a, 0x30210, 0x3030a, 0x30310,
+    0x3036a, 0x30380, 0x303da, 0x30410, 0x309ba, 0x309d0, 0x30a0a, 0x30a10, 0x30fba, 0x30fc0,
+    0x31c0a, 0x31f00, 0x321da, 0x32200, 0x3250a, 0x32600, 0x327ca, 0x327f0, 0x32b1a, 0x32c00,
+    0x32cca, 0x32d00, 0x3377a, 0x337b0, 0x33dea, 0x33e00, 0x33ffa, 0x34000, 0x4dc0a, 0x4e000,
+    0xa490a, 0xa4d00, 0xa60da, 0xa6100, 0xa673a, 0xa6800, 0xa700a, 0xa7220, 0xa788a, 0xa7890,
+    0xa828a, 0xa8300, 0xa8384, 0xa8400, 0xa874a, 0xa8800, 0xab6aa, 0xab700, 0xfb1d1, 0xfb1ef,
+    0xfb1f1, 0xfb293, 0xfb2a1, 0xfd3ea, 0xfd501, 0xfdcfa, 0xfdf01, 0xfdfda, 0xfe00f, 0xfe10a,
+    0xfe20f, 0xfe30a, 0xfe506, 0xfe51a, 0xfe526, 0xfe54a, 0xfe556, 0xfe56a, 0xfe5f4, 0xfe60a,
+    0xfe623, 0xfe64a, 0xfe694, 0xfe6ba, 0xfe701, 0xfefff, 0xff01a, 0xff034, 0xff06a, 0xff0b3,
+    0xff0c6, 0xff0d3, 0xff0e6, 0xff102, 0xff1a6, 0xff1ba, 0xff210, 0xff3ba, 0xff410, 0xff5ba,
+    0xff660, 0xffe04, 0xffe2a, 0xffe54, 0xffe8a, 0x100000, 0x10101a, 0x101020, 0x10140a, 0x1018d0,
+    0x10190a, 0x101d00, 0x102e12, 0x103000, 0x108001, 0x1091fa, 0x109201, 0x10a01f, 0x10a101, 0x10a38f,
+    0x10a401, 0x10ae5f, 0x10aeb1, 0x10b39a, 0x10b401, 0x10d24f, 0x10d305, 0x10d4a1, 0x10d69f, 0x10d6ea,
+    0x10d6f1, 0x10e605, 0x10e801, 0x10eabf, 0x10ead1, 0x10efcf, 0x10f001, 0x10f46f, 0x10f511, 0x10f82f,
+    0x10f861, 0x110000, 0x11052a, 0x110660, 0x11660a, 0x116800, 0x11fd5a, 0x11fdd4, 0x11fe1a, 0x11fff0,
+    0x16fe2a, 0x16fe30, 0x1cc00a, 0x1ccd60, 0x1ccf02, 0x1cd00a, 0x1cf500, 0x1d1e9a, 0x1d2c00, 0x1d300a,
+    0x1d3600, 0x1d6c1a, 0x1d6c20, 0x1d6dba, 0x1d6dc0, 0x1d6fba, 0x1d6fc0, 0x1d715a, 0x1d7160, 0x1d735a,
+    0x1d7360, 0x1d74fa, 0x1d7500, 0x1d76fa, 0x1d7700, 0x1d789a, 0x1d78a0, 0x1d7a9a, 0x1d7aa0, 0x1d7c3a,
+    0x1d7c40, 0x1d7ce2, 0x1d8000, 0x1e2ff4, 0x1e4d00, 0x1e8001, 0x1e8d0f, 0x1e9001, 0x1e944f, 0x1e94b1,
+    0x1eef0a, 0x1f1002, 0x1f10ba, 0x1f1100, 0x1f12fa, 0x1f1300, 0x1f16aa, 0x1f1700, 0x1f1ada, 0x1f1e60,
+    0x1f260a, 0x1fbf02, 0x200000,
+]

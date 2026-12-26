@@ -1,0 +1,218 @@
+namespace tess.render
+
+/// Version reported by `RenderOptions.default()`.
+pub const VERSION: str = "0.1.0"
+
+/// Errors returned by the renderers that can fail (PDF only: the text formats accept any `Page`).
+@derive(Eq, Show)
+pub enum Error {
+    EmptyDocument
+    InvalidPage { reason: str }
+    ImageEncode(tess.img.Error)
+}
+
+/// Pixel box in top-left-origin image coordinates, matching `PageIterator::BoundingBox`.
+/// `right` and `bottom` are exclusive: the top-left pixel alone is `(0, 0, 1, 1)`.
+@derive(Copy, Eq, Show)
+pub struct BBox {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+pub fn BBox.width(b: BBox) -> i32 { b.right - b.left }
+pub fn BBox.height(b: BBox) -> i32 { b.bottom - b.top }
+
+/// True when the box contains no pixels.
+pub fn BBox.is_empty(b: BBox) -> bool { b.right <= b.left || b.bottom <= b.top }
+
+/// Layout category of a `Block` (a reduced `PolyBlockType`).
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Text
+    HorizontalLine
+    VerticalLine
+    Image
+    Table
+    Equation
+}
+
+/// True for the kinds whose paragraphs hold recognized words.
+pub fn BlockKind.is_text(kind: BlockKind) -> bool {
+    match kind {
+        .Text | .Table | .Equation => true
+        .HorizontalLine | .VerticalLine | .Image => false
+    }
+}
+
+/// Writing direction of a line or word.
+@derive(Copy, Eq, Show)
+pub enum TextDirection {
+    LeftToRight
+    RightToLeft
+    Vertical
+}
+
+/// One recognized grapheme.
+pub struct Symbol {
+    pub text: str
+    pub box: BBox
+    /// Percent, `0.0` to `100.0`.
+    pub confidence: f32
+    pub is_superscript: bool = false
+    pub is_subscript: bool = false
+    pub is_dropcap: bool = false
+}
+
+/// One recognized word.
+///
+/// `text` is in logical (reading) order, holds no whitespace, and equals the concatenated `symbols`
+/// text. It must not contain directional marks: the renderers insert the same LRM/RLM marks as
+/// Tesseract's `ResultIterator`, and leave them out of the box formats.
+pub struct Word {
+    pub text: str
+    pub box: BBox
+    /// Percent, `0.0` to `100.0`.
+    pub confidence: f32
+    /// Graphemes in reading order. May be empty when only word-level results exist.
+    pub symbols: Vec<Symbol>
+    /// Direction of the word's strong characters. Words that have none (digits, punctuation) or
+    /// that mix both directions are recognized from `text`, whatever this field says.
+    pub direction: TextDirection
+    pub is_from_dict: bool = false
+    pub is_numeric: bool = false
+    /// Empty when unknown, as for every LSTM result.
+    pub font_name: str = ""
+    /// Printer's points; `0` when unknown.
+    pub font_size: i32 = 0
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+}
+
+/// One text line, with its words in reading order.
+pub struct Line {
+    pub box: BBox
+    /// Baseline as in hOCR: `y = baseline_slope * x + baseline_intercept`, measured in pixels from
+    /// the bottom-left corner of `box` with `y` pointing down (so the intercept is usually negative).
+    /// For `.Vertical` lines the intercept is measured from the left edge instead.
+    pub baseline_slope: f32
+    pub baseline_intercept: i32
+    /// Row height: x-height plus ascenders plus descenders.
+    pub x_size: f32
+    /// Ascender height above the x-height, in pixels.
+    pub ascenders: f32
+    /// Descender depth below the baseline, in pixels, as a positive number.
+    pub descenders: f32
+    pub words: Vec<Word>
+    pub direction: TextDirection
+}
+
+/// One paragraph, with its lines in reading order.
+pub struct Paragraph {
+    pub box: BBox
+    pub lines: Vec<Line>
+    pub is_ltr: bool
+}
+
+/// One layout block, with its paragraphs in reading order.
+///
+/// Images and rule lines normally have none. Where Tesseract's output lists the blank placeholder
+/// words it keeps inside such blocks, the renderers derive one from `box`. A producer that has the
+/// original placeholder lines may supply them instead.
+pub struct Block {
+    pub kind: BlockKind
+    pub box: BBox
+    pub paragraphs: Vec<Paragraph>
+}
+
+/// One recognized page.
+pub struct Page {
+    /// 1-based page number within the document, as printed in TSV's `page_num` column.
+    pub page_num: u32
+    pub width: u32
+    pub height: u32
+    pub x_dpi: u32
+    /// Tesseract derives every resolution-dependent output from the vertical resolution alone, and
+    /// so do these renderers.
+    pub y_dpi: u32
+    /// Source image name for hOCR and ALTO; may be empty.
+    pub image_name: str
+    /// Recognition language, such as `eng`; may be empty.
+    pub lang: str
+    /// Blocks in reading order.
+    pub blocks: Vec<Block>
+}
+
+/// Document-level rendering choices.
+pub struct RenderOptions {
+    /// Document title for hOCR and PDF.
+    pub title: str
+    /// Adds `x_font` and `x_fsize` to hOCR words (`hocr_font_info`).
+    pub hocr_font_info: bool
+    /// Wraps each hOCR symbol in its own `ocrx_cinfo` box (`hocr_char_boxes`).
+    pub hocr_char_boxes: bool
+    /// Leaves page images out of the PDF (`textonly_pdf`).
+    pub text_only_pdf: bool
+    /// Producing software as `name version`.
+    pub creator: str
+}
+
+/// Untitled document, all optional output off, credited to `tesseract-blood`.
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {
+        title: ""
+        hocr_font_info: false
+        hocr_char_boxes: false
+        text_only_pdf: false
+        creator: "tesseract-blood $VERSION"
+    }
+}
+
+/// 0-based page index, the form Tesseract's `page_number` arguments take.
+priv fn page_index(page: Page) -> u32 {
+    if page.page_num == 0 { 0u32 } else { page.page_num - 1 }
+}
+
+priv fn paragraph_has_words(paragraph: Paragraph) -> bool {
+    for line in paragraph.lines {
+        if !line.words.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `block` holds at least one word. Tesseract's iterators skip text blocks without any.
+priv fn block_has_words(block: Block) -> bool {
+    for paragraph in block.paragraphs {
+        if paragraph_has_words(paragraph) {
+            return true
+        }
+    }
+    false
+}
+
+/// What Tesseract stores inside a picture or rule line: one blank word that fills the block. TSV and
+/// the box formats list it like any other word.
+priv fn placeholder(block: Block) -> Paragraph {
+    let box = block.box
+    let word = Word {
+        text: " "
+        box
+        confidence: 95.0f32
+        symbols: [Symbol { text: " ", box, confidence: 95.0f32 }]
+        direction: .LeftToRight
+    }
+    let line = Line {
+        box
+        baseline_slope: 0.0f32
+        baseline_intercept: 0
+        x_size: 0.0f32
+        ascenders: 0.0f32
+        descenders: 0.0f32
+        words: [move word]
+        direction: .LeftToRight
+    }
+    Paragraph { box, lines: [move line], is_ltr: true }
+}
