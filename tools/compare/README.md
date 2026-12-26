@@ -124,3 +124,54 @@ emitted **prior to BiDi reordering** (visual order for RTL models such as
 reordering (Phase 2). Accordingly, `compare_phase1.py` compares Blood's raw
 `greedy_text` **directly** against C++ `ref_probe`'s `greedy_text`, and reports
 both logical and reversed ground-truth CER alongside an explicit RTL note.
+
+---
+
+## 4. Run Phase 5 Output-Format & CLI Comparison (`compare_phase5.py`)
+
+Validates all 8 Tesseract output formats (`txt`, `tsv`, `hocr`, `alto`, `pdf`,
+`makebox`, `wordstrbox`, `lstmbox`), a deterministic 2-page lossless TIFF
+(generated in pure Python with no external imaging dependency), and CLI features
+(`stdin` -> `stdout`, multiple simultaneous output formats in one invocation,
+`-c hocr_font_info=1`, `-c hocr_char_boxes=1`, `-c textonly_pdf=1`, and
+`--user-words`) across six representative English, French, Arabic, multi-column,
+and scanned pages.
+
+### Validate C++ Tesseract 5.5.5 Baseline (`--cpp-only`)
+
+```sh
+python3 tools/compare/compare_phase5.py --cpp-only
+```
+
+From a git worktree where git-ignored `testdata/` lives in the main checkout,
+pass `--pages-dir` and `--tessdata-dir` explicitly (or rely on automatic
+`git rev-parse --git-common-dir` discovery):
+
+```sh
+python3 tools/compare/compare_phase5.py --cpp-only \
+  --pages-dir /path/to/testdata/generated/pages \
+  --tessdata-dir /path/to/testdata/tessdata
+```
+
+### Compare Pure-Blood Binary Against C++ Tesseract 5.5.5
+
+```sh
+python3 tools/compare/compare_phase5.py --blood-bin <path/to/blood-tesseract> --runs 2
+```
+
+### Key Options & Validation Checks
+
+- `--cpp-only` / `--blood-bin PATH`: baseline-only or side-by-side comparison mode.
+- `--pages-dir DIR` / `--manifest PATH`: page corpus directory and manifest JSON.
+- `--tessdata-dir DIR` / `--traineddata lang=PATH`: repeatable model search paths and overrides (automatically merged into a temporary `--tessdata-dir` along with `pdf.ttf`, `configs/`, and `tessconfigs/`).
+- `--lang eng,fra,ara`: filter representative pages by language.
+- `--runs N`: repeat invocations `N` times for median/mean latency and peak RSS (`ru_maxrss` KB via `os.wait4`).
+- `--max-blood-vs-cpp-cer FLOAT`: fail if Blood vs C++ normalized `txt` (or LTR `pdf`) CER exceeds threshold.
+- `--out PATH`: structured JSON report path (default: `tools/compare/out/phase5_report.json`).
+- **Validators:**
+  - `txt`: non-empty UTF-8, page form-feeds on multi-page inputs, exact Myers CER/WER vs ground truth and C++.
+  - `tsv`: exact 12-column header & row widths, numeric ranges, page numbers, word text consistency with `txt`.
+  - `hocr`: well-formed XHTML, required classes (`ocr_page`, `ocr_carea`, `ocr_par`, `ocr_line`, `ocrx_word`), valid `bbox`, `dir="rtl"` on Arabic paragraphs, `ocrx_cinfo` (`hocr_char_boxes=1`), `x_fsize`/`ocrp_fsize` (`hocr_font_info=1`).
+  - `alto`: well-formed ALTO v3 XML (`http://www.loc.gov/standards/alto/ns-v3#`), `Layout`/`Page`/`PrintSpace`/`TextBlock`/`TextLine`/`String`, integer boxes, `WC` in `[0, 1]`.
+  - `pdf` & `textonly_pdf=1`: `%PDF-`/`%%EOF`, `qpdf --check` and page count when `qpdf`/`pdfinfo` are installed, no `/Subtype /Image` in text-only PDFs, `pdftotext` text extraction and CER/WER when `pdftotext` is installed.
+  - `makebox`, `wordstrbox`, `lstmbox`: exact box syntax, non-inverted coordinates, and 0-based page coverage.
