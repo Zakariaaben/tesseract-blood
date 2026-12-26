@@ -41,13 +41,14 @@ pub fn find_skew(bin: BinaryImage) -> SkewResult {
     if half.is_zero() {
         return none
     }
-    let quarter = halved(half, 1)
+    let quarter_columns = WordColumns.new(halved(half, 1))
+    let half_columns = WordColumns.new(half)
 
     let steps = (2.0f32 * SWEEP_RANGE_DEG / SWEEP_STEP_DEG).to_u32()
     let best_step: u32 = 0
     let best_score = -1.0f32
     for i in 0..steps + 1 {
-        let score = alignment_score(quarter, i.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG)
+        let score = alignment_score(quarter_columns, i.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG)
         if score > best_score {
             best_score = score
             best_step = i
@@ -58,13 +59,13 @@ pub fn find_skew(bin: BinaryImage) -> SkewResult {
     }
 
     let center = best_step.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG
-    let peak = alignment_score(half, center)
-    let worst = std.num.min(peak, alignment_score(half, center - SWEEP_STEP_DEG))
-    worst = std.num.min(worst, alignment_score(half, center + SWEEP_STEP_DEG))
+    let peak = alignment_score(half_columns, center)
+    let worst = std.num.min(peak, alignment_score(half_columns, center - SWEEP_STEP_DEG))
+    worst = std.num.min(worst, alignment_score(half_columns, center + SWEEP_STEP_DEG))
     let step = 0.5f32 * SWEEP_STEP_DEG
     while step >= SEARCH_MIN_STEP_DEG {
-        let left = alignment_score(half, center - step)
-        let right = alignment_score(half, center + step)
+        let left = alignment_score(half_columns, center - step)
+        let right = alignment_score(half_columns, center + step)
         worst = std.num.min(worst, std.num.min(left, right))
         // Recenter on the best of the three angles; on a tie the leftmost wins.
         if left >= peak && left >= right {
@@ -97,32 +98,26 @@ pub fn rotate_gray(img: GrayImage, angle_deg: f32, fill: u8) -> GrayImage {
     if angle.abs() < MIN_ROTATION {
         return img.clone()
     }
-    let width = img.width.to_u64()
-    let center_x = (img.width / 2).to_i64()
-    let center_y = (img.height / 2).to_i64()
-    let sin16 = (16.0f64 * angle.to_f64().sin()).to_f32()
-    let cos16 = (16.0f64 * angle.to_f64().cos()).to_f32()
+    if !has_small_positions(img.width, img.height) {
+        return rotate_gray_by_pixel(img, angle, fill)
+    }
+    let right = img.width.to_i32() - 1
+    let below = img.height.to_i32() - 1
+    // Source positions in sixteenths of a pixel.
+    let turn = Turn.new(img.width, img.height, angle, 16)
     let pixels: Vec<u8> = Vec.with_capacity(img.pixels.len())
-    for y in 0..img.height.to_i64() {
-        let down = (y - center_y).to_f32()
-        for x in 0..img.width.to_i64() {
-            let across = (x - center_x).to_f32()
-            // Source position relative to the center, in sixteenths of a pixel.
-            let sub_x = (across * cos16 + down * sin16).to_i64()
-            let sub_y = (down * cos16 - across * sin16).to_i64()
-            let src_x = center_x + (sub_x >> 4)
-            let src_y = center_y + (sub_y >> 4)
-            if src_x < 0 || src_y < 0 || src_x + 2 > img.width.to_i64() || src_y + 2 > img.height.to_i64() {
-                pixels.push(fill)
-                continue
-            }
-            let fx = (sub_x & 15).to_u32()
-            let fy = (sub_y & 15).to_u32()
-            let at = src_y.to_u64() * width + src_x.to_u64()
-            let top = (16 - fx) * img.pixels[at].to_u32() + fx * img.pixels[at + 1].to_u32()
-            let bottom = (16 - fx) * img.pixels[at + width].to_u32() + fx * img.pixels[at + width + 1].to_u32()
-            pixels.push((((16 - fy) * top + fy * bottom + 128) / 256).to_u8())
-        }
+    let line: Vec<u8> = Vec.filled(img.width.to_u64(), fill)
+    let corners = Corners.new(img.width)
+    for y in 0..img.height {
+        turn.aim(y)
+        // All four pixels that surround the position have to exist.
+        let inside = turn.inside { x, y => x >= 0 && y >= 0 && (x >> 4) < right && (y >> 4) < below }
+        std.slice.fill(mut line.view_of_mut(), fill)
+        let xs = turn.xs.view_of()[inside.start..inside.end]
+        let ys = turn.ys.view_of()[inside.start..inside.end]
+        corners.load(img, xs, ys)
+        corners.blend_into(mut line.slice_mut(inside.start, inside.end))
+        pixels.push_bytes(line)
     }
     GrayImage { width: img.width, height: img.height, pixels: move pixels }
 }
@@ -137,21 +132,26 @@ pub fn rotate_binary(bin: BinaryImage, angle_deg: f32) -> BinaryImage {
         return bin.clone()
     }
     if angle.abs() > MAX_SHEAR_ROTATION {
-        return rotate_by_sampling(bin, angle)
+        return if has_small_positions(bin.width, bin.height) {
+            rotate_by_sampling(bin, angle)
+        } else {
+            rotate_binary_by_pixel(bin, angle)
+        }
     }
+    let columns = shear_bands(bin.width, bin.width / 2, angle)
+    // Blank rows above and below take the place of the image's surroundings, so that no column
+    // moves out of range.
+    let margin: u64 = 0
+    for band in columns {
+        margin = std.num.max(margin, band.shift.abs().to_u64())
+    }
+    let rows_sheared = blank_binary(bin.width, bin.height + 2 * margin.to_u32())
     let width = bin.width.to_i32()
-    let height = bin.height.to_i32()
-    let rows_sheared = blank_binary(bin.width, bin.height)
     for band in shear_bands(bin.height, bin.height / 2, angle) {
         let y = band.start.to_i32()
-        rows_sheared.rasterop(-band.shift, y, width, band.len.to_i32(), .Src, bin, 0, y)
+        rows_sheared.rasterop(-band.shift, y + margin.to_i32(), width, band.len.to_i32(), .Src, bin, 0, y)
     }
-    let out = blank_binary(bin.width, bin.height)
-    for band in shear_bands(bin.width, bin.width / 2, angle) {
-        let x = band.start.to_i32()
-        out.rasterop(x, band.shift, band.len.to_i32(), height, .Src, rows_sheared, x, 0)
-    }
-    out
+    shear_columns(rows_sheared, margin, columns)
 }
 
 /// Levels the text lines of a binary page (matching `pixDeskew`). Pages skewed by less than 0.1
@@ -230,26 +230,80 @@ priv fn push_band(mut bands: Vec<ShearBand>, start: i64, end: i64, len: i64, shi
     }
 }
 
+/// Moves bands of columns down by their shifts. The source has `margin` more rows than the result
+/// at the top and at the bottom, and no band moves farther than that.
+priv fn shear_columns(src: BinaryImage, margin: u64, bands: Vec<ShearBand>) -> BinaryImage {
+    let wpl = src.wpl.to_u64()
+    let height = src.height.to_u64() - 2 * margin
+    // The pieces that make up each destination word, seen from its row's first word: one for
+    // every word, and one more for every band that starts inside a word.
+    let first: Vec<ColumnPiece> = Vec.filled(wpl, ColumnPiece { word: 0, ahead: 0, mask: 0 })
+    let others: Vec<ColumnPiece> = []
+    for band in bands {
+        for i in band.start / 32..(band.start + band.len - 1) / 32 + 1 {
+            let ahead = (margin.to_i64() - band.shift.to_i64()).to_u64() * wpl + i
+            let piece = ColumnPiece { word: i, ahead, mask: span_mask(i, band.start, band.start + band.len) }
+            if first[i].mask == 0 { first[i] = piece } else { others.push(piece) }
+        }
+    }
+    let words: Vec<u32> = Vec.with_capacity(height * wpl)
+    let line: Vec<u32> = Vec.filled(wpl, 0u32)
+    for y in 0..height {
+        let from = src.words.view_of()[y * wpl..src.words.len()]
+        for i in 0..std.num.min(first.len(), line.len()) {
+            line[i] = from[first[i].ahead] & first[i].mask
+        }
+        for piece in others {
+            line[piece.word] = line[piece.word] | (from[piece.ahead] & piece.mask)
+        }
+        append_words(mut words, line)
+    }
+    BinaryImage { width: src.width, height: height.to_u32(), wpl: src.wpl, words: move words }
+}
+
+/// The bits of a destination word that come from one source word.
+@derive(Copy)
+priv struct ColumnPiece {
+    /// Destination word in its row.
+    pub word: u64
+    /// Words between the start of the destination row's counterpart and the source word.
+    pub ahead: u64
+    pub mask: u32
+}
+
+/// A binary image with each column of words stored in one piece.
+priv struct WordColumns {
+    pub width: u32
+    pub height: u32
+    pub words: Vec<u32>
+}
+
+priv fn WordColumns.new(bin: BinaryImage) -> WordColumns {
+    let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_u64()
+    let words: Vec<u32> = Vec.with_capacity(bin.words.len())
+    for i in 0..wpl {
+        for y in 0..height {
+            words.push(bin.words[y * wpl + i])
+        }
+    }
+    WordColumns { width: bin.width, height: bin.height, words: move words }
+}
+
 /// Scores how well text runs along rows once columns are sheared by `angle_deg` around the left
 /// edge (`pixVShearCorner`, then `pixFindDifferentialSquareSum`). Counts the sheared rows
 /// directly instead of building the sheared image.
-priv fn alignment_score(bin: BinaryImage, angle_deg: f32) -> f32 {
-    let wpl = bin.wpl.to_u64()
+priv fn alignment_score(bin: WordColumns, angle_deg: f32) -> f32 {
     let height = bin.height.to_u64()
     let counts: Vec<u32> = Vec.filled(height, 0u32)
     for band in shear_bands(bin.width, 0, to_radians(angle_deg)) {
-        let first_word = band.start / 32
-        let last_word = (band.start + band.len - 1) / 32
         // Source row `y` lands on row `y + shift`; rows pushed off either end are lost.
-        let first_row = std.num.max(-band.shift.to_i64(), 0)
-        let end_row = std.num.min(height.to_i64(), height.to_i64() - band.shift.to_i64())
-        for i in first_word..last_word + 1 {
+        let up = std.num.min(std.num.max(-band.shift.to_i64(), 0).to_u64(), height)
+        let down = std.num.min(std.num.max(band.shift.to_i64(), 0).to_u64(), height)
+        for i in band.start / 32..(band.start + band.len - 1) / 32 + 1 {
             let mask = span_mask(i, band.start, band.start + band.len)
-            for y in first_row..end_row {
-                let bits = (bin.words[y.to_u64() * wpl + i] & mask).popcount()
-                let row = (y + band.shift.to_i64()).to_u64()
-                counts[row] = counts[row] + bits
-            }
+            let column = bin.words.view_of()[i * height..(i + 1) * height]
+            count_masked(mut counts.slice_mut(down, height - up), column[up..height - down], mask)
         }
     }
     // Skip rows at the top and bottom, where a mostly black page would add a false signal.
@@ -263,8 +317,47 @@ priv fn alignment_score(bin: BinaryImage, angle_deg: f32) -> f32 {
     score
 }
 
-/// Leptonica's `pixRotateBySampling`, bringing in background.
+/// Adds the number of set bits of each word under `mask`.
+priv fn count_masked(mut counts: [u32], words: [u32], mask: u32) {
+    let n = counts.len()
+    let row = words[0..n]
+    for i in 0..n {
+        counts[i] = counts[i].wrapping_add((row[i] & mask).popcount())
+    }
+}
+
+/// Leptonica's `pixRotateBySampling`, bringing in background. Requires `has_small_positions`.
 priv fn rotate_by_sampling(bin: BinaryImage, angle: f32) -> BinaryImage {
+    let out = blank_binary(bin.width, bin.height)
+    let width = bin.width.to_i32()
+    let height = bin.height.to_i32()
+    let wpl = bin.wpl.to_u64()
+    let turn = Turn.new(bin.width, bin.height, angle, 1)
+    // Where every source pixel is, counting all bits of the image from its first one.
+    let places: Vec<u32> = Vec.filled(bin.width.to_u64(), 0u32)
+    for y in 0..bin.height {
+        turn.aim(y)
+        let inside = turn.inside { x, y => x >= 0 && y >= 0 && x < width && y < height }
+        flat_places(mut places.view_of_mut(), turn.xs, turn.ys, 0, bin.wpl * 32)
+        let row = y.to_u64() * wpl
+        let i = inside.start
+        while i < inside.end {
+            // Collect the bits of one destination word.
+            let end = std.num.min((i / 32 + 1) * 32, inside.end)
+            let word: u32 = 0
+            for bit in places.view_of()[i..end] {
+                word = (word << 1) | (bin.words[(bit / 32).to_u64()].rotate_left(bit & 31) >> 31)
+            }
+            let at = row + i / 32
+            out.words[at] = word << ((32 - end % 32) % 32).to_u32()
+            i = end
+        }
+    }
+    out
+}
+
+/// `rotate_by_sampling` for an image of any size.
+priv fn rotate_binary_by_pixel(bin: BinaryImage, angle: f32) -> BinaryImage {
     let out = blank_binary(bin.width, bin.height)
     let center_x = (bin.width / 2).to_i64()
     let center_y = (bin.height / 2).to_i64()
@@ -286,4 +379,191 @@ priv fn rotate_by_sampling(bin: BinaryImage, angle: f32) -> BinaryImage {
         }
     }
     out
+}
+
+/// `rotate_gray` for an image of any size, with the angle in radians.
+priv fn rotate_gray_by_pixel(img: GrayImage, angle: f32, fill: u8) -> GrayImage {
+    let width = img.width.to_u64()
+    let center_x = (img.width / 2).to_i64()
+    let center_y = (img.height / 2).to_i64()
+    let sin16 = (16.0f64 * angle.to_f64().sin()).to_f32()
+    let cos16 = (16.0f64 * angle.to_f64().cos()).to_f32()
+    let pixels: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for y in 0..img.height.to_i64() {
+        let down = (y - center_y).to_f32()
+        for x in 0..img.width.to_i64() {
+            let across = (x - center_x).to_f32()
+            // Source position relative to the center, in sixteenths of a pixel.
+            let sub_x = (across * cos16 + down * sin16).to_i64()
+            let sub_y = (down * cos16 - across * sin16).to_i64()
+            let src_x = center_x + (sub_x >> 4)
+            let src_y = center_y + (sub_y >> 4)
+            if src_x < 0 || src_y < 0 || src_x + 2 > img.width.to_i64() || src_y + 2 > img.height.to_i64() {
+                pixels.push(fill)
+                continue
+            }
+            let fx = (sub_x & 15).to_u32()
+            let fy = (sub_y & 15).to_u32()
+            let at = src_y.to_u64() * width + src_x.to_u64()
+            let top = (16 - fx) * img.pixels[at].to_u32() + fx * img.pixels[at + 1].to_u32()
+            let bottom = (16 - fx) * img.pixels[at + width].to_u32() + fx * img.pixels[at + width + 1].to_u32()
+            pixels.push((((16 - fy) * top + fy * bottom + 128) / 256).to_u8())
+        }
+    }
+    GrayImage { width: img.width, height: img.height, pixels: move pixels }
+}
+
+/// Whether `Turn` can handle an image: positions, even in sixteenths, have to stay below 2^23 and
+/// pixel counts below 2^32.
+priv fn has_small_positions(width: u32, height: u32) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    w + h <= 1_000_000 && (w + 31) * h <= std.u32.MAX.to_u64()
+}
+
+/// The four source pixels around each position in a row, and how to weight them.
+///
+/// Picking pixels one by one and blending them all afterwards lets the blending be vectorized.
+priv struct Corners {
+    /// Index of the upper left pixel.
+    pub places: Vec<u32>
+    /// The upper two pixels, the left one in the low byte.
+    pub upper: Vec<u16>
+    pub lower: Vec<u16>
+    /// Weights of the right and of the lower pixels, in sixteenths.
+    pub right: Vec<u16>
+    pub down: Vec<u16>
+}
+
+priv fn Corners.new(width: u32) -> Corners {
+    let n = width.to_u64()
+    Corners {
+        places: Vec.filled(n, 0u32),
+        upper: Vec.filled(n, 0u16),
+        lower: Vec.filled(n, 0u16),
+        right: Vec.filled(n, 0u16),
+        down: Vec.filled(n, 0u16),
+    }
+}
+
+/// Fetches the pixels around positions in sixteenths of a pixel, all of them inside the image.
+priv fn Corners.load(mut corners: Corners, img: GrayImage, xs: [i32], ys: [i32]) {
+    let n = xs.len()
+    let width = img.width.to_u64()
+    flat_places(mut corners.places.slice_mut(0, n), xs, ys, 4, img.width)
+    low_bits(mut corners.right.slice_mut(0, n), xs)
+    low_bits(mut corners.down.slice_mut(0, n), ys)
+    let upper = corners.upper.slice_mut(0, n)
+    let lower = corners.lower.slice_mut(0, n)
+    let places = corners.places.view_of()[0..n]
+    for i in 0..n {
+        let at = places[i].to_u64()
+        upper[i] = std.bytes.load_u16_le(img.pixels, at)
+        lower[i] = std.bytes.load_u16_le(img.pixels, at + width)
+    }
+}
+
+/// Interpolates between the loaded pixels. No sum exceeds `256 * 255 + 128`.
+@overflow(wrap)
+priv fn Corners.blend_into(corners: Corners, mut out: [u8]) {
+    let n = out.len()
+    let upper = corners.upper.view_of()[0..n]
+    let lower = corners.lower.view_of()[0..n]
+    let right = corners.right.view_of()[0..n]
+    let down = corners.down.view_of()[0..n]
+    for i in 0..n {
+        let top = (16 - right[i]) * (upper[i] & 255) + right[i] * (upper[i] >> 8)
+        let bottom = (16 - right[i]) * (lower[i] & 255) + right[i] * (lower[i] >> 8)
+        out[i] = (((16 - down[i]) * top + down[i] * bottom + 128) >> 8).to_u8()
+    }
+}
+
+/// Turns pairs of positions with `fraction` extra bits into indexes for rows of `stride` items.
+/// Positions outside the image give meaningless indexes.
+@overflow(wrap)
+priv fn flat_places(mut out: [u32], xs: [i32], ys: [i32], fraction: i32, stride: u32) {
+    let n = out.len()
+    let columns = xs[0..n]
+    let rows = ys[0..n]
+    for i in 0..n {
+        out[i] = (rows[i] >> fraction).to_u32() * stride + (columns[i] >> fraction).to_u32()
+    }
+}
+
+/// The sixteenths in each position.
+priv fn low_bits(mut out: [u16], positions: [i32]) {
+    let n = out.len()
+    let from = positions[0..n]
+    for i in 0..n {
+        out[i] = (from[i] & 15).to_u16()
+    }
+}
+
+/// Where the pixels of one destination row come from in a rotation around the image center.
+/// Requires `has_small_positions`.
+priv struct Turn {
+    /// Source position of every destination pixel in the row last aimed at.
+    pub xs: Vec<i32>
+    pub ys: Vec<i32>
+    /// What a pixel's column adds to its source position.
+    priv across_x: Vec<f32>
+    priv across_y: Vec<f32>
+    priv sin: f32
+    priv cos: f32
+    /// Row of the center, and the center in position units.
+    priv center_row: i64
+    priv center_x: i32
+    priv center_y: i32
+}
+
+/// Prepares a rotation by `angle` with `units` position units per pixel.
+priv fn Turn.new(width: u32, height: u32, angle: f32, units: i32) -> Turn {
+    let sin = (units.to_f64() * angle.to_f64().sin()).to_f32()
+    let cos = (units.to_f64() * angle.to_f64().cos()).to_f32()
+    let center_column = (width / 2).to_i32()
+    let center_row = (height / 2).to_i32()
+    let across = [(x.to_i32() - center_column).to_f32() for x in 0..width]
+    Turn {
+        xs: Vec.filled(width.to_u64(), 0i32),
+        ys: Vec.filled(width.to_u64(), 0i32),
+        across_x: [a * cos for a in across],
+        across_y: [-a * sin for a in across],
+        sin,
+        cos,
+        center_row: center_row.to_i64(),
+        center_x: center_column * units,
+        center_y: center_row * units,
+    }
+}
+
+/// Computes the source positions of row `y`.
+priv fn Turn.aim(mut turn: Turn, y: u32) {
+    let down = (y.to_i64() - turn.center_row).to_f32()
+    let down_x = down * turn.sin
+    let down_y = down * turn.cos
+    offset_positions(mut turn.xs.view_of_mut(), turn.across_x, down_x, turn.center_x)
+    offset_positions(mut turn.ys.view_of_mut(), turn.across_y, down_y, turn.center_y)
+}
+
+/// The run of destination pixels whose source positions pass `accepts`. Positions move steadily
+/// along a row, so those inside the image are always in one run.
+priv fn Turn.inside(turn: Turn, accepts: (i32, i32) -> bool) -> Run {
+    let start: u64 = 0
+    let end = turn.xs.len()
+    while start < end && !accepts(turn.xs[start], turn.ys[start]) {
+        start += 1
+    }
+    while end > start && !accepts(turn.xs[end - 1], turn.ys[end - 1]) {
+        end -= 1
+    }
+    Run { start, end }
+}
+
+/// `center + (across + down).to_i32()` for every pixel of a row.
+priv fn offset_positions(mut out: [i32], across: [f32], down: f32, center: i32) {
+    let n = out.len()
+    let steps = across[0..n]
+    for i in 0..n {
+        out[i] = center.wrapping_add(whole(steps[i] + down))
+    }
 }

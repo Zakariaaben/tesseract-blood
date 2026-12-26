@@ -11,9 +11,7 @@ priv const HALFTONE_MIN_SIDE: u32 = 100
 pub fn dilate_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
     requires hsize >= 1 && vsize >= 1
 {
-    let out = bin.clone()
-    dilate_in_place(mut out, hsize, vsize)
-    out
+    dilated(bin, hsize, vsize)
 }
 
 /// Erodes with a solid `hsize x vsize` brick whose origin is `(hsize / 2, vsize / 2)` (matching
@@ -21,19 +19,14 @@ pub fn dilate_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
 pub fn erode_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
     requires hsize >= 1 && vsize >= 1
 {
-    let out = bin.clone()
-    erode_in_place(mut out, hsize, vsize)
-    out
+    eroded(bin, hsize, vsize)
 }
 
 /// Erodes, then dilates: removes foreground that cannot hold the brick (matching `pixOpenBrick`).
 pub fn open_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
     requires hsize >= 1 && vsize >= 1
 {
-    let out = bin.clone()
-    erode_in_place(mut out, hsize, vsize)
-    dilate_in_place(mut out, hsize, vsize)
-    out
+    dilated(eroded(bin, hsize, vsize), hsize, vsize)
 }
 
 /// Dilates, then erodes: fills background that cannot hold the brick (matching `pixCloseBrick`).
@@ -41,10 +34,7 @@ pub fn open_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
 pub fn close_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
     requires hsize >= 1 && vsize >= 1
 {
-    let out = bin.clone()
-    dilate_in_place(mut out, hsize, vsize)
-    erode_in_place(mut out, hsize, vsize)
-    out
+    eroded(dilated(bin, hsize, vsize), hsize, vsize)
 }
 
 /// Closes with a temporary border so that foreground at the image edge survives (matching
@@ -54,9 +44,7 @@ pub fn close_safe_brick(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage
 {
     // Whole words of border keep the copies word-aligned.
     let border = (std.num.max(hsize / 2, vsize / 2) + 31) / 32 * 32
-    let framed = bordered(bin, border)
-    dilate_in_place(mut framed, hsize, vsize)
-    erode_in_place(mut framed, hsize, vsize)
+    let framed = close_brick(bordered(bin, border), hsize, vsize)
     let margin = border.to_u64()
     copy_area(framed, Area {
         x0: margin,
@@ -117,17 +105,17 @@ pub fn morph_sequence(bin: BinaryImage, seq: str) -> BinaryImage fails { Error }
 pub fn seedfill_binary(seed: BinaryImage, mask: BinaryImage, connectivity: u8) -> BinaryImage
     requires connectivity == 4 || connectivity == 8
 {
-    let out = seed.clone()
-    let diagonal = connectivity == 8
+    let fill = Fill.new(seed)
     for _ in 0..SEEDFILL_MAX_PASSES {
-        let grew_down = fill_pass(mut out, mask, diagonal, .Down)
-        let grew_up = fill_pass(mut out, mask, diagonal, .Up)
+        let grew_down = fill.pass(mask, connectivity == 8, .Down)
+        let grew_up = fill.pass(mask, connectivity == 8, .Up)
         if !grew_down && !grew_up {
             break
         }
     }
-    clear_padding(mut out)
-    out
+    let Fill { image, .. } = move fill
+    clear_padding(mut image)
+    image
 }
 
 /// Distance of every foreground pixel to the nearest background, counted in 4- or 8-connected
@@ -138,37 +126,14 @@ pub fn distance_function(bin: BinaryImage, connectivity: u8) -> GrayImage
 {
     let width = bin.width.to_u64()
     let height = bin.height.to_u64()
-    let dist: Vec<u8> = Vec.with_capacity(width * height)
-    for y in 0..height {
-        let row = y * bin.wpl.to_u64()
-        for x in 0..width {
-            dist.push(if bit_at(bin.words, row, x) { 1u8 } else { 0u8 })
-        }
-    }
-    let diagonal = connectivity == 8
+    let dist = spread_bits(bin, 1, 0)
     // Foreground on the image's outline is one step from the outside, so only the interior changes.
     if width > 2 && height > 2 {
         for y in 1..height - 1 {
-            for x in 1..width - 1 {
-                let at = y * width + x
-                if dist[at] == 0 { continue }
-                let near = std.num.min(dist[at - width], dist[at - 1])
-                if diagonal {
-                    near = std.num.min(near, std.num.min(dist[at - width - 1], dist[at - width + 1]))
-                }
-                dist[at] = std.num.min(near, 254) + 1
-            }
+            measure_row(mut dist, bin, y, connectivity == 8, .Down)
         }
         for up in 1..height - 1 {
-            for back in 1..width - 1 {
-                let at = (height - 1 - up) * width + width - 1 - back
-                if dist[at] == 0 { continue }
-                let near = std.num.min(dist[at + width], dist[at + 1])
-                if diagonal {
-                    near = std.num.min(near, std.num.min(dist[at + width - 1], dist[at + width + 1]))
-                }
-                dist[at] = std.num.min(std.num.min(near, 254) + 1, dist[at])
-            }
+            measure_row(mut dist, bin, height - 1 - up, connectivity == 8, .Up)
         }
     }
     GrayImage { width: bin.width, height: bin.height, pixels: move dist }
@@ -194,9 +159,6 @@ pub fn gen_halftone_mask(bin: BinaryImage) -> BinaryImage {
 priv enum Join { Any, All }
 
 @derive(Copy, Eq)
-priv enum Axis { Horizontal, Vertical }
-
-@derive(Copy, Eq)
 priv enum FillDirection { Down, Up }
 
 /// One parsed `morph_sequence` operation.
@@ -219,36 +181,46 @@ priv fn bordered(bin: BinaryImage, border: u32) -> BinaryImage {
 }
 
 /// A pixel is set if any source pixel under the brick reflected around it is.
-priv fn dilate_in_place(mut bin: BinaryImage, hsize: u32, vsize: u32) {
-    gather(mut bin, .Horizontal, (hsize - 1) / 2, hsize / 2, .Any)
-    gather(mut bin, .Vertical, (vsize - 1) / 2, vsize / 2, .Any)
-    clear_padding(mut bin)
+priv fn dilated(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage {
+    let across = Reach { before: (hsize - 1) / 2, after: hsize / 2 }
+    let down = Reach { before: (vsize - 1) / 2, after: vsize / 2 }
+    gathered(bin, across, down, .Any)
 }
 
 /// A pixel stays set if every source pixel under the brick at it is.
-priv fn erode_in_place(mut bin: BinaryImage, hsize: u32, vsize: u32) {
-    gather(mut bin, .Horizontal, hsize / 2, (hsize - 1) / 2, .All)
-    gather(mut bin, .Vertical, vsize / 2, (vsize - 1) / 2, .All)
+priv fn eroded(bin: BinaryImage, hsize: u32, vsize: u32) -> BinaryImage {
+    let across = Reach { before: hsize / 2, after: (hsize - 1) / 2 }
+    let down = Reach { before: vsize / 2, after: (vsize - 1) / 2 }
+    gathered(bin, across, down, .All)
 }
 
-/// Joins every pixel with the `before` pixels preceding and the `after` pixels following it along
-/// `axis`. Pixels outside the image are background. May leave padding bits set.
-priv fn gather(mut bin: BinaryImage, axis: Axis, before: u32, after: u32, join: Join) {
-    gather_one_way(mut bin, axis, after.to_i64(), 1, join)
-    gather_one_way(mut bin, axis, before.to_i64(), -1, join)
+/// How many pixels before and after a pixel a brick covers along one axis.
+@derive(Copy)
+priv struct Reach {
+    pub before: u32
+    pub after: u32
 }
 
-/// Doubles the joined length each round, so a brick of `n` pixels takes about `log2(n)` passes.
-priv fn gather_one_way(mut bin: BinaryImage, axis: Axis, reach: i64, sign: i64, join: Join) {
-    let covered: i64 = 1
-    while covered < reach + 1 {
-        let step = std.num.min(covered, reach + 1 - covered)
-        match axis {
-            .Horizontal => join_columns(mut bin, sign * step, join),
-            .Vertical => join_rows(mut bin, sign * step, join),
-        }
-        covered += step
+/// Shortens a reach that ends outside every image of `len` pixels anyway.
+priv fn Reach.within(reach: Reach, len: u32) -> Reach {
+    Reach { before: std.num.min(reach.before, len), after: std.num.min(reach.after, len) }
+}
+
+/// Number of pixels joined.
+priv fn Reach.span(reach: Reach) -> u64 {
+    reach.before.to_u64() + reach.after.to_u64() + 1
+}
+
+/// Joins every pixel with its neighbors within `across` columns and `down` rows. Pixels outside
+/// the image are background.
+priv fn gathered(bin: BinaryImage, across: Reach, down: Reach, join: Join) -> BinaryImage {
+    let columns = across.within(bin.width)
+    let rows = down.within(bin.height)
+    if columns.span() == 1 {
+        return joined_rows(bin, rows, join)
     }
+    let level = joined_columns(bin, columns, join)
+    if rows.span() == 1 { level } else { joined_rows(level, rows, join) }
 }
 
 @inline
@@ -256,40 +228,148 @@ priv fn joined(join: Join, a: u32, b: u32) -> u32 {
     if join == .Any { a | b } else { a & b }
 }
 
-/// Joins every pixel with the one `offset` columns to its right (left if negative).
-priv fn join_columns(mut bin: BinaryImage, offset: i64, join: Join) {
+/// Joins horizontal neighbors a row at a time.
+///
+/// The row moves right by `reach.before` pixels first, so that pixel `x` needs the `span` pixels
+/// from `x` on. Joining a row with itself moved by 1, 2, 4, ... pixels doubles how many of those
+/// every pixel stands for, and one last overlapping move reaches exactly `span`.
+priv fn joined_columns(bin: BinaryImage, reach: Reach, join: Join) -> BinaryImage {
     let wpl = bin.wpl.to_u64()
-    let skip = offset >> 5
-    let shift = (offset & 31).to_u32()
+    let span = reach.span()
+    let lead_words = reach.before.to_u64() / 32
+    let lead_bits = reach.before % 32
+    // Words that can hold pixels after the move, then zeros for the joins to read.
+    let used = wpl + lead_words + 1
+    let line: Vec<u32> = Vec.filled(used + span / 32 + 2, 0u32)
+    let last_line = line.clone()
+    let out = blank_binary(bin.width, bin.height)
     for y in 0..bin.height.to_u64() {
-        let row = y * wpl
-        for n in 0..wpl {
-            // Walk away from the pixels being read, which must still hold their old values.
-            let i = if offset > 0 { n } else { wpl - 1 - n }
-            let other = shifted_word(bin.words, row, bin.wpl, i.to_i64() + skip, shift)
-            bin.words[row + i] = joined(join, bin.words[row + i], other)
+        let row = bin.words.view_of()[y * wpl..(y + 1) * wpl]
+        std.slice.fill(mut line.slice_mut(0, lead_words), 0u32)
+        shift_right(mut line.slice_mut(lead_words, used), row, lead_bits)
+        let covered: u64 = 1
+        while 2 * covered < span {
+            std.mem.swap(mut line, mut last_line)
+            join_ahead(mut line.slice_mut(0, used), last_line, covered, join)
+            covered = 2 * covered
         }
+        join_ahead(mut out.words.slice_mut(y * wpl, (y + 1) * wpl), line, span - covered, join)
+    }
+    clear_padding(mut out)
+    out
+}
+
+/// Writes `row` moved right by `bits < 32` pixels, which takes one more word.
+priv fn shift_right(mut out: [u32], row: [u32], bits: u32) {
+    let n = row.len()
+    out[0] = row[0] >> bits
+    // Shifting by 31 and 1 more drops every bit when `bits` is 0.
+    let before = row[0..n - 1]
+    let after = row[1..n]
+    for i in 0..std.num.min(out.len() - 1, n - 1) {
+        out[i + 1] = (after[i] >> bits) | ((before[i] << (31 - bits)) << 1)
+    }
+    out[n] = (row[n - 1] << (31 - bits)) << 1
+}
+
+/// Joins every pixel of `row` with the one `ahead` pixels to its right.
+priv fn join_ahead(mut out: [u32], row: [u32], ahead: u64, join: Join) {
+    let n = out.len()
+    let skip = ahead / 32
+    let shift = (ahead % 32).to_u32()
+    let here = row[0..n]
+    let near = row[skip..skip + n]
+    let far = row[skip + 1..skip + 1 + n]
+    for i in 0..n {
+        let other = (near[i] << shift) | ((far[i] >> 1) >> (31 - shift))
+        out[i] = joined(join, here[i], other)
     }
 }
 
-/// Joins every pixel with the one `offset` rows below it (above if negative).
-priv fn join_rows(mut bin: BinaryImage, offset: i64, join: Join) {
+/// Joins vertical neighbors in a constant number of steps per row for any reach (van Herk, Gil
+/// and Werman).
+///
+/// Source rows are split into blocks of `span`. The window of any output row starts in one block
+/// and ends before the same place in the next, so joining the rest of the first block with the
+/// start of the second covers it.
+priv fn joined_rows(bin: BinaryImage, reach: Reach, join: Join) -> BinaryImage {
     let wpl = bin.wpl.to_u64()
-    let height = bin.height.to_i64()
-    for n in 0..height {
-        let y = if offset > 0 { n } else { height - 1 - n }
-        let row = y.to_u64() * wpl
-        let other = y + offset
-        if other >= 0 && other < height {
-            let other_row = other.to_u64() * wpl
-            for i in 0..wpl {
-                bin.words[row + i] = joined(join, bin.words[row + i], bin.words[other_row + i])
-            }
-        } else if join == .All {
-            for i in 0..wpl {
-                bin.words[row + i] = 0
-            }
+    let height = bin.height.to_u64()
+    let span = reach.span()
+    if span == 1 {
+        return bin.clone()
+    }
+    let lead = reach.before.to_u64()
+    let identity = if join == .Any { 0u32 } else { std.u32.MAX }
+    // `tails[k]` joins the first block's rows from `k` on.
+    let tails: Vec<u32> = Vec.filled(span * wpl, 0u32)
+    let run: Vec<u32> = Vec.filled(wpl, identity)
+    let words: Vec<u32> = Vec.with_capacity(height * wpl)
+    let line: Vec<u32> = Vec.filled(wpl, 0u32)
+    let first: u64 = 0
+    while first < height {
+        std.slice.fill(mut run.view_of_mut(), identity)
+        for back in 0..span {
+            let k = span - 1 - back
+            join_row(mut run, bin, first + k, lead, join)
+            tails.items.copy_from_slice(k * wpl, run, 0, wpl)
         }
+        std.slice.fill(mut run.view_of_mut(), identity)
+        for k in 0..std.num.min(span, height - first) {
+            join_words(mut line.view_of_mut(), tails.view_of()[k * wpl..(k + 1) * wpl], run, join)
+            append_words(mut words, line)
+            join_row(mut run, bin, first + span + k, lead, join)
+        }
+        first += span
+    }
+    BinaryImage { width: bin.width, height: bin.height, wpl: bin.wpl, words: move words }
+}
+
+/// Joins `run` with row `y - lead` of the image, which is background outside of it.
+priv fn join_row(mut run: Vec<u32>, bin: BinaryImage, y: u64, lead: u64, join: Join) {
+    if y < lead || y - lead >= bin.height.to_u64() {
+        if join == .All {
+            std.slice.fill(mut run.view_of_mut(), 0u32)
+        }
+        return
+    }
+    let start = (y - lead) * bin.wpl.to_u64()
+    let row = bin.words.view_of()[start..start + run.len()]
+    for i in 0..row.len() {
+        run[i] = joined(join, run[i], row[i])
+    }
+}
+
+/// `out = a joined with b`.
+priv fn join_words(mut out: [u32], a: [u32], b: [u32], join: Join) {
+    let n = out.len()
+    let left = a[0..n]
+    let right = b[0..n]
+    for i in 0..n {
+        out[i] = joined(join, left[i], right[i])
+    }
+}
+
+/// A seed fill in progress.
+priv struct Fill {
+    pub image: BinaryImage
+    /// Passes run so far.
+    pub passes: u64
+    /// For every row, the pass that last changed it, counting from 1.
+    pub changed_in: Vec<u64>
+    /// Copy of the row that was visited before the current one, with a zero word at both ends.
+    pub near: Vec<u32>
+    /// The current row before filling along it.
+    pub entered: Vec<u32>
+}
+
+priv fn Fill.new(seed: BinaryImage) -> Fill {
+    Fill {
+        image: seed.clone(),
+        passes: 0,
+        changed_in: Vec.filled(seed.height.to_u64(), 0u64),
+        near: Vec.filled(seed.wpl.to_u64() + 2, 0u32),
+        entered: Vec.filled(seed.wpl.to_u64(), 0u32),
     }
 }
 
@@ -297,59 +377,155 @@ priv fn join_rows(mut bin: BinaryImage, offset: i64, join: Join) {
 ///
 /// A `.Down` pass goes in reading order and spreads from the row above and the word to the left,
 /// an `.Up` pass the other way round. Within a word the fill always runs to completion.
-priv fn fill_pass(
-    mut out: BinaryImage,
-    mask: BinaryImage,
-    diagonal: bool,
-    direction: FillDirection,
-) -> bool {
-    let rows = std.num.min(out.height, mask.height).to_u64()
-    let cols = std.num.min(out.wpl, mask.wpl).to_u64()
-    let wpl = out.wpl.to_u64()
+///
+/// Filling a row again from the same neighbors changes nothing, so a row is skipped if neither it
+/// nor the row it takes pixels from has changed since the last pass in the same direction.
+priv fn Fill.pass(mut fill: Fill, mask: BinaryImage, diagonal: bool, direction: FillDirection) -> bool {
+    let rows = std.num.min(fill.image.height, mask.height).to_u64()
+    let cols = std.num.min(fill.image.wpl, mask.wpl).to_u64()
+    let wpl = fill.image.wpl.to_u64()
     let down = direction == .Down
+    fill.passes += 1
     let changed = false
     for r in 0..rows {
         let y = if down { r } else { rows - 1 - r }
-        let row = y * wpl
-        let mask_row = y * mask.wpl.to_u64()
-        for c in 0..cols {
-            let j = if down { c } else { cols - 1 - c }
-            let old = out.words[row + j]
-            let word = old
-            if r > 0 {
-                let near = if down { row - wpl } else { row + wpl }
-                let across = out.words[near + j]
-                word = word | across
-                if diagonal {
-                    word = word | (across << 1) | (across >> 1)
-                    if j > 0 {
-                        word = word | (out.words[near + j - 1] << 31)
-                    }
-                    if j + 1 < cols {
-                        word = word | (out.words[near + j + 1] >> 31)
-                    }
-                }
-            }
-            if c > 0 {
-                word = word | if down { out.words[row + j - 1] << 31 } else { out.words[row + j + 1] >> 31 }
-            }
-            let allowed = mask.words[mask_row + j]
-            word = word & allowed
-            while true {
-                let wider = (word | (word >> 1) | (word << 1)) & allowed
-                if wider == word { break }
-                word = wider
-            }
-            if word != old {
-                out.words[row + j] = word
-                // Padding can fill when the mask is wider than the seed, but it is not a change.
-                if (word ^ old) & span_mask(j, 0, out.width.to_u64()) != 0 {
-                    changed = true
-                }
+        let near_y = if r == 0 { y } else if down { y - 1 } else { y + 1 }
+        let is_settled = fill.changed_in[y] + 2 <= fill.passes && fill.changed_in[near_y] + 2 <= fill.passes
+        if fill.passes > 2 && is_settled { continue }
+
+        if r > 0 {
+            fill.near.items.copy_from_slice(1, fill.image.words, near_y * wpl, cols)
+        } else {
+            std.slice.fill(mut fill.near.view_of_mut(), 0u32)
+        }
+        let row = fill.image.words.slice_mut(y * wpl, y * wpl + cols)
+        let start = y * mask.wpl.to_u64()
+        let allowed = mask.words.view_of()[start..start + cols]
+        enter_row(mut fill.entered.slice_mut(0, cols), row, fill.near.view_of()[0..cols + 2], allowed, diagonal)
+        // The row's visible words are those of the image; the last one may end in padding.
+        let visible = span_mask(cols - 1, 0, fill.image.width.to_u64())
+        match fill_row(mut row, fill.entered, allowed, direction, visible) {
+            .None => {}
+            .Padding => fill.changed_in[y] = fill.passes,
+            .Pixels => {
+                fill.changed_in[y] = fill.passes
+                changed = true
             }
         }
     }
     changed
+}
+
+/// What a fill changed in a row. Padding can fill when the mask is wider than the seed.
+@derive(Copy, Eq)
+priv enum RowChange { None, Padding, Pixels }
+
+/// Adds to a row the pixels that spread from the row next to it, within `allowed`.
+priv fn enter_row(mut entered: [u32], row: [u32], near: [u32], allowed: [u32], diagonal: bool) {
+    let n = entered.len()
+    let old = row[0..n]
+    let open = allowed[0..n]
+    let across = near[1..n + 1]
+    if !diagonal {
+        for i in 0..n {
+            entered[i] = (old[i] | across[i]) & open[i]
+        }
+        return
+    }
+    let before = near[0..n]
+    let after = near[2..n + 2]
+    for i in 0..n {
+        let spread = across[i] | (across[i] << 1) | (across[i] >> 1) | (before[i] << 31) | (after[i] >> 31)
+        entered[i] = (old[i] | spread) & open[i]
+    }
+}
+
+/// Fills along a row, one word after the other, and stores the result in `row`.
+priv fn fill_row(
+    mut row: [u32],
+    entered: [u32],
+    allowed: [u32],
+    direction: FillDirection,
+    visible: u32,
+) -> RowChange {
+    let n = row.len()
+    let open = allowed[0..n]
+    let start = entered[0..n]
+    let down = direction == .Down
+    // The pixel that the last word passes on.
+    let carry: u32 = 0
+    let changed: u32 = 0
+    let changed_last: u32 = 0
+    for c in 0..n {
+        let i = if down { c } else { n - 1 - c }
+        let word = start[i] | (carry & open[i])
+        if word != 0 {
+            word = flood_word(word, open[i])
+        }
+        carry = if down { word << 31 } else { word >> 31 }
+        let diff = word ^ row[i]
+        if i + 1 == n { changed_last = diff } else { changed = changed | diff }
+        row[i] = word
+    }
+    if changed != 0 || changed_last & visible != 0 {
+        .Pixels
+    } else if changed_last != 0 {
+        .Padding
+    } else {
+        .None
+    }
+}
+
+/// Completes every run of `open` that contains a pixel of `word`, which lies within `open`.
+@inline
+@overflow(wrap)
+priv fn flood_word(word: u32, open: u32) -> u32 {
+    if ((word << 1) | (word >> 1)) & open & ~word == 0 {
+        return word
+    }
+    // Adding the seeds carries each run's lowest one through the rest of the run to its left.
+    let left = (((open + word) ^ open) | word) & open
+    // From there on, cover twice the distance to the right each time.
+    let filled = left | (open & (left >> 1))
+    let path = open & (open >> 1)
+    filled = filled | (path & (filled >> 2))
+    path = path & (path >> 2)
+    filled = filled | (path & (filled >> 4))
+    path = path & (path >> 4)
+    filled = filled | (path & (filled >> 8))
+    path = path & (path >> 8)
+    filled | (path & (filled >> 16))
+}
+
+/// Updates the distances of the interior pixels of row `y` from the neighbors that a `.Down` pass in
+/// reading order, or an `.Up` pass the other way round, visits before them.
+priv fn measure_row(mut dist: Vec<u8>, bin: BinaryImage, y: u64, diagonal: bool, direction: FillDirection) {
+    let width = bin.width.to_u64()
+    let down = direction == .Down
+    let row = y * width
+    let near_row = if down { row - width } else { row + width }
+    let from: u64 = 0
+    // Background keeps its distance of 0, so only runs of foreground need a look.
+    while next_run(bin.words, y * bin.wpl.to_u64(), width, from) is .Some(run) {
+        let start = std.num.max(run.start, 1)
+        let end = std.num.min(run.end, width - 1)
+        from = run.end
+        if start >= end { continue }
+        // Distance of the pixel before, in the direction of the pass.
+        let last = if down { dist[row + start - 1] } else { dist[row + end] }
+        for i in 0..end - start {
+            let x = if down { start + i } else { end - 1 - i }
+            let near = std.num.min(dist[near_row + x], last)
+            if diagonal {
+                near = std.num.min(near, std.num.min(dist[near_row + x - 1], dist[near_row + x + 1]))
+            }
+            last = std.num.min(near, 254) + 1
+            if !down {
+                last = std.num.min(last, dist[row + x])
+            }
+            dist[row + x] = last
+        }
+    }
 }
 
 /// Parses and validates a whole sequence, one `MorphStep` per operation or reduction level.

@@ -41,7 +41,7 @@ priv fn scale_samples(src: [u8], from: Frame, scale_x: f32, scale_y: f32) -> Sam
         // Leptonica has separate code for doubling and quadrupling, which drops the fraction of a
         // gray level instead of rounding it.
         let is_exact = scale_x == scale_y && (scale_x == 2.0f32 || scale_x == 4.0f32)
-        let values = interpolate(src, from, to, if is_exact { 0u32 } else { 128u32 })
+        let values = interpolate(src, from, to, if is_exact { 0u16 } else { 128u16 })
         return Samples { frame: to, values: if larger < 1.4 { sharpen(values, to, 2, 0.4f32) } else { values } }
     }
     let small = if smaller.to_f64() < 0.02 {
@@ -110,25 +110,125 @@ priv fn Stop.at(index: u64, from_len: u64, to_len: u64) -> Stop {
 
 /// Bilinear interpolation (`pixScaleGrayLI`, `pixScaleColorLI`), adding `rounding` to each sum of
 /// 256 parts before dividing.
-priv fn interpolate(src: [u8], from: Frame, to: Frame, rounding: u32) -> Vec<u8> {
+priv fn interpolate(src: [u8], from: Frame, to: Frame, rounding: u16) -> Vec<u8> {
     let stride = from.stride()
-    let columns = [Stop.at(x, from.width, to.width) for x in 0..to.width]
+    let stretch = Stretch.new(from, to)
+    // Neighboring destination rows mostly share their source rows, so keep the last two stretched.
+    let upper: Vec<u16> = Vec.filled(to.stride(), 0u16)
+    let lower = upper.clone()
+    let upper_at: Option<u64> = .None
+    let lower_at: Option<u64> = .None
+    let line: Vec<u8> = Vec.filled(to.stride(), 0u8)
     let out: Vec<u8> = Vec.with_capacity(to.stride() * to.height)
     for y in 0..to.height {
         let row = Stop.at(y, from.height, to.height)
-        let upper = src[row.near * stride..(row.near + 1) * stride]
-        let lower = src[row.far * stride..(row.far + 1) * stride]
-        for column in columns {
-            let near = column.near * from.channels
-            let far = column.far * from.channels
-            for c in 0..from.channels {
-                let above = upper[near + c].to_u32() * (16 - column.part) + upper[far + c].to_u32() * column.part
-                let below = lower[near + c].to_u32() * (16 - column.part) + lower[far + c].to_u32() * column.part
-                out.push(((above * (16 - row.part) + below * row.part + rounding) / 256).to_u8())
+        if lower_at == .Some(row.near) {
+            std.mem.swap(mut upper, mut lower)
+            std.mem.swap(mut upper_at, mut lower_at)
+        }
+        if upper_at != .Some(row.near) {
+            stretch.apply(mut upper.view_of_mut(), src[row.near * stride..(row.near + 1) * stride])
+            upper_at = .Some(row.near)
+        }
+        if lower_at != .Some(row.far) {
+            stretch.apply(mut lower.view_of_mut(), src[row.far * stride..(row.far + 1) * stride])
+            lower_at = .Some(row.far)
+        }
+        blend_rows(mut line.view_of_mut(), upper, lower, row.part.to_u16(), rounding)
+        out.push_bytes(line)
+    }
+    out
+}
+
+/// How to interpolate along rows.
+priv enum Stretch {
+    /// Gray pixels twice as wide.
+    Double
+    /// Gray pixels four times as wide.
+    Quadruple
+    /// Any width, with the source of every destination sample.
+    General { near: Vec<u32>, far: Vec<u32>, part: Vec<u16> }
+}
+
+priv fn Stretch.new(from: Frame, to: Frame) -> Stretch {
+    // Up to this width, positions in `f32` are exact.
+    if from.channels == 1 && to.width <= 16_777_216 {
+        if to.width == 2 * from.width {
+            return .Double
+        }
+        if to.width == 4 * from.width {
+            return .Quadruple
+        }
+    }
+    let near: Vec<u32> = Vec.with_capacity(to.stride())
+    let far: Vec<u32> = Vec.with_capacity(to.stride())
+    let part: Vec<u16> = Vec.with_capacity(to.stride())
+    for x in 0..to.width {
+        let stop = Stop.at(x, from.width, to.width)
+        for c in 0..from.channels {
+            near.push((stop.near * from.channels + c).to_u32())
+            far.push((stop.far * from.channels + c).to_u32())
+            part.push(stop.part.to_u16())
+        }
+    }
+    .General { near: move near, far: move far, part: move part }
+}
+
+/// Interpolates along `row`, in sixteenths of a gray level.
+priv fn Stretch.apply(stretch: Stretch, mut out: [u16], row: [u8]) {
+    let last = row.len() - 1
+    match stretch {
+        .Double => {
+            let near = row[0..last]
+            let far = row[1..last + 1]
+            for i in 0..std.num.min(last, out.len() / 2) {
+                let a = near[i].to_u16()
+                let b = far[i].to_u16()
+                out[2 * i] = 16 * a
+                out[2 * i + 1] = 8 * (a + b)
+            }
+            for k in 0..2u64 {
+                out[2 * last + k] = 16 * row[last].to_u16()
+            }
+        }
+        .Quadruple => {
+            let near = row[0..last]
+            let far = row[1..last + 1]
+            for i in 0..std.num.min(last, out.len() / 4) {
+                let a = near[i].to_u16()
+                let b = far[i].to_u16()
+                out[4 * i] = 16 * a
+                out[4 * i + 1] = 12 * a + 4 * b
+                out[4 * i + 2] = 8 * (a + b)
+                out[4 * i + 3] = 4 * a + 12 * b
+            }
+            for k in 0..4u64 {
+                out[4 * last + k] = 16 * row[last].to_u16()
+            }
+        }
+        .General { near, far, part } => {
+            let n = out.len()
+            let from = near.view_of()[0..n]
+            let to = far.view_of()[0..n]
+            let weight = part.view_of()[0..n]
+            for i in 0..n {
+                let a = row[from[i].to_u64()].to_u16()
+                let b = row[to[i].to_u64()].to_u16()
+                out[i] = a.wrapping_mul(16 - weight[i]).wrapping_add(b.wrapping_mul(weight[i]))
             }
         }
     }
-    out
+}
+
+/// Interpolates between two rows in sixteenths of a gray level. No sum exceeds `256 * 255 + 128`.
+@overflow(wrap)
+priv fn blend_rows(mut out: [u8], upper: [u16], lower: [u16], part: u16, rounding: u16) {
+    let n = out.len()
+    let above = upper[0..n]
+    let below = lower[0..n]
+    for i in 0..n {
+        out[i] = ((above[i] * (16 - part) + below[i] * part + rounding) >> 8).to_u8()
+    }
 }
 
 /// The part of a source axis that a destination pixel covers, in sixteenths of a source pixel.
@@ -174,38 +274,116 @@ priv fn Extent.weight(extent: Extent, at: u64) -> u32 {
 priv fn average_areas(src: [u8], from: Frame, to: Frame) -> Vec<u8> {
     let stride = from.stride()
     let columns = [Extent.at(x, from.width, to.width) for x in 0..to.width]
+    // Where the area reaches the last source row or column, Leptonica copies the pixel at its top
+    // left instead of averaging. Those columns come last.
+    let averaged = columns.len()
+    while averaged > 0 && columns[averaged - 1].last() + 1 >= from.width {
+        averaged -= 1
+    }
+    let terms = AreaTerms.new(columns.view_of()[0..averaged], from.channels)
     let sums: Vec<u32> = Vec.filled(stride, 0u32)
+    let totals: Vec<u32> = Vec.filled(stride + from.channels, 0u32)
+    let areas: Vec<u32> = Vec.filled(averaged * from.channels, 0u32)
+    let line: Vec<u8> = Vec.filled(to.stride(), 0u8)
     let out: Vec<u8> = Vec.with_capacity(to.stride() * to.height)
     for y in 0..to.height {
         let rows = Extent.at(y, from.height, to.height)
         let first_row = src[rows.first() * stride..(rows.first() + 1) * stride]
-        let is_last_row = rows.last() + 1 >= from.height
-        if !is_last_row {
+        let copied_from = if rows.last() + 1 >= from.height { 0 } else { averaged }
+        if copied_from > 0 {
             clear_sums(mut sums)
             for row in rows.first()..rows.last() + 1 {
                 add_row(mut sums, src[row * stride..(row + 1) * stride], rows.weight(row))
             }
+            running_totals(mut totals.view_of_mut(), sums, from.channels)
+            terms.sum_into(mut areas.view_of_mut(), sums, totals)
+            let scale = 1.0 / (rows.end - rows.start).to_f64()
+            divide_areas(mut line.view_of_mut(), areas, terms.inverse_widths, scale)
         }
-        for column in columns {
-            // Where the area reaches the last source row or column, Leptonica copies the pixel at
-            // its top left instead of averaging.
-            if is_last_row || column.last() + 1 >= from.width {
-                for c in 0..from.channels {
-                    out.push(first_row[column.first() * from.channels + c])
-                }
-                continue
-            }
-            let area = ((column.end - column.start) * (rows.end - rows.start)).to_u32()
+        for x in copied_from..to.width {
             for c in 0..from.channels {
-                let sum: u32 = 0
-                for x in column.first()..column.last() + 1 {
-                    sum += sums[x * from.channels + c] * column.weight(x)
-                }
-                out.push(((sum + 128) / area).to_u8())
+                line[x * from.channels + c] = first_row[columns[x].first() * from.channels + c]
             }
         }
+        out.push_bytes(line)
     }
     out
+}
+
+/// How to weight the column sums under every destination sample of a row.
+priv struct AreaTerms {
+    /// The first and the last column, whose edges may be covered in part.
+    pub first: Vec<u32>
+    pub last: Vec<u32>
+    pub first_weight: Vec<u32>
+    pub last_weight: Vec<u32>
+    /// One divided by the covered width.
+    pub inverse_widths: Vec<f64>
+}
+
+priv fn AreaTerms.new(columns: [Extent], channels: u64) -> AreaTerms {
+    let terms = AreaTerms { first: [], last: [], first_weight: [], last_weight: [], inverse_widths: [] }
+    for column in columns {
+        for c in 0..channels {
+            let is_single = column.last() == column.first()
+            terms.first.push((column.first() * channels + c).to_u32())
+            terms.last.push((column.last() * channels + c).to_u32())
+            terms.first_weight.push(column.weight(column.first()))
+            terms.last_weight.push(if is_single { 0 } else { column.weight(column.last()) })
+            terms.inverse_widths.push(1.0 / (column.end - column.start).to_f64())
+        }
+    }
+    terms
+}
+
+/// Weights the columns under every sample. `totals` holds the running totals of `sums`, which
+/// give everything between the first and the last column in one step.
+priv fn AreaTerms.sum_into(terms: AreaTerms, mut out: [u32], sums: [u32], totals: [u32]) {
+    let channels = totals.len() - sums.len()
+    let n = out.len()
+    let firsts = terms.first.view_of()[0..n]
+    let lasts = terms.last.view_of()[0..n]
+    let first_weights = terms.first_weight.view_of()[0..n]
+    let last_weights = terms.last_weight.view_of()[0..n]
+    for i in 0..n {
+        let first = firsts[i].to_u64()
+        let last = lasts[i].to_u64()
+        let between = totals[last].wrapping_sub(totals[std.num.min(first + channels, last)])
+        out[i] = sums[first]
+            .wrapping_mul(first_weights[i])
+            .wrapping_add(sums[last].wrapping_mul(last_weights[i]))
+            .wrapping_add(between << 4)
+    }
+}
+
+/// Stores in `totals[i + channels]` the sum of the samples up to `i` in the same channel. Totals
+/// may wrap; their differences stay exact.
+priv fn running_totals(mut totals: [u32], sums: [u32], channels: u64) {
+    if channels == 1 {
+        let total: u32 = 0
+        for i in 0..std.num.min(sums.len(), totals.len() - 1) {
+            total = total.wrapping_add(sums[i])
+            totals[i + 1] = total
+        }
+        return
+    }
+    for i in 0..sums.len() {
+        totals[i + channels] = totals[i].wrapping_add(sums[i])
+    }
+}
+
+/// `(areas[i] + 128) / area` for `area = 1 / (inverse_widths[i] * inverse_height)`.
+///
+/// Another half added to the dividend keeps the exact quotient at least `0.5 / area` away from the
+/// next integer, far more than the rounding errors here, so truncation gives the integer quotient.
+priv fn divide_areas(mut out: [u8], areas: [u32], inverse_widths: [f64], inverse_height: f64) {
+    let n = std.num.min(out.len(), areas.len())
+    let from = areas[0..n]
+    let scales = inverse_widths[0..n]
+    for i in 0..n {
+        let dividend = exact_f64(from[i].to_u64()) + 128.5
+        out[i] = whole_f64(dividend * scales[i] * inverse_height).to_u8()
+    }
 }
 
 /// How often to halve an image for the scales that Leptonica treats as repeated halving.
@@ -239,20 +417,38 @@ priv fn halved_once(src: [u8], from: Frame) -> Samples fails { Error } {
         fail .EmptyImage
     }
     let stride = from.stride()
+    let line: Vec<u8> = Vec.filled(to.stride(), 0u8)
     let values: Vec<u8> = Vec.with_capacity(to.stride() * to.height)
     for y in 0..to.height {
         let upper = src[2 * y * stride..(2 * y + 1) * stride]
         let lower = src[(2 * y + 1) * stride..(2 * y + 2) * stride]
-        for x in 0..to.width {
-            for c in 0..from.channels {
-                let left = 2 * x * from.channels + c
-                let right = left + from.channels
-                let sum = upper[left].to_u32() + upper[right].to_u32() + lower[left].to_u32() + lower[right].to_u32()
-                values.push((sum / 4).to_u8())
+        if from.channels == 1 {
+            halve_gray(mut line.view_of_mut(), upper, lower)
+        } else {
+            for x in 0..to.width {
+                for c in 0..from.channels {
+                    let left = 2 * x * from.channels + c
+                    let right = left + from.channels
+                    let sum = upper[left].to_u32() + upper[right].to_u32() + lower[left].to_u32() + lower[right].to_u32()
+                    line[x * from.channels + c] = (sum / 4).to_u8()
+                }
             }
         }
+        values.push_bytes(line)
     }
     Samples { frame: to, values: move values }
+}
+
+/// Averages the 2x2 blocks of two gray rows.
+priv fn halve_gray(mut out: [u8], upper: [u8], lower: [u8]) {
+    let n = out.len()
+    let above = upper[0..2 * n]
+    let below = lower[0..2 * n]
+    for i in 0..n {
+        let left = above[2 * i].to_u16() + below[2 * i].to_u16()
+        let right = above[2 * i + 1].to_u16() + below[2 * i + 1].to_u16()
+        out[i] = ((left + right) / 4).to_u8()
+    }
 }
 
 /// Averages a square of whole source pixels for each destination pixel (`pixScaleSmooth`), for
@@ -312,24 +508,46 @@ priv fn sharpen(src: [u8], frame: Frame, reach: u64, fraction: f32) -> Vec<u8> {
     let norm = 1.0f32 / (side * side).to_f32()
     let stride = frame.stride()
     let margin = reach * frame.channels
-    let sums: Vec<u32> = Vec.filled(stride, 0u32)
+    let inner = stride - 2 * margin
+    let columns: Vec<u32> = Vec.filled(stride, 0u32)
+    let sums: Vec<u32> = Vec.filled(inner, 0u32)
+    for row in 0..side - 1 {
+        add_row(mut columns, src[row * stride..(row + 1) * stride], 1)
+    }
     for y in reach..frame.height - reach {
+        // `columns` sums the rows of the blur around row `y`.
+        add_row(mut columns, src[(y + reach) * stride..(y + reach + 1) * stride], 1)
         clear_sums(mut sums)
-        for row in y - reach..y + reach + 1 {
-            add_row(mut sums, src[row * stride..(row + 1) * stride], 1)
+        for k in 0..side {
+            add_sums(mut sums.view_of_mut(), columns.view_of()[k * frame.channels..k * frame.channels + inner])
         }
-        for i in margin..stride - margin {
-            let sum: u32 = 0
-            for k in 0..side {
-                sum += sums[i - margin + k * frame.channels]
-            }
-            let value = src[y * stride + i].to_f32()
-            let sharp = value + fraction * (value - norm * sum.to_f32())
-            // Conversion stops at 0 and 255 like Leptonica's explicit limits.
-            out[y * stride + i] = (sharp.to_f64() + 0.5).to_u8()
-        }
+        let at = y * stride + margin
+        sharpen_row(mut out.slice_mut(at, at + inner), src[at..at + inner], sums, norm, fraction)
+        subtract_row(mut columns, src[(y - reach) * stride..(y - reach + 1) * stride])
     }
     out
+}
+
+/// Moves each sample away from its blurred value, `norm` times its sum.
+priv fn sharpen_row(mut out: [u8], row: [u8], sums: [u32], norm: f32, fraction: f32) {
+    let n = out.len()
+    let from = row[0..n]
+    let blurred = sums[0..n]
+    for i in 0..n {
+        let value = from[i].to_f32()
+        // Like Leptonica's explicit limits, the conversion stops at 0 and 255. Sums of up to 25
+        // samples fit in an `i32`, which converts faster than a `u32`.
+        out[i] = rounded_byte(value + fraction * (value - norm * blurred[i].to_i32().to_f32()))
+    }
+}
+
+/// Adds one row of sums to another.
+priv fn add_sums(mut sums: [u32], more: [u32]) {
+    let n = sums.len()
+    let added = more[0..n]
+    for i in 0..n {
+        sums[i] = sums[i].wrapping_add(added[i])
+    }
 }
 
 priv fn clear_sums(mut sums: Vec<u32>) {
@@ -340,7 +558,16 @@ priv fn clear_sums(mut sums: Vec<u32>) {
 
 /// Adds `weight` times each sample of a row to `sums`.
 priv fn add_row(mut sums: Vec<u32>, row: [u8], weight: u32) {
-    for i in 0..row.len() {
-        sums[i] = sums[i] + row[i].to_u32() * weight
+    let totals = sums.slice_mut(0, row.len())
+    for i in 0..std.num.min(totals.len(), row.len()) {
+        totals[i] = totals[i].wrapping_add(row[i].to_u32().wrapping_mul(weight))
+    }
+}
+
+/// Takes the samples of a row back out of `sums`.
+priv fn subtract_row(mut sums: Vec<u32>, row: [u8]) {
+    let totals = sums.slice_mut(0, row.len())
+    for i in 0..std.num.min(totals.len(), row.len()) {
+        totals[i] = totals[i].wrapping_sub(row[i].to_u32())
     }
 }

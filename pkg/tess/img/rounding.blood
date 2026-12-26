@@ -1,0 +1,46 @@
+namespace tess.img
+
+// Conversions between floats and integers that give the same results as `to_i32` and `to_u8`
+// within the ranges stated. Those saturate, which takes branches that keep LLVM from vectorizing a
+// loop. Adding a power of two just above the largest fraction instead leaves the nearest integer
+// in the low bits of a float.
+
+/// `value.to_i32()` for `|value| <= 2^22`.
+@inline
+priv fn whole(value: f32) -> i32 {
+    let size = value.abs()
+    let shifted = size + 8388608.0f32
+    let nearest = (shifted.to_bits() & 0x007f_ffff).to_i32()
+    let down = if shifted - 8388608.0f32 > size { nearest.wrapping_sub(1) } else { nearest }
+    if value < 0.0f32 { 0i32.wrapping_sub(down) } else { down }
+}
+
+/// `value.to_i32()` for any value, including NaN, which gives 0.
+@inline
+priv fn whole_f64(value: f64) -> i32 {
+    let low = if value < -2147483648.0 { -2147483648.0 } else { value }
+    let limited = if low > 2147483647.0 { 2147483647.0 } else { low }
+    let size = limited.abs()
+    let shifted = size + 4503599627370496.0
+    let nearest = shifted.to_bits().to_u32().to_i32()
+    let down = if shifted - 4503599627370496.0 > size { nearest.wrapping_sub(1) } else { nearest }
+    if limited < 0.0 { 0i32.wrapping_sub(down) } else { down }
+}
+
+/// `(value.to_f64() + 0.5).to_u8()` for any value: the nearest byte, with halves going up.
+@inline
+priv fn rounded_byte(value: f32) -> u8 {
+    let low = if value > 0.0f32 { value } else { 0.0f32 }
+    let limited = if low < 255.0f32 { low } else { 255.0f32 }
+    let shifted = limited + 8388608.0f32
+    let nearest = shifted.to_bits() & 0x007f_ffff
+    // The addition rounds a half to the even neighbor, which may be the lower one.
+    let is_low = limited - (shifted - 8388608.0f32) == 0.5f32
+    (if is_low { nearest.wrapping_add(1) } else { nearest }).to_u8()
+}
+
+/// `value.to_f64()` for `value < 2^52`.
+@inline
+priv fn exact_f64(value: u64) -> f64 {
+    std.f64.from_bits(value | 0x4330_0000_0000_0000) - 4503599627370496.0
+}

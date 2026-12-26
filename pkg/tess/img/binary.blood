@@ -50,15 +50,7 @@ pub fn BinaryImage.from_gray_threshold(gray: GrayImage, threshold: u8) -> Binary
 
 /// Renders foreground as black (`0`) and background as white (`255`).
 pub fn BinaryImage.to_gray(bin: BinaryImage) -> GrayImage {
-    let width = bin.width.to_u64()
-    let pixels: Vec<u8> = Vec.with_capacity(width * bin.height.to_u64())
-    for y in 0..bin.height.to_u64() {
-        let row = y * bin.wpl.to_u64()
-        for x in 0..width {
-            pixels.push(if bit_at(bin.words, row, x) { 0u8 } else { 255u8 })
-        }
-    }
-    GrayImage { width: bin.width, height: bin.height, pixels: move pixels }
+    GrayImage { width: bin.width, height: bin.height, pixels: spread_bits(bin, 0, 255) }
 }
 
 /// The full-image rectangle `(0, 0, width, height)`.
@@ -169,31 +161,34 @@ pub fn BinaryImage.count_pixels_in_row(bin: BinaryImage, y: u32) -> u64
 /// (matching `pixClipBoxToForeground`).
 pub fn BinaryImage.clip_box_to_foreground(bin: BinaryImage, rect: Rect) -> Option<Rect> {
     let .Some(area) = clip_rect(rect, bin.width, bin.height) else { return .None }
-    let first_word = area.x0 / 32
-    let last_word = (area.x1 - 1) / 32
-    let left = area.x1
-    let right = area.x0
-    let top = area.y1
-    let bottom = area.y0
-    for y in area.y0..area.y1 {
-        let row = y * bin.wpl.to_u64()
-        for i in first_word..last_word + 1 {
-            let word = bin.words[row + i] & span_mask(i, area.x0, area.x1)
-            if word != 0 {
-                left = std.num.min(left, i * 32 + word.leading_zeros().to_u64())
-                right = std.num.max(right, i * 32 + 31 - word.trailing_zeros().to_u64())
-                top = std.num.min(top, y)
-                bottom = y
-            }
+    let wpl = bin.wpl.to_u64()
+    let top = area.y0
+    while first_ink(bin.words, top * wpl, area.x0, area.x1) is .None {
+        top += 1
+        if top == area.y1 {
+            return .None
         }
     }
-    if top == area.y1 {
-        return .None
+    let bottom = area.y1 - 1
+    while first_ink(bin.words, bottom * wpl, area.x0, area.x1) is .None {
+        bottom -= 1
+    }
+    // Every row can only widen the box, so look just at the columns it does not cover yet.
+    let left = area.x1
+    let right = area.x0
+    for y in top..bottom + 1 {
+        let row = y * wpl
+        if first_ink(bin.words, row, area.x0, left) is .Some(x) {
+            left = x
+        }
+        if last_ink(bin.words, row, right, area.x1) is .Some(x) {
+            right = x + 1
+        }
     }
     .Some(Rect {
         x: left.to_i32(),
         y: top.to_i32(),
-        width: (right - left + 1).to_i32(),
+        width: (right - left).to_i32(),
         height: (bottom - top + 1).to_i32(),
     })
 }
@@ -233,15 +228,23 @@ pub fn BinaryImage.rasterop(
     let shift = (offset & 31).to_u32()
     let first_word = cols.dst / 32
     let last_word = (cols.dst + cols.len - 1) / 32
+    let first_mask = span_mask(first_word, cols.dst, cols.dst + cols.len)
+    let last_mask = span_mask(last_word, cols.dst, cols.dst + cols.len)
+    let blend = op.blend()
     for r in 0..rows.len {
         let dst_row = (rows.dst + r) * dst.wpl.to_u64()
         let src_row = (rows.src + r) * src.wpl.to_u64()
-        for i in first_word..last_word + 1 {
-            let bits = shifted_word(src.words, src_row, src.wpl, i.to_i64() + skip, shift)
-            let old = dst.words[dst_row + i]
-            let mask = span_mask(i, cols.dst, cols.dst + cols.len)
-            dst.words[dst_row + i] = (old & ~mask) | (raster_word(op, old, bits) & mask)
+        let bits = shifted_word(src.words, src_row, src.wpl, first_word.to_i64() + skip, shift)
+        dst.words[dst_row + first_word] = blend.masked(dst.words[dst_row + first_word], bits, first_mask)
+        if last_word == first_word { continue }
+        // Words between the outer two are covered completely, so their source bits are in the row.
+        if last_word - first_word > 1 {
+            let from = src_row + (first_word.to_i64() + 1 + skip).to_u64()
+            let inner = dst.words.slice_mut(dst_row + first_word + 1, dst_row + last_word)
+            blend_words(mut inner, src.words.view_of()[from..src_row + src.wpl.to_u64()], shift, blend)
         }
+        let last_bits = shifted_word(src.words, src_row, src.wpl, last_word.to_i64() + skip, shift)
+        dst.words[dst_row + last_word] = blend.masked(dst.words[dst_row + last_word], last_bits, last_mask)
     }
 }
 
@@ -257,19 +260,24 @@ pub fn BinaryImage.rotated_orth(bin: BinaryImage, quads: u32) -> BinaryImage {
     let out = blank_binary(bin.height, bin.width)
     let src_wpl = bin.wpl.to_u64()
     let dst_wpl = out.wpl.to_u64()
-    for y in 0..bin.height.to_u64() {
-        let dx = if q == 1 { bin.height.to_u64() - 1 - y } else { y }
-        let dst_bit = 0x8000_0000u32 >> (dx & 31).to_u32()
-        for i in 0..src_wpl {
-            let word = bin.words[y * src_wpl + i]
-            while word != 0 {
-                let lead = word.leading_zeros()
-                word = word & ~(0x8000_0000u32 >> lead)
-                let x = i * 32 + lead.to_u64()
-                let dy = if q == 1 { x } else { bin.width.to_u64() - 1 - x }
-                let at = dy * dst_wpl + dx / 32
-                out.words[at] = out.words[at] | dst_bit
+    let width = bin.width.to_u64()
+    let height = bin.height.to_u64()
+    // 32 source rows at a time become one column of destination words.
+    let block: Vec<Vec<u32>> = [Vec.filled(src_wpl, 0u32) for _ in 0..32]
+    for col in 0..dst_wpl {
+        for k in 0..32u64 {
+            let dx = col * 32 + k
+            if dx < height {
+                let y = if q == 1 { height - 1 - dx } else { dx }
+                let _ = std.slice.copy_from(mut block[k].view_of_mut(), bin.words.view_of()[y * src_wpl..(y + 1) * src_wpl])
+            } else {
+                std.slice.fill(mut block[k].view_of_mut(), 0u32)
             }
+        }
+        transpose_blocks(mut block)
+        for x in 0..width {
+            let dy = if q == 1 { x } else { width - 1 - x }
+            out.words[dy * dst_wpl + col] = block[x & 31][x / 32]
         }
     }
     out
@@ -367,17 +375,47 @@ priv fn check_dimensions(width: u64, height: u64) -> () fails { Error } {
 /// Packs `gray < limit` into a binary image. `limit` may be 256, which makes every pixel foreground.
 priv fn binary_below(gray: GrayImage, limit: u32) -> BinaryImage {
     let out = blank_binary(gray.width, gray.height)
+    if limit == 0 {
+        return out
+    }
+    let highest = (limit - 1).to_u8()
     let wpl = out.wpl.to_u64()
     for y in 0..gray.height {
-        let row = gray.row(y)
         let dst_row = y.to_u64() * wpl
-        for x in 0..row.len() {
-            if row[x].to_u32() < limit {
-                set_bit(mut out.words, dst_row, x)
-            }
-        }
+        pack_up_to(mut out.words.slice_mut(dst_row, dst_row + wpl), gray.row(y), highest)
     }
     out
+}
+
+/// Expands every pixel to a byte: `ink` for foreground, `paper` for background.
+priv fn spread_bits(bin: BinaryImage, ink: u8, paper: u8) -> Vec<u8> {
+    let width = bin.width.to_u64()
+    let wpl = bin.wpl.to_u64()
+    // The eight pixels that every byte of bits stands for, the leftmost in the lowest byte.
+    let spread = [spread_byte(bits, ink, paper) for bits in 0..256u32]
+    let out: Vec<u8> = Vec.with_capacity(width * bin.height.to_u64())
+    let line: Vec<u8> = Vec.filled(wpl * 32, 0u8)
+    for y in 0..bin.height.to_u64() {
+        for i in 0..wpl {
+            let word = bin.words[y * wpl + i]
+            for k in 0..4u32 {
+                let bits = (word >> (24 - 8 * k)) & 255
+                std.bytes.store_u64_le(mut line.items, i * 32 + 8 * k.to_u64(), spread[bits.to_u64()])
+            }
+        }
+        out.push_bytes(line.view_of()[0..width])
+    }
+    out
+}
+
+priv fn spread_byte(bits: u32, ink: u8, paper: u8) -> u64 {
+    let pixels: u64 = 0
+    for k in 0..8u32 {
+        // The rightmost pixel goes in first and ends up on top.
+        let pixel = if (bits >> k) & 1 != 0 { ink } else { paper }
+        pixels = (pixels << 8) | pixel.to_u64()
+    }
+    pixels
 }
 
 /// Bits of word `index` that fall inside pixel columns `x0..x1`.
@@ -440,6 +478,36 @@ priv fn next_run(words: Vec<u32>, row: u64, width: u64, from: u64) -> Option<Run
     .Some(Run { start, end: i * 32 + gap.leading_zeros().to_u64() })
 }
 
+/// The first foreground pixel in columns `x0..x1` of the row at word `row`.
+priv fn first_ink(words: Vec<u32>, row: u64, x0: u64, x1: u64) -> Option<u64> {
+    for i in x0 / 32..(x1 + 31) / 32 {
+        let word = words[row + i] & span_mask(i, x0, x1)
+        if word != 0 {
+            return .Some(i * 32 + word.leading_zeros().to_u64())
+        }
+    }
+    .None
+}
+
+/// The last foreground pixel in columns `x0..x1` of the row at word `row`.
+priv fn last_ink(words: Vec<u32>, row: u64, x0: u64, x1: u64) -> Option<u64> {
+    if x0 >= x1 {
+        return .None
+    }
+    let i = (x1 - 1) / 32
+    while true {
+        let word = words[row + i] & span_mask(i, x0, x1)
+        if word != 0 {
+            return .Some(i * 32 + 31 - word.trailing_zeros().to_u64())
+        }
+        if i == x0 / 32 {
+            break
+        }
+        i -= 1
+    }
+    .None
+}
+
 /// Zeroes the bits to the right of the last column.
 priv fn clear_padding(mut bin: BinaryImage) {
     if bin.width % 32 == 0 {
@@ -492,7 +560,12 @@ priv fn paint_rect(mut bin: BinaryImage, rect: Rect, on: bool) {
 
 priv fn combined(a: BinaryImage, b: BinaryImage, op: RasterOp) -> BinaryImage {
     let out = a.clone()
-    out.rasterop(0, 0, a.width.to_i32(), a.height.to_i32(), op, b, 0, 0)
+    if a.width == b.width && a.height == b.height {
+        // None of the operations used here can set a padding bit that is clear in both images.
+        blend_words(mut out.words.view_of_mut(), b.words, 0, op.blend())
+    } else {
+        out.rasterop(0, 0, a.width.to_i32(), a.height.to_i32(), op, b, 0, 0)
+    }
     out
 }
 
@@ -532,56 +605,141 @@ priv fn word_or_zero(words: Vec<u32>, row: u64, wpl: u32, index: i64) -> u32 {
     }
 }
 
-@inline
-priv fn raster_word(op: RasterOp, dst: u32, src: u32) -> u32 {
+/// A raster operation as masks, so that one loop without branches serves them all:
+/// `(dst & (keep ^ (src & gate))) ^ (src & lay) ^ flip`.
+@derive(Copy)
+priv struct BitBlend {
+    pub keep: u32
+    pub gate: u32
+    pub lay: u32
+    pub flip: u32
+}
+
+priv fn RasterOp.blend(op: RasterOp) -> BitBlend {
+    let ones = std.u32.MAX
     match op {
-        .Src => src,
-        .NotSrc => ~src,
-        .DstOrSrc => dst | src,
-        .DstAndSrc => dst & src,
-        .DstXorSrc => dst ^ src,
-        .DstAndNotSrc => dst & ~src,
-        .Clear => 0,
-        .Set => std.u32.MAX,
+        .Src => BitBlend { keep: 0, gate: 0, lay: ones, flip: 0 },
+        .NotSrc => BitBlend { keep: 0, gate: 0, lay: ones, flip: ones },
+        .DstOrSrc => BitBlend { keep: ones, gate: ones, lay: ones, flip: 0 },
+        .DstAndSrc => BitBlend { keep: 0, gate: ones, lay: 0, flip: 0 },
+        .DstXorSrc => BitBlend { keep: ones, gate: 0, lay: ones, flip: 0 },
+        .DstAndNotSrc => BitBlend { keep: ones, gate: ones, lay: 0, flip: 0 },
+        .Clear => BitBlend { keep: 0, gate: 0, lay: 0, flip: 0 },
+        .Set => BitBlend { keep: 0, gate: 0, lay: 0, flip: ones },
+    }
+}
+
+@inline
+priv fn BitBlend.word(blend: BitBlend, dst: u32, src: u32) -> u32 {
+    (dst & (blend.keep ^ (src & blend.gate))) ^ (src & blend.lay) ^ blend.flip
+}
+
+/// Like `word`, but leaves `dst` alone outside `mask`.
+@inline
+priv fn BitBlend.masked(blend: BitBlend, dst: u32, src: u32, mask: u32) -> u32 {
+    (dst & ~mask) | (blend.word(dst, src) & mask)
+}
+
+/// Blends into every word of `dst` the 32 bits that start `shift` bits into the `src` word at the
+/// same index. A nonzero shift also reads the word after those.
+priv fn blend_words(mut dst: [u32], src: [u32], shift: u32, blend: BitBlend) {
+    let n = dst.len()
+    let near = src[0..n]
+    if shift == 0 {
+        for i in 0..n {
+            dst[i] = blend.word(dst[i], near[i])
+        }
+        return
+    }
+    let far = src[1..n + 1]
+    for i in 0..n {
+        dst[i] = blend.word(dst[i], (near[i] << shift) | (far[i] >> (32 - shift)))
+    }
+}
+
+/// Transposes the 32x32 bit squares that 32 rows of words hold, all squares at once: afterwards
+/// bit `k` of word `i` in row `r` is what was bit `r` of word `i` in row `k`.
+priv fn transpose_blocks(mut rows: Vec<Vec<u32>>) {
+    // Swap the off-diagonal quarters of ever smaller squares.
+    let half: u64 = 16
+    let mask = 0x0000_ffffu32
+    while half > 0 {
+        for k in 0..32u64 {
+            if k & half != 0 { continue }
+            let upper = std.mem.take(mut rows[k])
+            swap_quarters(mut upper.view_of_mut(), mut rows[k + half].view_of_mut(), half.to_u32(), mask)
+            rows[k] = move upper
+        }
+        half = half / 2
+        if half > 0 {
+            mask = mask ^ (mask << half.to_u32())
+        }
+    }
+}
+
+/// Exchanges the bits of `upper` under `mask` with the bits of `lower` that are `shift` higher.
+priv fn swap_quarters(mut upper: [u32], mut lower: [u32], shift: u32, mask: u32) {
+    for i in 0..std.num.min(upper.len(), lower.len()) {
+        let diff = (upper[i] ^ (lower[i] >> shift)) & mask
+        upper[i] = upper[i] ^ diff
+        lower[i] = lower[i] ^ (diff << shift)
     }
 }
 
 priv fn rotated_half_turn(bin: BinaryImage) -> BinaryImage {
     let out = blank_binary(bin.width, bin.height)
     let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_u64()
     // Reversing a row's words and bits leaves its padding on the left; shift that back out.
     let padding = (wpl * 32 - bin.width.to_u64()).to_u32()
-    for y in 0..bin.height.to_u64() {
-        let src_row = (bin.height.to_u64() - 1 - y) * wpl
+    // The word after the row stays zero to be shifted in.
+    let turned: Vec<u32> = Vec.filled(wpl + 1, 0u32)
+    for y in 0..height {
+        let row = bin.words.view_of()[(height - 1 - y) * wpl..(height - y) * wpl]
+        let line = turned.slice_mut(0, wpl)
         for i in 0..wpl {
-            let word = bin.words[src_row + wpl - 1 - i].reverse_bits() << padding
-            if padding > 0 && i + 1 < wpl {
-                word = word | (bin.words[src_row + wpl - 2 - i].reverse_bits() >> (32 - padding))
-            }
-            out.words[y * wpl + i] = word
+            line[i] = row[wpl - 1 - i].reverse_bits()
         }
+        blend_words(mut out.words.slice_mut(y * wpl, (y + 1) * wpl), turned, padding, RasterOp.Src.blend())
     }
     out
 }
 
 /// Replicates pixels; callers guarantee that the result has valid dimensions.
 priv fn expanded(bin: BinaryImage, factor: u32) -> BinaryImage {
-    let out = blank_binary(bin.width * factor, bin.height * factor)
+    let width = bin.width * factor
+    let height = bin.height * factor
     let f = factor.to_u64()
-    let wpl = out.wpl.to_u64()
+    let src_wpl = bin.wpl.to_u64()
+    let wpl = (width.to_u64() + 31) / 32
+    let words: Vec<u32> = Vec.with_capacity(wpl * height.to_u64())
+    let doublings = factor.trailing_zeros()
+    let by_doubling = factor == 1u32 << doublings
+    let line: Vec<u32> = Vec.filled(src_wpl * f, 0u32)
+    let half_line = line.clone()
     for y in 0..bin.height.to_u64() {
-        let src_row = y * bin.wpl.to_u64()
-        let dst_row = y * f * wpl
-        let from: u64 = 0
-        while next_run(bin.words, src_row, bin.width.to_u64(), from) is .Some(run) {
-            set_run(mut out.words, dst_row, Run { start: run.start * f, end: run.end * f })
-            from = run.end
+        let src_row = y * src_wpl
+        if by_doubling {
+            let len = src_wpl
+            let _ = std.slice.copy_from(mut line.view_of_mut(), bin.words.view_of()[src_row..src_row + src_wpl])
+            for _ in 0..doublings {
+                std.mem.swap(mut line, mut half_line)
+                double_bits(mut line.slice_mut(0, 2 * len), half_line.view_of()[0..len])
+                len = 2 * len
+            }
+        } else {
+            std.buf.fill(mut line.items, 0u32)
+            let from: u64 = 0
+            while next_run(bin.words, src_row, bin.width.to_u64(), from) is .Some(run) {
+                set_run(mut line, 0, Run { start: run.start * f, end: run.end * f })
+                from = run.end
+            }
         }
-        for copy in 1..f {
-            out.words.copy_within(dst_row + copy * wpl, dst_row, wpl)
+        for _ in 0..f {
+            append_words(mut words, line.view_of()[0..wpl])
         }
     }
-    out
+    BinaryImage { width, height, wpl: wpl.to_u32(), words: move words }
 }
 
 /// One 2x rank reduction; callers guarantee at least 2x2 pixels and a level in `1..=4`.
@@ -589,41 +747,79 @@ priv fn halved(bin: BinaryImage, level: u32) -> BinaryImage {
     let out = blank_binary(bin.width / 2, bin.height / 2)
     let src_wpl = bin.wpl.to_u64()
     let dst_wpl = out.wpl.to_u64()
+    // One spare word stands in for the missing right half of the last pair.
+    let hits: Vec<u32> = Vec.filled(src_wpl + 1, 0u32)
     for y in 0..out.height.to_u64() {
-        let upper = 2 * y * src_wpl
-        let lower = upper + src_wpl
+        let pair = bin.words.view_of()[2 * y * src_wpl..(2 * y + 2) * src_wpl]
+        rank_columns(mut hits.slice_mut(0, src_wpl), pair[0..src_wpl], pair[src_wpl..2 * src_wpl], level)
+        let halves = hits.view_of()[0..2 * dst_wpl]
+        let line = out.words.slice_mut(y * dst_wpl, (y + 1) * dst_wpl)
         for i in 0..dst_wpl {
-            let left = rank_pairs(bin.words[upper + 2 * i], bin.words[lower + 2 * i], level)
-            let right = if 2 * i + 1 < src_wpl {
-                rank_pairs(bin.words[upper + 2 * i + 1], bin.words[lower + 2 * i + 1], level)
-            } else {
-                0
-            }
-            out.words[y * dst_wpl + i] = (left << 16) | right
+            line[i] = (squeezed(halves[2 * i]) << 16) | squeezed(halves[2 * i + 1])
         }
     }
     clear_padding(mut out)
     out
 }
 
-/// Tests the sixteen 2x2 blocks held in two stacked words; block 0 lands in bit 15 of the result.
-@inline
-priv fn rank_pairs(upper: u32, lower: u32, level: u32) -> u32 {
-    let both = upper & lower
-    let either = upper | lower
-    // The even bit of each pair now says what holds for the pair's two columns.
-    let full_column = both | (both << 1)
-    let two_columns = either & (either << 1)
-    let hits = match level {
-        1 => either | (either << 1),
-        2 => full_column | two_columns,
-        3 => full_column & two_columns,
-        _ => both & (both << 1),
+/// Tests the 2x2 blocks held in two stacked rows; each result lands in the upper bit of its pair.
+priv fn rank_columns(mut hits: [u32], upper: [u32], lower: [u32], level: u32) {
+    let n = hits.len()
+    let a = upper[0..n]
+    let b = lower[0..n]
+    match level {
+        1 => for i in 0..n {
+            let either = a[i] | b[i]
+            hits[i] = either | (either << 1)
+        }
+        2 => for i in 0..n {
+            let both = a[i] & b[i]
+            let either = a[i] | b[i]
+            hits[i] = both | (both << 1) | (either & (either << 1))
+        }
+        3 => for i in 0..n {
+            let both = a[i] & b[i]
+            let either = a[i] | b[i]
+            hits[i] = (both | (both << 1)) & either & (either << 1)
+        }
+        _ => for i in 0..n {
+            let both = a[i] & b[i]
+            hits[i] = both & (both << 1)
+        }
     }
-    // Squeeze the 16 pair bits together.
-    let x = (hits >> 1) & 0x5555_5555
+}
+
+/// Gathers the upper bits of the 16 bit pairs in the low half of a word.
+@inline
+priv fn squeezed(pairs: u32) -> u32 {
+    let x = (pairs >> 1) & 0x5555_5555
     x = (x | (x >> 1)) & 0x3333_3333
     x = (x | (x >> 2)) & 0x0f0f_0f0f
     x = (x | (x >> 4)) & 0x00ff_00ff
     (x | (x >> 8)) & 0x0000_ffff
+}
+
+/// Repeats each of the low 16 bits, the inverse of `squeezed`.
+@inline
+priv fn stretched(half: u32) -> u32 {
+    let x = half & 0x0000_ffff
+    x = (x | (x << 8)) & 0x00ff_00ff
+    x = (x | (x << 4)) & 0x0f0f_0f0f
+    x = (x | (x << 2)) & 0x3333_3333
+    x = (x | (x << 1)) & 0x5555_5555
+    x | (x << 1)
+}
+
+/// Appends a slice. The buffer must have room, which keeps this a plain copy.
+@inline
+priv fn append_words(mut words: Vec<u32>, more: [u32]) {
+    words.items.copy_from_slice(words.len(), more, 0, more.len())
+}
+
+/// Repeats every bit of `row`, which is half as long as `wide`.
+priv fn double_bits(mut wide: [u32], row: [u32]) {
+    for i in 0..std.num.min(row.len(), wide.len() / 2) {
+        wide[2 * i] = stretched(row[i] >> 16)
+        wide[2 * i + 1] = stretched(row[i])
+    }
 }

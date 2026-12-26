@@ -42,24 +42,26 @@ pub fn binarize_otsu_rgb(img: RgbImage) -> BinaryImage {
     let splits = otsu_channels(img.pixels, 3)
     let out = blank_binary(img.width, img.height)
     let width = img.width.to_u64()
+    let wpl = out.wpl.to_u64()
+    let samples: Vec<u8> = Vec.filled(width, 0u8)
+    let dark: Vec<u32> = Vec.filled(wpl, 0u32)
     for y in 0..img.height.to_u64() {
-        let dst_row = y * out.wpl.to_u64()
-        for x in 0..width {
-            let base = (y * width + x) * 3
-            for c in 0..3u64 {
-                let above = img.pixels[base + c].to_i32() > splits[c].threshold
-                let is_ink = match splits[c].ink {
-                    .Dark => !above,
-                    .Light => above,
-                    .Unclear => false,
-                }
-                if is_ink {
-                    set_bit(mut out.words, dst_row, x)
-                    break
-                }
+        let row = img.pixels.view_of()[y * width * 3..(y + 1) * width * 3]
+        for c in 0..3u64 {
+            if splits[c].ink == .Unclear { continue }
+            // Channels with a clear side always have a threshold.
+            for x in 0..width {
+                samples[x] = row[3 * x + c]
+            }
+            pack_up_to(mut dark.view_of_mut(), samples, splits[c].threshold.to_u8())
+            let flip = if splits[c].ink == .Light { std.u32.MAX } else { 0u32 }
+            let ink = out.words.slice_mut(y * wpl, (y + 1) * wpl)
+            for i in 0..std.num.min(ink.len(), dark.len()) {
+                ink[i] = ink[i] | (dark[i] ^ flip)
             }
         }
     }
+    clear_padding(mut out)
     out
 }
 
@@ -86,12 +88,12 @@ pub fn binarize_otsu_tiled(
     let limits: Vec<u8> = Vec.with_capacity(cols.count * rows.count)
     for i in 0..rows.count {
         for j in 0..cols.count {
-            let counts: Vec<u64> = Vec.filled(256, 0u64)
+            let histogram = Histogram.new()
             for y in rows.start(i)..rows.end(i) {
                 let row = gray.row(y.to_u32())
-                count_values(mut counts, row[cols.start(j)..cols.end(j)], 0, 1)
+                histogram.add(row[cols.start(j)..cols.end(j)], 0, 1)
             }
-            limits.push(split_histogram(counts, score_fraction))
+            limits.push(split_histogram(histogram.counts(), score_fraction))
         }
     }
     let raw = GrayImage { width: cols.count.to_u32(), height: rows.count.to_u32(), pixels: move limits }
@@ -102,18 +104,14 @@ pub fn binarize_otsu_tiled(
     )
 
     let out = blank_binary(gray.width, gray.height)
+    let wpl = out.wpl.to_u64()
+    let limits_line: Vec<u8> = Vec.filled(gray.width.to_u64(), 0u8)
     for i in 0..rows.count {
+        for j in 0..cols.count {
+            std.slice.fill(mut limits_line.slice_mut(cols.start(j), cols.end(j)), grid.pixel(j.to_u32(), i.to_u32()))
+        }
         for y in rows.start(i)..rows.end(i) {
-            let row = gray.row(y.to_u32())
-            let dst_row = y * out.wpl.to_u64()
-            for j in 0..cols.count {
-                let limit = grid.pixel(j.to_u32(), i.to_u32())
-                for x in cols.start(j)..cols.end(j) {
-                    if row[x] < limit {
-                        set_bit(mut out.words, dst_row, x)
-                    }
-                }
-            }
+            pack_below(mut out.words.slice_mut(y * wpl, (y + 1) * wpl), gray.row(y.to_u32()), limits_line)
         }
     }
     out
@@ -123,15 +121,16 @@ pub fn binarize_otsu_tiled(
 ///
 /// A pixel is foreground when it is below `mean * (1 - factor * (1 - deviation / 128))`, both
 /// measured over the `(2 * whsize + 1)`-pixel square around it with the image mirrored at its
-/// edges. `nx x ny` tiles (0 counts as 1) bound the integral images; they do not change the result.
+/// edges. Leptonica splits the image into `nx x ny` tiles to bound its memory; they do not change
+/// the result, and this implementation needs none.
 /// Fails `.InvalidDimensions` if `whsize < 2` or the window exceeds the image, `.InvalidScale` for
 /// a negative or NaN factor.
 pub fn binarize_sauvola_tiled(
     gray: GrayImage,
     whsize: u32,
     factor: f32,
-    nx: u32,
-    ny: u32,
+    _nx: u32,
+    _ny: u32,
 ) -> BinaryImage fails { Error } {
     let window = 2 * whsize.to_u64() + 1
     if whsize < 2 || gray.width.to_u64() < window + 2 || gray.height.to_u64() < window + 2 {
@@ -140,16 +139,15 @@ pub fn binarize_sauvola_tiled(
     if factor.is_nan() || factor < 0.0f32 {
         fail .InvalidScale
     }
-    let cols = Tiling.new(gray.width, nx, whsize + 2)
-    let rows = Tiling.new(gray.height, ny, whsize + 2)
     let out = blank_binary(gray.width, gray.height)
-    let sums = WindowSums { stride: 0, values: [], squares: [] }
-    for i in 0..rows.count {
-        for j in 0..cols.count {
-            let tile = Area { x0: cols.start(j), y0: rows.start(i), x1: cols.end(j), y1: rows.end(i) }
-            sums.load(gray, tile, whsize.to_u64())
-            sauvola_tile(mut out, gray, tile, sums, window, factor)
-        }
+    let wpl = out.wpl.to_u64()
+    let sums = WindowSums.new(gray, whsize)
+    let limits: Vec<u8> = Vec.filled(gray.width.to_u64(), 0u8)
+    for y in 0..gray.height {
+        sums.aim(gray, y)
+        sauvola_limits(mut limits.view_of_mut(), sums.values, sums.squares, sums.side, factor)
+        let row = y.to_u64() * wpl
+        pack_below(mut out.words.slice_mut(row, row + wpl), gray.row(y), limits)
     }
     out
 }
@@ -165,30 +163,48 @@ pub fn blockconv(gray: GrayImage, wc: u32, hc: u32) -> GrayImage {
     }
     let width = gray.width.to_u64()
     let height = gray.height.to_u64()
-    let sums = running_sums(gray)
     let scale_x = [edge_scale(x, width, half_w) for x in 0..width]
     let area = (2 * half_w + 1).to_f32() * (2 * half_h + 1).to_f32()
     let norm = (1.0f64 / area.to_f64()).to_f32()
+    // Leptonica clamps the row and column before the window to 0 instead of treating them as
+    // empty, so windows touching the top or left edge miss row or column 0. `edge_scale` allows
+    // for the smaller count.
+    let columns: Vec<u32> = Vec.filled(width, 0u32)
+    for y in 1..half_h {
+        add_row(mut columns, gray.row(y.to_u32()), 1)
+    }
+    let totals: Vec<u32> = Vec.filled(width, 0u32)
+    let sums: Vec<u32> = Vec.filled(width, 0u32)
+    let line: Vec<u8> = Vec.filled(width, 0u8)
     let pixels: Vec<u8> = Vec.with_capacity(width * height)
     for y in 0..height {
-        let scale_y = edge_scale(y, height, half_h)
-        // Leptonica clamps the row and column before the window to 0 instead of treating them as
-        // empty, so windows touching the top or left edge miss row or column 0.
-        // `edge_scale` allows for the smaller count.
-        let upper = (if y > half_h { y - 1 - half_h } else { 0 }) * width
-        let lower = std.num.min(y + half_h, height - 1) * width
-        for x in 0..width {
-            let left = if x > half_w { x - 1 - half_w } else { 0 }
-            let right = std.num.min(x + half_w, width - 1)
-            let sum = sums[lower + right]
-                .wrapping_sub(sums[lower + left])
-                .wrapping_add(sums[upper + left])
-                .wrapping_sub(sums[upper + right])
-            let mean = ((norm * sum.to_f32()).to_f64() + 0.5).to_u8()
-            let scaled = mean.to_f32() * scale_y * scale_x[x]
-            // Conversion saturates at 255 like Leptonica's explicit limit.
-            pixels.push(scaled.to_u8())
+        if y + half_h < height {
+            add_row(mut columns, gray.row((y + half_h).to_u32()), 1)
         }
+        if y > half_h + 1 {
+            subtract_row(mut columns, gray.row((y - 1 - half_h).to_u32()))
+        }
+        // Running totals wrap in very large images; differences of them stay exact.
+        let total: u32 = 0
+        for x in 0..width {
+            total = total.wrapping_add(columns[x])
+            totals[x] = total
+        }
+        for x in 0..half_w + 1 {
+            sums[x] = totals[std.num.min(x + half_w, width - 1)].wrapping_sub(totals[0])
+        }
+        let inner = width - half_w
+        let right = totals.view_of()[2 * half_w + 1..width]
+        let left = totals.view_of()[0..right.len()]
+        let middle = sums.slice_mut(half_w + 1, inner)
+        for i in 0..std.num.min(middle.len(), right.len()) {
+            middle[i] = right[i].wrapping_sub(left[i])
+        }
+        for x in std.num.max(inner, half_w + 1)..width {
+            sums[x] = totals[width - 1].wrapping_sub(totals[x - 1 - half_w])
+        }
+        average_windows(mut line.view_of_mut(), sums, norm, edge_scale(y, height, half_h), scale_x)
+        pixels.push_bytes(line)
     }
     GrayImage { width: gray.width, height: gray.height, pixels: move pixels }
 }
@@ -216,38 +232,97 @@ priv fn Tiling.end(tiling: Tiling, index: u64) -> u64 {
     if index + 1 == tiling.count { tiling.len } else { (index + 1) * tiling.size }
 }
 
-/// Integral images of a tile's pixel values and squares, each with a zero first row and column.
+/// Sums of the pixel values and of their squares in the square window around every pixel of a row.
 priv struct WindowSums {
-    pub stride: u64
+    /// Side of the window: `2 * margin + 1` pixels.
+    pub side: u64
     pub values: Vec<u64>
     pub squares: Vec<u64>
+    priv margin: u64
+    /// Sums over the window's rows of every image column.
+    priv column_values: Vec<u64>
+    priv column_squares: Vec<u64>
+    /// Scratch for a row of column sums plus a margin on both sides.
+    priv framed: Vec<u64>
 }
 
-/// Rebuilds the sums for `tile` plus `margin` pixels on every side, mirroring at the image edges.
-priv fn WindowSums.load(mut sums: WindowSums, gray: GrayImage, tile: Area, margin: u64) {
-    let columns = [mirrored(x, margin, gray.width) for x in tile.x0..tile.x1 + 2 * margin]
-    let stride = columns.len() + 1
-    sums.stride = stride
-    sums.values.clear()
-    sums.squares.clear()
-    for _ in 0..stride {
-        sums.values.push(0)
-        sums.squares.push(0)
+/// Prepares windows of `margin` pixels on every side, with the image mirrored at its edges.
+priv fn WindowSums.new(gray: GrayImage, margin: u32) -> WindowSums {
+    let width = gray.width.to_u64()
+    let reach = margin.to_u64()
+    let sums = WindowSums {
+        side: 2 * reach + 1,
+        values: Vec.filled(width, 0u64),
+        squares: Vec.filled(width, 0u64),
+        margin: reach,
+        column_values: Vec.filled(width, 0u64),
+        column_squares: Vec.filled(width, 0u64),
+        framed: Vec.filled(width + 2 * reach, 0u64),
     }
-    for y in tile.y0..tile.y1 + 2 * margin {
-        let row = gray.row(mirrored(y, margin, gray.height).to_u32())
-        let above = sums.values.len() - stride
-        sums.values.push(0)
-        sums.squares.push(0)
-        let value_sum: u64 = 0
-        let square_sum: u64 = 0
-        for i in 0..columns.len() {
-            let v = row[columns[i]].to_u64()
-            value_sum += v
-            square_sum += v * v
-            sums.values.push(sums.values[above + i + 1] + value_sum)
-            sums.squares.push(sums.squares[above + i + 1] + square_sum)
-        }
+    // One row early: `aim` moves on to the first row.
+    for i in 0..sums.side {
+        let row = gray.row(mirrored(i, reach, gray.height).to_u32())
+        add_samples(mut sums.column_values.view_of_mut(), mut sums.column_squares.view_of_mut(), row)
+    }
+    sums
+}
+
+/// Computes the sums around the pixels of row `y`. Rows have to be visited in order, from 0.
+priv fn WindowSums.aim(mut sums: WindowSums, gray: GrayImage, y: u32) {
+    if y > 0 {
+        let at = y.to_u64()
+        let added = gray.row(mirrored(at + sums.side - 1, sums.margin, gray.height).to_u32())
+        let removed = gray.row(mirrored(at - 1, sums.margin, gray.height).to_u32())
+        let values = sums.column_values.view_of_mut()
+        replace_samples(mut values, mut sums.column_squares.view_of_mut(), added, removed)
+    }
+    slide_window(mut sums.values, mut sums.framed, sums.column_values, sums.margin)
+    slide_window(mut sums.squares, mut sums.framed, sums.column_squares, sums.margin)
+}
+
+/// Adds a row's pixels and their squares to running sums.
+priv fn add_samples(mut values: [u64], mut squares: [u64], row: [u8]) {
+    for i in 0..row.len() {
+        let v = row[i].to_u64()
+        values[i] = values[i] + v
+        squares[i] = squares[i] + v * v
+    }
+}
+
+/// Adds a row's pixels and their squares to sums that contain another row, and takes that one out.
+@overflow(wrap)
+priv fn replace_samples(mut values: [u64], mut squares: [u64], added: [u8], removed: [u8]) {
+    let n = std.num.min(values.len(), squares.len())
+    let new = added[0..n]
+    let old = removed[0..n]
+    for i in 0..n {
+        let a = new[i].to_u32()
+        let b = old[i].to_u32()
+        values[i] = values[i] + a.to_u64() - b.to_u64()
+        squares[i] = squares[i] + (a * a).to_u64() - (b * b).to_u64()
+    }
+}
+
+/// Sums the `2 * margin + 1` columns around every position, mirrored at both ends.
+@inline(never)
+@overflow(wrap)
+priv fn slide_window(mut sums: [u64], mut framed: Vec<u64>, columns: Vec<u64>, margin: u64) {
+    let n = columns.len()
+    for i in 0..margin {
+        framed[i] = columns[margin - 1 - i]
+        framed[margin + n + i] = columns[n - 1 - i]
+    }
+    framed.items.copy_from_slice(margin, columns, 0, n)
+    let sum: u64 = 0
+    for i in 0..2 * margin {
+        sum += framed[i]
+    }
+    let entering = framed.view_of()[2 * margin..2 * margin + n]
+    let leaving = framed.view_of()[0..n]
+    for x in 0..std.num.min(n, sums.len()) {
+        sum += entering[x]
+        sums[x] = sum
+        sum -= leaving[x]
     }
 }
 
@@ -261,59 +336,39 @@ priv fn mirrored(at: u64, margin: u64, len: u32) -> u64 {
     if i < len.to_u64() { i } else { 2 * len.to_u64() - 1 - i }
 }
 
-/// Sum over the `window`-pixel square whose top-left corner is at `(x, y)` of an integral image.
-@inline
-priv fn window_sum(sums: Vec<u64>, stride: u64, x: u64, y: u64, window: u64) -> u64 {
-    let upper = y * stride + x
-    let lower = (y + window) * stride + x
-    sums[lower + window] + sums[upper] - sums[lower] - sums[upper + window]
-}
-
-priv fn sauvola_tile(
-    mut out: BinaryImage,
-    gray: GrayImage,
-    tile: Area,
-    sums: WindowSums,
-    window: u64,
-    factor: f32,
-) {
+/// Sauvola's threshold for every pixel of a row: pixels below it are foreground. Takes the sums over
+/// a window of `side x side` pixels around each of them.
+@inline(never)
+priv fn sauvola_limits(mut limits: [u8], value_sums: [u64], square_sums: [u64], side: u64, factor: f32) {
     // Leptonica keeps the mean's scale in f32 and the mean square's in f64; the rounding of
     // both, and the truncations below, decide pixels that sit right at the threshold.
-    let square_norm = 1.0f64 / (window.to_f32() * window.to_f32()).to_f64()
+    let square_norm = 1.0f64 / (side.to_f32() * side.to_f32()).to_f64()
     let mean_norm = square_norm.to_f32()
     let k = factor.to_f64()
-    for y in tile.y0..tile.y1 {
-        let row = gray.row(y.to_u32())
-        let dst_row = y * out.wpl.to_u64()
-        for x in tile.x0..tile.x1 {
-            let sum = window_sum(sums.values, sums.stride, x - tile.x0, y - tile.y0, window)
-            let square_sum = window_sum(sums.squares, sums.stride, x - tile.x0, y - tile.y0, window)
-            let mean = (mean_norm * sum.to_f32()).to_i32()
-            let mean_square = (square_norm * square_sum.to_f64() + 0.5).to_i32()
-            let deviation = (mean_square - mean * mean).to_f32().sqrt()
-            let limit = (mean.to_f64() * (1.0 - k * (1.0 - deviation.to_f64() / 128.0))).to_i32()
-            // Leptonica stores the limit in a byte, so a negative one (`factor > 1`) wraps.
-            if row[x] < limit.to_u8() {
-                set_bit(mut out.words, dst_row, x)
-            }
-        }
+    let n = limits.len()
+    let values = value_sums[0..n]
+    let squares = square_sums[0..n]
+    for i in 0..n {
+        let mean = whole(mean_norm * exact_f64(values[i]).to_f32())
+        let mean_square = whole_f64(square_norm * exact_f64(squares[i]) + 0.5)
+        let deviation = mean_square.wrapping_sub(mean.wrapping_mul(mean)).to_f32().sqrt()
+        let limit = whole_f64(mean.to_f64() * (1.0 - k * (1.0 - deviation.to_f64() / 128.0)))
+        // Leptonica stores the limit in a byte, so a negative one (`factor > 1`) wraps.
+        limits[i] = limit.to_u8()
     }
 }
 
-/// Inclusive integral image. Sums wrap in very large images; differences of them stay exact.
-priv fn running_sums(gray: GrayImage) -> Vec<u32> {
-    let width = gray.width.to_u64()
-    let sums: Vec<u32> = Vec.with_capacity(gray.pixels.len())
-    for y in 0..gray.height {
-        let row = gray.row(y)
-        let row_sum: u32 = 0
-        for x in 0..width {
-            row_sum = row_sum.wrapping_add(row[x].to_u32())
-            let above = if y == 0 { 0u32 } else { sums[sums.len() - width] }
-            sums.push(row_sum.wrapping_add(above))
-        }
+/// `blockconv` for a row of window sums: averages them and makes up for windows cut off by the
+/// image's edges.
+priv fn average_windows(mut out: [u8], sums: [u32], norm: f32, scale_y: f32, scale_x: [f32]) {
+    let n = out.len()
+    let from = sums[0..n]
+    let scales = scale_x[0..n]
+    for i in 0..n {
+        let mean = rounded_byte(norm * from[i].to_f32())
+        // Leptonica limits the result to 255.
+        out[i] = whole(std.num.min(mean.to_f32() * scale_y * scales[i], 255.0f32)).to_u8()
     }
-    sums
 }
 
 /// How much `blockconv` scales up a value whose window is cut off by either end of an axis.
@@ -328,14 +383,41 @@ priv fn edge_scale(at: u64, len: u64, half: u64) -> f32 {
     (2 * half + 1).to_f32() / covered.to_f32()
 }
 
-/// Adds every `step`-th value from `first` on to `counts`.
-priv fn count_values(mut counts: Vec<u64>, values: [u8], first: u64, step: u64) {
+/// Counts of byte values, spread over four tables: in long runs of equal pixels each count would
+/// otherwise have to wait for the one before it.
+priv struct Histogram {
+    priv tables: Vec<u64>
+}
+
+priv fn Histogram.new() -> Histogram {
+    Histogram { tables: Vec.filled(4 * 256, 0u64) }
+}
+
+/// Counts every `step`-th value from `first` on.
+priv fn Histogram.add(mut histogram: Histogram, values: [u8], first: u64, step: u64) {
+    let tables = histogram.tables.slice_mut(0, 4 * 256)
     let i = first
+    while i + 3 * step < values.len() {
+        let a = values[i].to_u64()
+        let b = 256 + values[i + step].to_u64()
+        let c = 512 + values[i + 2 * step].to_u64()
+        let d = 768 + values[i + 3 * step].to_u64()
+        tables[a] = tables[a] + 1
+        tables[b] = tables[b] + 1
+        tables[c] = tables[c] + 1
+        tables[d] = tables[d] + 1
+        i += 4 * step
+    }
     while i < values.len() {
         let v = values[i].to_u64()
-        counts[v] = counts[v] + 1
+        tables[v] = tables[v] + 1
         i += step
     }
+}
+
+priv fn Histogram.counts(histogram: Histogram) -> Vec<u64> {
+    let tables = histogram.tables
+    [tables[v] + tables[256 + v] + tables[512 + v] + tables[768 + v] for v in 0..256u64]
 }
 
 /// Runs Tesseract's `OtsuThreshold` over interleaved samples, one split per channel.
@@ -347,9 +429,9 @@ priv fn otsu_channels(samples: [u8], channels: u64) -> Vec<OtsuThreshold> {
     let best_side: InkSide = .Dark
     let best_distance: u64 = 0
     for c in 0..channels {
-        let counts: Vec<u64> = Vec.filled(256, 0u64)
-        count_values(mut counts, samples, c, channels)
-        let .Some(split) = best_split(counts) else {
+        let histogram = Histogram.new()
+        histogram.add(samples, c, channels)
+        let .Some(split) = best_split(histogram.counts()) else {
             splits.push(OtsuThreshold { threshold: -1, ink: .Unclear })
             continue
         }

@@ -101,11 +101,9 @@ pub fn GrayImage.row(img: GrayImage, y: u32) -> [u8] {
 
 /// Returns a photometrically inverted copy (`255 - p`, matching `pixInvert`).
 pub fn GrayImage.inverted(img: GrayImage) -> GrayImage {
-    let out: Vec<u8> = Vec.with_capacity(img.pixels.len())
-    for p in img.pixels {
-        out.push(255u8 - p)
-    }
-    GrayImage { width: img.width, height: img.height, pixels: move out }
+    let out = img.clone()
+    out.invert_in_place()
+    out
 }
 
 /// Inverts all pixels in place (`255 - p`).
@@ -232,14 +230,15 @@ pub fn RgbImage.decode(bytes: [u8]) -> RgbImage fails { Error } {
 
 /// Converts an `RgbImage` to 8-bit grayscale using Leptonica's default weights (`0.3, 0.5, 0.2`).
 pub fn RgbImage.to_gray(img: RgbImage) -> GrayImage {
-    let n = img.width.to_u64() * img.height.to_u64()
-    let out: Vec<u8> = Vec.with_capacity(n)
-    for i in 0..n {
-        let base = i * 3
-        let r = img.pixels[base]
-        let g = img.pixels[base + 1]
-        let b = img.pixels[base + 2]
-        out.push(rgb_to_luma(r, g, b))
+    let width = img.width.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(width * img.height.to_u64())
+    let line: Vec<u8> = Vec.filled(width, 0u8)
+    for y in 0..img.height.to_u64() {
+        let row = img.pixels.view_of()[y * width * 3..(y + 1) * width * 3]
+        for x in 0..std.num.min(line.len(), row.len() / 3) {
+            line[x] = rgb_to_luma(row[3 * x], row[3 * x + 1], row[3 * x + 2])
+        }
+        out.push_bytes(line)
     }
     GrayImage { width: img.width, height: img.height, pixels: move out }
 }
