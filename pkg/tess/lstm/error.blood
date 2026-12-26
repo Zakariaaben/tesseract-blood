@@ -1,0 +1,17 @@
+namespace tess.lstm
+
+/// Errors returned while parsing or executing Tesseract LSTM models and tensors.
+@derive(Eq, Show)
+pub enum Error {
+    Data(tess.data.Error)
+    Img(tess.img.Error)
+    InvalidNetwork { reason: str }
+    UnsupportedLayer { kind: str }
+    InvalidShape { reason: str }
+    InvalidWeightMatrix { reason: str }
+    NullCharOutOfRange { null_char: i32, num_outputs: i32 }
+    RecoderOutOfRange { code_range: i32, num_outputs: i32 }
+    EmptyImage
+    ImageTooSmall { width: u32, height: u32, min_width: u32 }
+    DimensionMismatch { expected: u64, actual: u64 }
+}

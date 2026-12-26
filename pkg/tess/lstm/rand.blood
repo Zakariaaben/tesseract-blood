@@ -1,0 +1,59 @@
+namespace tess.lstm
+
+/// Knuth 64-bit LCG multiplier matching `tesseract::TRand::Iterate`.
+priv const LCG_MULTIPLIER: u64 = 6_364_136_223_846_793_005u64
+
+/// Knuth 64-bit LCG increment matching `tesseract::TRand::Iterate`.
+priv const LCG_INCREMENT: u64 = 1_442_695_040_888_963_407u64
+
+/// Divisor (`INT32_MAX`) used by `TRand::SignedRand` and `TRand::UnsignedRand`.
+priv const INT32_MAX_F64: f64 = 2_147_483_647.0f64
+
+/// Sample-iteration seed multiplier matching `LSTMRecognizer::SetRandomSeed`.
+priv const SAMPLE_SEED_MULTIPLIER: i64 = 0x1000_0001i64
+
+/// Deterministic Knuth linear congruential PRNG matching `tesseract::TRand`.
+@derive(Copy, Eq, Show)
+pub struct TessRand {
+    priv seed: u64
+}
+
+/// Creates a `TessRand` initialized with the default seed (`1`).
+pub fn TessRand.new() -> TessRand {
+    TessRand { seed: 1u64 }
+}
+
+/// Creates a `TessRand` initialized with an explicit 64-bit `seed`.
+pub fn TessRand.from_seed(seed: u64) -> TessRand {
+    TessRand { seed }
+}
+
+/// Sets the internal 64-bit generator state to `seed`.
+pub fn TessRand.set_seed(mut r: TessRand, seed: u64) {
+    r.seed = seed
+}
+
+/// Seeds the generator from `sample_iteration` and discards one step,
+/// matching `LSTMRecognizer::SetRandomSeed()`.
+pub fn TessRand.set_sample_seed(mut r: TessRand, sample_iteration: i32) {
+    let signed_seed = sample_iteration.to_i64() * SAMPLE_SEED_MULTIPLIER
+    r.seed = signed_seed.to_u64()
+    let _ = r.next_i32()
+}
+
+/// Advances the generator and returns a uniform integer in `[0, INT32_MAX]`.
+@overflow(wrap)
+pub fn TessRand.next_i32(mut r: TessRand) -> i32 {
+    r.seed = r.seed * LCG_MULTIPLIER + LCG_INCREMENT
+    (r.seed >> 33).to_i32()
+}
+
+/// Returns a floating-point value in `[-range, range]`.
+pub fn TessRand.signed_rand(mut r: TessRand, range: f64) -> f64 {
+    range * 2.0f64 * r.next_i32().to_f64() / INT32_MAX_F64 - range
+}
+
+/// Returns a floating-point value in `[0, range]`.
+pub fn TessRand.unsigned_rand(mut r: TessRand, range: f64) -> f64 {
+    range * r.next_i32().to_f64() / INT32_MAX_F64
+}

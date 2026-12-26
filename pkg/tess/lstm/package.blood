@@ -1,0 +1,9 @@
+/// Core primitives for Tesseract's LSTM recognizer: deterministic PRNG,
+/// activation LUTs, tensor shapes, strided I/O buffers, and quantized/float weight matrices.
+Package {
+    name: "tess.lstm"
+    src: "."
+    caps: []
+    deps: [Dep { name: "tess.data" }, Dep { name: "tess.img" }]
+    test_caps: [.Fs]
+}

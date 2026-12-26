@@ -1,0 +1,634 @@
+namespace tess.lstm
+
+priv fn assert_f32_near(actual: f32, expected: f32, tol: f32) {
+    let diff = std.f32.abs(actual - expected)
+    assert diff <= tol
+}
+
+priv fn assert_f64_near(actual: f64, expected: f64, tol: f64) {
+    let diff = std.f64.abs(actual - expected)
+    assert diff <= tol
+}
+
+test "TessRand matches C++ Knuth LCG from seed 0 and set_sample_seed" {
+    let r0 = TessRand.from_seed(0u64)
+    assert r0.next_i32() == 167_951_807
+    assert r0.next_i32() == 218_396_424
+    assert r0.next_i32() == 1_299_921_937
+    assert r0.next_i32() == 861_605_236
+    assert r0.next_i32() == 823_830_125
+
+    // set_sample_seed(0) sets seed=0 and discards the first IntRand().
+    let rs = TessRand.new()
+    rs.set_sample_seed(0)
+    assert rs.next_i32() == 218_396_424
+    assert rs.next_i32() == 1_299_921_937
+    assert rs.next_i32() == 861_605_236
+    assert rs.next_i32() == 823_830_125
+    assert rs.next_i32() == 1_204_436_891
+
+    // Non-zero sample_iteration.
+    rs.set_sample_seed(7)
+    assert rs.next_i32() == 1_789_557_578
+    assert rs.next_i32() == 2_030_226_982
+    assert rs.next_i32() == 1_794_274_596
+    assert rs.next_i32() == 1_694_275_624
+    assert rs.next_i32() == 361_016_270
+
+    // signed_rand and unsigned_rand stay within [-range, range] and [0, range].
+    let rr = TessRand.from_seed(42u64)
+    for _ in 0..32 {
+        let s = rr.signed_rand(1.0f64)
+        assert s >= -1.0f64 && s <= 1.0f64
+        let u = rr.unsigned_rand(5.0f64)
+        assert u >= 0.0f64 && u <= 5.0f64
+    }
+    rr.set_seed(0u64)
+    assert_f64_near(
+        rr.unsigned_rand(1.0f64),
+        167_951_807.0f64 / 2_147_483_647.0f64,
+        1e-12f64,
+    )
+}
+
+test "LutTables tanh and logistic match C++ LUT interpolation and clamping" {
+    let lut = LutTables.new()
+    assert lut.tanh(0.0f32) == 0.0f32
+    assert lut.logistic(0.0f32) == 0.5f32
+
+    assert_f32_near(lut.tanh(0.5f32), 0.462117165f32, 1e-6f32)
+    assert_f32_near(lut.logistic(0.5f32), 0.622459352f32, 1e-6f32)
+
+    assert_f32_near(lut.tanh(-1.25f32), -0.848283648f32, 1e-6f32)
+    assert_f32_near(lut.logistic(-1.25f32), 0.222700119f32, 1e-6f32)
+
+    // Between table grid points (0.333 * 256 = 85.248).
+    assert_f32_near(lut.tanh(0.333f32), 0.321213007f32, 1e-6f32)
+    assert_f32_near(lut.logistic(0.333f32), 0.582489073f32, 1e-6f32)
+
+    // Upper and lower saturation clamping.
+    assert lut.tanh(16.0f32) == 1.0f32
+    assert lut.logistic(16.0f32) == 1.0f32
+    assert lut.tanh(-20.0f32) == -1.0f32
+    assert lut.logistic(-20.0f32) == 0.0f32
+
+    // Vector helpers.
+    let xs: Vec<f32> = [0.0f32, 0.5f32, -1.25f32, 16.0f32, -20.0f32]
+    let ys = xs.clone()
+    let x_slice = xs.slice_mut(0, xs.len())
+    lut.tanh_in_place(mut x_slice)
+    assert x_slice[0] == 0.0f32 && x_slice[3] == 1.0f32 && x_slice[4] == -1.0f32
+    assert_f32_near(x_slice[1], 0.462117165f32, 1e-6f32)
+
+    let y_slice = ys.slice_mut(0, ys.len())
+    lut.logistic_in_place(mut y_slice)
+    assert y_slice[0] == 0.5f32 && y_slice[3] == 1.0f32 && y_slice[4] == 0.0f32
+
+    let u: Vec<f32> = [0.5f32, -1.25f32, 16.0f32]
+    let v: Vec<f32> = [2.0f32, -4.0f32, 3.5f32]
+    let prod: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
+    let p_slice = prod.slice_mut(0, prod.len())
+    lut.tanh_multiply(u.view_of(), v.view_of(), mut p_slice)
+    assert_f32_near(prod[0], 0.462117165f32 * 2.0f32, 1e-6f32)
+    assert_f32_near(prod[1], -0.848283648f32 * -4.0f32, 1e-6f32)
+    assert_f32_near(prod[2], 3.5f32, 1e-6f32)
+}
+
+test "activation helpers, softmax_in_place, float_to_i8_vec, and code_in_binary" {
+    assert clip_f(-0.5f32) == 0.0f32 && clip_f(0.25f32) == 0.25f32 && clip_f(2.0f32) == 1.0f32
+    assert clip_g(-2.0f32) == -1.0f32 && clip_g(0.5f32) == 0.5f32 && clip_g(2.0f32) == 1.0f32
+    assert relu(-3.0f32) == 0.0f32 && relu(0.0f32) == 0.0f32 && relu(2.5f32) == 2.5f32
+
+    let cf: Vec<f32> = [-1.0f32, 0.4f32, 1.5f32]
+    let cf_s = cf.slice_mut(0, 3)
+    clip_f_in_place(mut cf_s)
+    assert cf[0] == 0.0f32 && cf[1] == 0.4f32 && cf[2] == 1.0f32
+
+    let cg: Vec<f32> = [-2.0f32, -0.5f32, 3.0f32]
+    let cg_s = cg.slice_mut(0, 3)
+    clip_g_in_place(mut cg_s)
+    assert cg[0] == -1.0f32 && cg[1] == -0.5f32 && cg[2] == 1.0f32
+
+    let rl: Vec<f32> = [-5.0f32, 0.0f32, 4.0f32]
+    let rl_s = rl.slice_mut(0, 3)
+    relu_in_place(mut rl_s)
+    assert rl[0] == 0.0f32 && rl[1] == 0.0f32 && rl[2] == 4.0f32
+
+    // Softmax: sums to 1 and clamps extreme negative shifts at -86.0 so no entry underflows to 0.
+    let sm: Vec<f32> = [1000.0f32, 1001.0f32, 0.0f32]
+    let sm_s = sm.slice_mut(0, 3)
+    softmax_in_place(mut sm_s)
+    let sum = sm[0] + sm[1] + sm[2]
+    assert_f32_near(sum, 1.0f32, 1e-6f32)
+    assert sm[1] > sm[0]
+    assert sm[2] > 0.0f32
+    assert_f32_near(sm[0] / sm[1], std.f32.exp(-1.0f32), 1e-6f32)
+
+    // Rounding half away from zero.
+    assert int_cast_rounded_f32(0.5f32) == 1
+    assert int_cast_rounded_f32(-0.5f32) == -1
+    assert int_cast_rounded_f32(2.49f32) == 2
+    assert int_cast_rounded_f64(-3.5f64) == -4
+
+    // float_to_i8_vec clips to [-127, 127].
+    let src: Vec<f32> = [-2.0f32, -1.0f32, -0.5f32, 0.0f32, 0.5f32, 1.0f32, 2.5f32]
+    let dst: Vec<i8> = Vec.filled(7, 0i8)
+    let dst_s = dst.slice_mut(0, 7)
+    float_to_i8_vec(src.view_of(), mut dst_s)
+    assert dst[0] == -127i8 && dst[1] == -127i8 && dst[2] == -64i8 && dst[3] == 0i8
+    assert dst[4] == 64i8 && dst[5] == 127i8 && dst[6] == 127i8
+
+    // code_in_binary encodes argmax index = 5 (0b101) in 3 bits.
+    let bin: Vec<f32> = [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 9.9f32, 0.0f32, 0.0f32]
+    let bin_s = bin.slice_mut(0, 8)
+    code_in_binary(mut bin_s, 3)
+    assert bin[0] == 1.0f32 && bin[1] == 0.0f32 && bin[2] == 1.0f32
+}
+
+test "StaticShape parse and StrideMap 1D, 2D, scale, transpose, and increment/decrement" {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(1u32)
+    w.push_u32_le(48u32)
+    w.push_u32_le(0u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(1u32) // LossType.Ctc
+    let buf = std.bytes.Bytes.into_vec(move w)
+    let r = tess.data.Reader.new(buf)
+    let shape = StaticShape.parse(mut r)?
+    assert shape.batch == 1 && shape.height == 48 && shape.width == 0 && shape.depth == 1
+    assert shape.loss_type == .Ctc
+
+    // Invalid LossType rejected.
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(99u32)
+    let bad_buf = std.bytes.Bytes.into_vec(move bad)
+    let rb = tess.data.Reader.new(bad_buf)
+    let bad_res = try StaticShape.parse(mut rb)
+    assert bad_res is .Err(.InvalidShape { .. })
+
+    // 1D StrideMap.
+    let m1 = StrideMap.new()
+    m1.set_stride([(1, 5)])
+    assert m1.size(.Batch) == 1 && m1.size(.Height) == 1 && m1.size(.Width) == 5
+    assert m1.width() == 5
+
+    // 2D ragged batch: batch 0 is 2x3, batch 1 is 3x4 -> outer padded shape [2, 3, 4], width = 24.
+    let m2 = StrideMap.new()
+    m2.set_stride([(2, 3), (3, 4)])
+    assert m2.size(.Batch) == 2 && m2.size(.Height) == 3 && m2.size(.Width) == 4
+    assert m2.width() == 24
+
+    // Forward walk visits exact 2*3 + 3*4 = 18 valid timesteps; backward walk visits exact reverse.
+    let fwd_ts: Vec<i32> = []
+    let idx = m2.first_index()
+    assert idx.is_valid(m2)
+    while true {
+        assert idx.is_valid(m2)
+        fwd_ts.push(idx.t)
+        if !idx.increment(m2) {
+            break
+        }
+    }
+    assert fwd_ts.len() == 18
+    assert fwd_ts[0] == 0 && fwd_ts[5] == 6 && fwd_ts[6] == 12 && fwd_ts[17] == 23
+
+    let rev_ts: Vec<i32> = []
+    let ridx = m2.last_index()
+    assert ridx.is_valid(m2)
+    while true {
+        assert ridx.is_valid(m2)
+        rev_ts.push(ridx.t)
+        if !ridx.decrement(m2) {
+            break
+        }
+    }
+    assert rev_ts.len() == fwd_ts.len()
+    for i in 0..fwd_ts.len() {
+        assert rev_ts[i] == fwd_ts[fwd_ts.len() - 1 - i]
+    }
+
+    // ScaleXY, TransposeXY, ReduceWidthTo1.
+    let ms = StrideMap.new()
+    ms.set_stride([(4, 6)])
+    ms.scale_xy(3, 2)
+    assert ms.size(.Height) == 2 && ms.size(.Width) == 2 && ms.width() == 4
+
+    let mt = StrideMap.new()
+    mt.set_stride([(2, 5)])
+    mt.transpose_xy()
+    assert mt.size(.Height) == 5 && mt.size(.Width) == 2 && mt.width() == 10
+    assert mt.index_at(0, 3, 1).t == 7
+
+    mt.reduce_width_to_1()
+    assert mt.size(.Height) == 5 && mt.size(.Width) == 1 && mt.width() == 5
+}
+
+test "compute_black_white and NetworkIo image conversion, reversals, transpose, packing, maxpool, stats" {
+    // Midline row has clear local minima at 20 and 40, local maxima at 200 and 220.
+    let pixels: Vec<u8> = [
+        255u8, 255, 255, 255, 255, 255, 255,
+        100, 20, 200, 40, 220, 30, 210,
+        255, 255, 255, 255, 255, 255, 255,
+    ]
+    let img = tess.img.GrayImage.from_raw(7, 3, move pixels)?
+    let (black, white) = compute_black_white(img)
+    // Mins along row 1: 20 (x=1), 40 (x=3), 30 (x=5) -> sorted {20, 30, 40}, total=3, ile(0.25) -> target=1.0 -> 21.0.
+    // Maxes along row 1: 200 (x=2), 220 (x=4) -> sorted {200, 220}, total=2, ile(0.75) -> target=1.5 -> 220.5.
+    assert_f32_near(black, 21.0f32, 1e-5f32)
+    assert_f32_near(white, 220.5f32, 1e-5f32)
+
+    // Constant image fallback: mins={0} -> ile(0.25)=1.0, maxes={255} -> ile(0.75)=256.0.
+    let flat = tess.img.GrayImage.filled(4, 2, 128u8)?
+    let (fb, fw) = compute_black_white(flat)
+    assert_f32_near(fb, 1.0f32, 1e-5f32)
+    assert_f32_near(fw, 256.0f32, 1e-5f32)
+
+    // 1D vertical-strip grayscale image load (shape.height == 1, shape.depth == img.height).
+    let io_1d = NetworkIo.new()
+    let rand = TessRand.from_seed(1u64)
+    let shape_1d = StaticShape { batch: 1, height: 1, width: 0, depth: 3, loss_type: .None }
+    io_1d.from_gray_image(shape_1d, img, mut rand)
+    assert io_1d.width() == 7 && io_1d.num_features() == 3 && !io_1d.int_mode()
+    let contrast = (white - black) / 2.0f32
+    assert_f32_near(io_1d.f_row(1)[1], (20.0f32 - black) / contrast - 1.0f32, 1e-5f32)
+
+    // 2D int8 grayscale image load + padding with deterministic PRNG.
+    let io_2d = NetworkIo.new()
+    io_2d.set_int_mode(true)
+    let r_pad = TessRand.from_seed(99u64)
+    let shape_2d = StaticShape { batch: 1, height: 3, width: 9, depth: 1, loss_type: .None }
+    io_2d.from_gray_image(shape_2d, img, mut r_pad)
+    assert io_2d.int_mode() && io_2d.width() == 27 && io_2d.num_features() == 1
+    assert io_2d.i_row(1 * 9 + 1)[0] == -127i8
+
+    // Reversals and XY transpose on a 2x3 float tensor.
+    let src = NetworkIo.new()
+    let map = StrideMap.new()
+    map.set_stride([(2, 3)])
+    src.resize_to_map(false, map, 2)
+    for t in 0u64..6 {
+        let base = t.to_f32()
+        src.write_timestep(t, [base, base + 0.5f32])
+    }
+
+    let rx = NetworkIo.new()
+    rx.copy_with_x_reversal(src)
+    assert rx.f_row(0)[0] == 2.0f32 && rx.f_row(2)[0] == 0.0f32
+    assert rx.f_row(3)[0] == 5.0f32 && rx.f_row(5)[0] == 3.0f32
+
+    let ry = NetworkIo.new()
+    ry.copy_with_y_reversal(src)
+    assert ry.f_row(0)[0] == 3.0f32 && ry.f_row(3)[0] == 0.0f32
+    assert ry.f_row(2)[0] == 5.0f32 && ry.f_row(5)[0] == 2.0f32
+
+    let tr = NetworkIo.new()
+    tr.copy_with_xy_transpose(src)
+    assert tr.stride_map().size(.Height) == 3 && tr.stride_map().size(.Width) == 2
+    // src(y=1, x=2) has t=5 -> tr(y=2, x=1) has t=2*2+1=5; src(y=0, x=2) has t=2 -> tr(y=2, x=0) has t=4.
+    assert tr.f_row(4)[0] == 2.0f32 && tr.f_row(1)[0] == 3.0f32
+
+    // Feature packing across two sources.
+    let packed = NetworkIo.new()
+    packed.resize_like(src, 4)
+    let off1 = packed.copy_packing(src, 0)
+    let off2 = packed.copy_packing(rx, off1)
+    assert off1 == 2 && off2 == 4
+    assert packed.f_row(0)[0] == 0.0f32 && packed.f_row(0)[2] == 2.0f32
+
+    // Maxpool timestep.
+    let mp = NetworkIo.new()
+    mp.resize_2d(false, 1, 2)
+    mp.copy_timestep_from(0, src, 1) // [1.0, 1.5]
+    mp.maxpool_timestep(0, src, 4)   // [4.0, 4.5]
+    assert mp.f_row(0)[0] == 4.0f32 && mp.f_row(0)[1] == 4.5f32
+
+    // best_label, prob_to_certainty, and output_stats.
+    let out_io = NetworkIo.new()
+    out_io.resize_2d(false, 3, 3)
+    out_io.write_timestep(0, [0.9f32, 0.05f32, 0.05f32]) // null_char = 0
+    out_io.write_timestep(1, [0.1f32, 0.8f32, 0.1f32])   // label 1, prob 0.8 -> bucket 101
+    out_io.write_timestep(2, [0.05f32, 0.05f32, 0.9f32]) // label 2, prob 0.9 -> bucket 114
+    let (lbl1, cert1) = out_io.best_label(1)
+    assert lbl1 == 1u32
+    assert_f32_near(cert1, std.f32.ln(0.8f32), 1e-6f32)
+    assert prob_to_certainty(0.0f32) == MIN_CERTAINTY
+    let (st_min, st_mean, st_sd) = out_io.output_stats(0u32)
+    assert_f32_near(st_min, 101.0f32 / 127.0f32, 1e-6f32)
+    assert_f32_near(st_mean, 107.5f32 / 127.0f32, 1e-6f32)
+    assert st_sd > 0.0f32
+
+    // All-null output_stats fallback returns (0.0, 0.0, 1.0).
+    let null_io = NetworkIo.new()
+    null_io.resize_2d(false, 2, 2)
+    null_io.write_timestep(0, [0.9f32, 0.1f32])
+    null_io.write_timestep(1, [0.8f32, 0.2f32])
+    let (n_min, n_mean, n_sd) = null_io.output_stats(0u32)
+    assert n_min == 0.0f32 && n_mean == 0.0f32 && n_sd == 1.0f32
+
+    // RGB image loading (black=0, contrast=127.5, no ComputeBlackWhite).
+    let rgb_pixels: Vec<u8> = [0u8, 128, 255, 255, 0, 128]
+    let rgb = tess.img.RgbImage.from_raw(2, 1, move rgb_pixels)?
+    let io_rgb = NetworkIo.new()
+    let r_rgb = TessRand.from_seed(7u64)
+    let shape_rgb = StaticShape { batch: 1, height: 1, width: 2, depth: 3, loss_type: .None }
+    io_rgb.from_rgb_image(shape_rgb, rgb, mut r_rgb)
+    assert io_rgb.width() == 2 && io_rgb.num_features() == 3
+    assert_f32_near(io_rgb.f_row(0)[0], -1.0f32, 1e-6f32)
+    assert_f32_near(io_rgb.f_row(0)[2], 1.0f32, 1e-6f32)
+    assert_f32_near(io_rgb.f_row(1)[0], 1.0f32, 1e-6f32)
+    assert_f32_near(io_rgb.f_row(1)[1], -1.0f32, 1e-6f32)
+
+    // Ragged batch zero_invalid_elements, read_timestep, write_timestep_part, resize_scaled, resize_x_to_1.
+    let ragged_map = StrideMap.new()
+    ragged_map.set_stride([(1, 2), (2, 3)])
+    let ragged = NetworkIo.new()
+    ragged.resize_to_map(true, ragged_map, 2)
+    for t in 0..ragged.width() {
+        ragged.write_timestep_part(t, 0, [1.0f32])
+        ragged.write_timestep_part(t, 1, [-0.5f32])
+    }
+    ragged.zero_invalid_elements()
+    // Batch 0 valid: (0,0,0)=t0, (0,0,1)=t1; invalid: (0,0,2)=t2 and row y=1 (t3..t5).
+    assert ragged.i_row(0)[0] == 127i8 && ragged.i_row(1)[1] == -64i8
+    assert ragged.i_row(2)[0] == 0i8 && ragged.i_row(3)[0] == 0i8 && ragged.i_row(5)[1] == 0i8
+    // Batch 1 valid: t6..t11 untouched.
+    assert ragged.i_row(6)[0] == 127i8 && ragged.i_row(11)[1] == -64i8
+
+    let read_buf: Vec<f32> = [0.0f32, 0.0f32]
+    let rb_slice = read_buf.slice_mut(0, 2)
+    ragged.read_timestep(1, mut rb_slice)
+    assert_f32_near(read_buf[0], 1.0f32, 1e-6f32)
+    assert_f32_near(read_buf[1], -64.0f32 / 127.0f32, 1e-6f32)
+
+    let fl = NetworkIo.new()
+    fl.resize_float_like(ragged, 2)
+    assert !fl.int_mode() && fl.width() == ragged.width()
+
+    let sc_io = NetworkIo.new()
+    sc_io.resize_scaled(src, 3, 2, 5)
+    assert sc_io.stride_map().size(.Height) == 1 && sc_io.stride_map().size(.Width) == 1
+    assert sc_io.width() == 1 && sc_io.num_features() == 5
+
+    let x1_io = NetworkIo.new()
+    x1_io.resize_x_to_1(src, 4)
+    assert x1_io.stride_map().size(.Height) == 2 && x1_io.stride_map().size(.Width) == 1
+    assert x1_io.width() == 2 && x1_io.num_features() == 4
+    x1_io.zero()
+    assert x1_io.f_row(0)[0] == 0.0f32 && x1_io.f_row(1)[3] == 0.0f32
+}
+
+test "WeightMatrix parse modern int8, modern float with training skip, legacy formats, and error checks" {
+    // 1. Modern int8 (mode = 1 | 128 = 129), 2x3 matrix (2 outputs, 2 inputs + 1 bias).
+    let w1 = std.bytes.Bytes.new()
+    w1.push_byte(129u8)
+    w1.push_u32_le(2u32)
+    w1.push_u32_le(3u32)
+    w1.push_byte(0u8) // empty_
+    // Row 0: [10, -20, 5], Row 1: [-128, 127, -1]
+    w1.push_byte(10u8)
+    w1.push_byte((-20i8).to_u8())
+    w1.push_byte(5u8)
+    w1.push_byte((-128i8).to_u8())
+    w1.push_byte(127u8)
+    w1.push_byte((-1i8).to_u8())
+    // Scales (2 doubles): 12.7 and 25.4 -> divided by 127.0 -> 0.1 and 0.2.
+    w1.push_u32_le(2u32)
+    w1.push_u64_le(std.f64.to_bits(12.7f64))
+    w1.push_u64_le(std.f64.to_bits(25.4f64))
+    let b1 = std.bytes.Bytes.into_vec(move w1)
+    let r1 = tess.data.Reader.new(b1)
+    let wm_i8 = WeightMatrix.parse(false, mut r1)?
+    assert r1.is_empty()
+    assert wm_i8.is_int_mode() && wm_i8.rows() == 2 && wm_i8.cols() == 3 && wm_i8.num_inputs() == 2
+    assert_f32_near(wm_i8.scales()[0], 0.1f32, 1e-6f32)
+    assert_f32_near(wm_i8.scales()[1], 0.2f32, 1e-6f32)
+
+    // init_float_from_int reproduces scales * 127 * wi.
+    wm_i8.init_float_from_int()
+    assert wm_i8.is_float_from_int()
+    assert_f32_near(wm_i8.wf()[0], 10.0f32 * 12.7f32, 1e-4f32)
+    assert_f32_near(wm_i8.wf()[3], -128.0f32 * 25.4f32, 1e-3f32)
+
+    // 2. Modern float with training=true and use_adam=true (mode = 4 | 128 = 132).
+    let w2 = std.bytes.Bytes.new()
+    w2.push_byte(132u8)
+    // wf_ 1x2 + empty
+    w2.push_u32_le(1u32)
+    w2.push_u32_le(2u32)
+    w2.push_u64_le(std.f64.to_bits(0.0f64))
+    w2.push_u64_le(std.f64.to_bits(1.5f64))
+    w2.push_u64_le(std.f64.to_bits(-0.25f64))
+    // updates_ 1x2 + empty (skipped)
+    w2.push_u32_le(1u32)
+    w2.push_u32_le(2u32)
+    w2.push_u64_le(0u64)
+    w2.push_u64_le(0u64)
+    w2.push_u64_le(0u64)
+    // dw_sq_sum_ 1x2 + empty (skipped)
+    w2.push_u32_le(1u32)
+    w2.push_u32_le(2u32)
+    w2.push_u64_le(0u64)
+    w2.push_u64_le(0u64)
+    w2.push_u64_le(0u64)
+    let b2 = std.bytes.Bytes.into_vec(move w2)
+    let r2 = tess.data.Reader.new(b2)
+    let wm_f = WeightMatrix.parse(true, mut r2)?
+    assert r2.is_empty()
+    assert !wm_f.is_int_mode() && wm_f.use_adam()
+    assert wm_f.wf()[0] == 1.5f32 && wm_f.wf()[1] == -0.25f32
+
+    // 3. Legacy int8 (mode = 1, !kDoubleFlag): f32 scales NOT divided by 127.
+    let w3 = std.bytes.Bytes.new()
+    w3.push_byte(1u8)
+    w3.push_u32_le(1u32)
+    w3.push_u32_le(2u32)
+    w3.push_byte(0u8)
+    w3.push_byte(4u8)
+    w3.push_byte(2u8)
+    w3.push_u32_le(1u32)
+    w3.push_u32_le(std.f32.to_bits(0.5f32))
+    let b3 = std.bytes.Bytes.into_vec(move w3)
+    let r3 = tess.data.Reader.new(b3)
+    let wm_old = WeightMatrix.parse(false, mut r3)?
+    assert wm_old.is_int_mode() && wm_old.scales()[0] == 0.5f32
+
+    // 3b. Legacy float with training=true (mode = 0): skips updates_ and errs_.
+    let w3b = std.bytes.Bytes.new()
+    w3b.push_byte(0u8)
+    // wf_ 1x2 + empty
+    w3b.push_u32_le(1u32)
+    w3b.push_u32_le(2u32)
+    w3b.push_u32_le(std.f32.to_bits(0.0f32))
+    w3b.push_u32_le(std.f32.to_bits(2.25f32))
+    w3b.push_u32_le(std.f32.to_bits(-0.75f32))
+    // updates_ 1x2 + empty
+    w3b.push_u32_le(1u32)
+    w3b.push_u32_le(2u32)
+    w3b.push_u32_le(0u32)
+    w3b.push_u32_le(0u32)
+    w3b.push_u32_le(0u32)
+    // errs_ 1x2 + empty
+    w3b.push_u32_le(1u32)
+    w3b.push_u32_le(2u32)
+    w3b.push_u32_le(0u32)
+    w3b.push_u32_le(0u32)
+    w3b.push_u32_le(0u32)
+    let b3b = std.bytes.Bytes.into_vec(move w3b)
+    let r3b = tess.data.Reader.new(b3b)
+    let wm_old_f = WeightMatrix.parse(true, mut r3b)?
+    assert r3b.is_empty()
+    assert !wm_old_f.is_int_mode() && wm_old_f.wf()[0] == 2.25f32 && wm_old_f.wf()[1] == -0.75f32
+
+    // 3c. Big-endian modern float weight matrix.
+    let w_be = std.bytes.Bytes.new()
+    w_be.push_byte(128u8)
+    w_be.push_u32_be(1u32)
+    w_be.push_u32_be(2u32)
+    w_be.push_u64_be(std.f64.to_bits(0.0f64))
+    w_be.push_u64_be(std.f64.to_bits(-3.5f64))
+    w_be.push_u64_be(std.f64.to_bits(0.125f64))
+    let b_be = std.bytes.Bytes.into_vec(move w_be)
+    let r_be = tess.data.Reader.with_endian(b_be, true)
+    let wm_be = WeightMatrix.parse(false, mut r_be)?
+    assert wm_be.wf()[0] == -3.5f32 && wm_be.wf()[1] == 0.125f32
+
+    // 4. Reject NaN, overflowing f64 (> f32::MAX), 0-dim, insufficient scales, and truncated streams.
+    let bad_nan = std.bytes.Bytes.new()
+    bad_nan.push_byte(129u8)
+    bad_nan.push_u32_le(1u32)
+    bad_nan.push_u32_le(1u32)
+    bad_nan.push_byte(0u8)
+    bad_nan.push_byte(1u8)
+    bad_nan.push_u32_le(1u32)
+    bad_nan.push_u64_le(std.f64.to_bits(std.f64.NAN))
+    let b_nan = std.bytes.Bytes.into_vec(move bad_nan)
+    let r_nan = tess.data.Reader.new(b_nan)
+    let res_nan = try WeightMatrix.parse(false, mut r_nan)
+    assert res_nan is .Err(.InvalidWeightMatrix { .. })
+
+    let bad_ovf = std.bytes.Bytes.new()
+    bad_ovf.push_byte(128u8)
+    bad_ovf.push_u32_le(1u32)
+    bad_ovf.push_u32_le(1u32)
+    bad_ovf.push_u64_le(0u64)
+    bad_ovf.push_u64_le(std.f64.to_bits(1e300f64))
+    let b_ovf = std.bytes.Bytes.into_vec(move bad_ovf)
+    let r_ovf = tess.data.Reader.new(b_ovf)
+    let res_ovf = try WeightMatrix.parse(false, mut r_ovf)
+    assert res_ovf is .Err(.InvalidWeightMatrix { .. })
+
+    let bad_zero = std.bytes.Bytes.new()
+    bad_zero.push_byte(129u8)
+    bad_zero.push_u32_le(0u32)
+    bad_zero.push_u32_le(1u32)
+    bad_zero.push_byte(0u8)
+    let b_zero = std.bytes.Bytes.into_vec(move bad_zero)
+    let r_zero = tess.data.Reader.new(b_zero)
+    let res_zero = try WeightMatrix.parse(false, mut r_zero)
+    assert res_zero is .Err(.InvalidWeightMatrix { .. })
+
+    let bad_sc = std.bytes.Bytes.new()
+    bad_sc.push_byte(129u8)
+    bad_sc.push_u32_le(2u32)
+    bad_sc.push_u32_le(1u32)
+    bad_sc.push_byte(0u8)
+    bad_sc.push_byte(1u8)
+    bad_sc.push_byte(2u8)
+    bad_sc.push_u32_le(1u32)
+    bad_sc.push_u64_le(std.f64.to_bits(1.0f64))
+    let b_sc = std.bytes.Bytes.into_vec(move bad_sc)
+    let r_sc = tess.data.Reader.new(b_sc)
+    let res_sc = try WeightMatrix.parse(false, mut r_sc)
+    assert res_sc is .Err(.InvalidWeightMatrix { .. })
+
+    let bad_eof: Vec<u8> = [129u8, 2, 0, 0]
+    let r_eof = tess.data.Reader.new(bad_eof)
+    let res_eof = try WeightMatrix.parse(false, mut r_eof)
+    assert res_eof is .Err(.Data(.UnexpectedEof { .. }))
+
+    // 5. Verify init_float_from_int dot product matches int8 dot product for u_f = u_i / 127.
+    let u_i: Vec<i8> = [50i8, -80i8]
+    let u_f: Vec<f32> = [50.0f32 / 127.0f32, -80.0f32 / 127.0f32]
+    let out_i: Vec<f32> = [0.0f32, 0.0f32]
+    let out_f: Vec<f32> = [0.0f32, 0.0f32]
+    let oi_s = out_i.slice_mut(0, 2)
+    let of_s = out_f.slice_mut(0, 2)
+    wm_i8.matrix_dot_vector_i8(u_i.view_of(), mut oi_s)
+    wm_i8.matrix_dot_vector_f32(u_f.view_of(), mut of_s)
+    assert_f32_near(out_f[0], out_i[0], 1e-3f32)
+    assert_f32_near(out_f[1], out_i[1], 1e-3f32)
+}
+
+test "WeightMatrix SIMD matches scalar reference across aligned, unaligned, and -128 edge cases" {
+    let lengths: [u64; 12] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 96, 129, 512]
+    let row_counts: [u64; 4] = [1, 3, 4, 7]
+    let rng = TessRand.from_seed(12_345u64)
+
+    for num_in in lengths {
+        let cols = num_in + 1
+        // Build mixed inputs and extreme -128 inputs.
+        let u_i8: Vec<i8> = Vec.with_capacity(num_in)
+        let u_neg128: Vec<i8> = Vec.with_capacity(num_in)
+        let u_f32: Vec<f32> = Vec.with_capacity(num_in)
+        for j in 0..num_in {
+            let rv = (rng.next_i32() % 256) - 128
+            u_i8.push(rv.to_i8())
+            u_neg128.push(-128i8)
+            u_f32.push(rng.signed_rand(1.0f64).to_f32())
+            let _ = j
+        }
+
+        for rows in row_counts {
+            let wi_mix: Vec<i8> = Vec.with_capacity(rows * cols)
+            let wi_neg128: Vec<i8> = Vec.with_capacity(rows * cols)
+            let scales: Vec<f32> = Vec.with_capacity(rows)
+            let wf: Vec<f32> = Vec.with_capacity(rows * cols)
+
+            for i in 0..rows {
+                scales.push((0.001f64 * (i + 1).to_f64()).to_f32())
+                for j in 0..cols {
+                    let rv = (rng.next_i32() % 256) - 128
+                    wi_mix.push(rv.to_i8())
+                    wi_neg128.push(-128i8)
+                    wf.push(rng.signed_rand(0.5f64).to_f32())
+                    let _ = j
+                }
+            }
+
+            let wm_mix = WeightMatrix.from_i8(rows, cols, move wi_mix, scales.clone())?
+            let out_simd: Vec<f32> = Vec.filled(rows, 0.0f32)
+            let out_ref: Vec<f32> = Vec.filled(rows, 0.0f32)
+            let s_slice = out_simd.slice_mut(0, rows)
+            let r_slice = out_ref.slice_mut(0, rows)
+            wm_mix.matrix_dot_vector_i8(u_i8.view_of(), mut s_slice)
+            matrix_dot_vector_i8_scalar(wm_mix, u_i8.view_of(), mut r_slice)
+            for i in 0..rows {
+                assert out_simd[i] == out_ref[i]
+            }
+
+            // Extreme -128 * -128 saturation guard test.
+            let wm_edge = WeightMatrix.from_i8(rows, cols, move wi_neg128, move scales)?
+            let e_simd = out_simd.slice_mut(0, rows)
+            let e_ref = out_ref.slice_mut(0, rows)
+            wm_edge.matrix_dot_vector_i8(u_neg128.view_of(), mut e_simd)
+            matrix_dot_vector_i8_scalar(wm_edge, u_neg128.view_of(), mut e_ref)
+            for i in 0..rows {
+                assert out_simd[i] == out_ref[i]
+            }
+
+            // f32 SIMD (f32x8.fma) vs scalar reference.
+            let wm_f32 = WeightMatrix.from_f32(rows, cols, move wf)?
+            let f_simd = out_simd.slice_mut(0, rows)
+            let f_ref = out_ref.slice_mut(0, rows)
+            wm_f32.matrix_dot_vector_f32(u_f32.view_of(), mut f_simd)
+            matrix_dot_vector_f32_scalar(wm_f32, u_f32.view_of(), mut f_ref)
+            for i in 0..rows {
+                assert_f32_near(out_simd[i], out_ref[i], 1e-4f32)
+            }
+        }
+    }
+}

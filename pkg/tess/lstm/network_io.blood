@@ -1,0 +1,737 @@
+namespace tess.lstm
+
+/// Minimum certainty returned by `prob_to_certainty` (`kMinCertainty`).
+pub const MIN_CERTAINTY: f32 = -20.0f32
+
+/// Activation tensor passed between LSTM network layers (`tesseract::NetworkIO`),
+/// stored as flat row-major `[width * num_features]` buffers in either `f32` or `i8` mode.
+pub struct NetworkIo {
+    priv f_data: Vec<f32>
+    priv i_data: Vec<i8>
+    priv stride_map: StrideMap
+    priv width: u64
+    priv num_features: u64
+    priv int_mode: bool
+}
+
+/// Creates an empty float-mode `NetworkIo`.
+pub fn NetworkIo.new() -> NetworkIo {
+    NetworkIo {
+        f_data: []
+        i_data: []
+        stride_map: StrideMap.new()
+        width: 0
+        num_features: 0
+        int_mode: false
+    }
+}
+
+/// Returns the total timestep count (`dim1`).
+@inline
+pub fn NetworkIo.width(io: NetworkIo) -> u64 {
+    io.width
+}
+
+/// Returns the feature depth per timestep (`dim2`).
+@inline
+pub fn NetworkIo.num_features(io: NetworkIo) -> u64 {
+    io.num_features
+}
+
+/// Returns `true` when this buffer stores quantized `i8` activations.
+@inline
+pub fn NetworkIo.int_mode(io: NetworkIo) -> bool {
+    io.int_mode
+}
+
+/// Sets whether subsequent image loads or resizes operate in `i8` quantized mode.
+@inline
+pub fn NetworkIo.set_int_mode(mut io: NetworkIo, int_mode: bool) {
+    io.int_mode = int_mode
+}
+
+/// Borrows the current `StrideMap`.
+@inline
+pub fn NetworkIo.stride_map(io: NetworkIo) -> view StrideMap {
+    io.stride_map
+}
+
+/// Borrows timestep `t` from the float buffer.
+@inline
+pub fn NetworkIo.f_row(io: NetworkIo, t: u64) -> [f32] {
+    let start = t * io.num_features
+    io.f_data.view_of()[start..start + io.num_features]
+}
+
+/// Mutably borrows timestep `t` from the float buffer.
+@inline
+pub fn NetworkIo.f_row_mut(mut io: NetworkIo, t: u64) -> [f32] {
+    let start = t * io.num_features
+    io.f_data.slice_mut(start, start + io.num_features)
+}
+
+/// Borrows timestep `t` from the quantized `i8` buffer.
+@inline
+pub fn NetworkIo.i_row(io: NetworkIo, t: u64) -> [i8] {
+    let start = t * io.num_features
+    io.i_data.view_of()[start..start + io.num_features]
+}
+
+/// Mutably borrows timestep `t` from the quantized `i8` buffer.
+@inline
+pub fn NetworkIo.i_row_mut(mut io: NetworkIo, t: u64) -> [i8] {
+    let start = t * io.num_features
+    io.i_data.slice_mut(start, start + io.num_features)
+}
+
+/// Resizes `io` to match `map` and `num_features`, zeroing any invalid batch-padding elements.
+pub fn NetworkIo.resize_to_map(mut io: NetworkIo, int_mode: bool, map: StrideMap, num_features: u64) {
+    io.stride_map = map.clone()
+    io.int_mode = int_mode
+    let raw_w = map.width()
+    io.width = if raw_w > 0 { raw_w.to_u64() } else { 0u64 }
+    io.num_features = num_features
+    let total = io.width * num_features
+    if int_mode {
+        resize_i8_vec(mut io.i_data, total)
+    } else {
+        resize_f32_vec(mut io.f_data, total)
+    }
+    io.zero_invalid_elements()
+}
+
+/// Resizes `io` to the same mode and `StrideMap` as `src` with `num_features` depth.
+pub fn NetworkIo.resize_like(mut io: NetworkIo, src: NetworkIo, num_features: u64) {
+    io.resize_to_map(src.int_mode, src.stride_map, num_features)
+}
+
+/// Resizes `io` to float mode with the `StrideMap` of `src` and `num_features` depth.
+pub fn NetworkIo.resize_float_like(mut io: NetworkIo, src: NetworkIo, num_features: u64) {
+    io.resize_to_map(false, src.stride_map, num_features)
+}
+
+/// Resizes `io` as a flat 2D temporary buffer with an empty `StrideMap`.
+pub fn NetworkIo.resize_2d(mut io: NetworkIo, int_mode: bool, width: u64, num_features: u64) {
+    io.stride_map = StrideMap.new()
+    io.int_mode = int_mode
+    io.width = width
+    io.num_features = num_features
+    let total = width * num_features
+    if int_mode {
+        resize_i8_vec(mut io.i_data, total)
+    } else {
+        resize_f32_vec(mut io.f_data, total)
+    }
+}
+
+/// Resizes `io` to `src`'s stride map scaled down by `(x_scale, y_scale)`.
+pub fn NetworkIo.resize_scaled(mut io: NetworkIo, src: NetworkIo, x_scale: i32, y_scale: i32, num_features: u64) {
+    let map = src.stride_map.clone()
+    map.scale_xy(x_scale, y_scale)
+    io.resize_to_map(src.int_mode, map, num_features)
+}
+
+/// Resizes `io` to `src`'s stride map with width reduced to `1`.
+pub fn NetworkIo.resize_x_to_1(mut io: NetworkIo, src: NetworkIo, num_features: u64) {
+    let map = src.stride_map.clone()
+    map.reduce_width_to_1()
+    io.resize_to_map(src.int_mode, map, num_features)
+}
+
+/// Zeroes every element of the active buffer.
+pub fn NetworkIo.zero(mut io: NetworkIo) {
+    let total = io.width * io.num_features
+    if io.int_mode {
+        zero_i8_range(mut io.i_data, 0, total)
+    } else {
+        zero_f32_range(mut io.f_data, 0, total)
+    }
+}
+
+/// Zeroes padding positions outside valid per-batch `(height, width)` bounds.
+pub fn NetworkIo.zero_invalid_elements(mut io: NetworkIo) {
+    if io.width == 0 || io.num_features == 0 || io.stride_map.size(.Batch) <= 0 {
+        return
+    }
+    let nf = io.num_features
+    let full_width = io.stride_map.size(.Width)
+    let full_height = io.stride_map.size(.Height)
+    let b_index = io.stride_map.first_index()
+    while b_index.is_valid(io.stride_map) {
+        let end_x = b_index.max_index_of(io.stride_map, .Width) + 1
+        let end_y = b_index.max_index_of(io.stride_map, .Height) + 1
+        if end_x < full_width && end_y > 0 {
+            let fill_size = nf * (full_width - end_x).to_u64()
+            let y_index = b_index
+            while y_index.is_valid(io.stride_map) {
+                let z_index = y_index
+                let _ = z_index.add_offset(io.stride_map, end_x, .Width)
+                let start = z_index.t.to_u64() * nf
+                if io.int_mode {
+                    zero_i8_range(mut io.i_data, start, fill_size)
+                } else {
+                    zero_f32_range(mut io.f_data, start, fill_size)
+                }
+                if !y_index.add_offset(io.stride_map, 1, .Height) {
+                    break
+                }
+            }
+        }
+        if end_y < full_height {
+            let y_index = b_index
+            let _ = y_index.add_offset(io.stride_map, end_y, .Height)
+            let fill_size = nf * full_width.to_u64() * (full_height - end_y).to_u64()
+            let start = y_index.t.to_u64() * nf
+            if io.int_mode {
+                zero_i8_range(mut io.i_data, start, fill_size)
+            } else {
+                zero_f32_range(mut io.f_data, start, fill_size)
+            }
+        }
+        if !b_index.add_offset(io.stride_map, 1, .Batch) {
+            break
+        }
+    }
+}
+
+/// Computes black and white contrast points from local minima and maxima along the
+/// horizontal midline `y = height / 2`, matching Tesseract's `ComputeBlackWhite`
+/// and `STATS::ile(0.25)` / `STATS::ile(0.75)`.
+pub fn compute_black_white(img: tess.img.GrayImage) -> (f32, f32) {
+    let mins: [i32; 256] = [0; 256]
+    let maxes: [i32; 256] = [0; 256]
+    let min_total = 0i32
+    let max_total = 0i32
+
+    if img.width >= 3 && img.height > 0 {
+        let y = img.height / 2
+        let row = img.row(y)
+        let prev = row[0].to_i32()
+        let curr = row[1].to_i32()
+        let w = img.width.to_u64()
+        for x in 1..w - 1 {
+            let next = row[x + 1].to_i32()
+            if (curr < prev && curr <= next) || (curr <= prev && curr < next) {
+                mins[curr.to_u64()] += 1
+                min_total += 1
+            }
+            if (curr > prev && curr >= next) || (curr >= prev && curr > next) {
+                maxes[curr.to_u64()] += 1
+                max_total += 1
+            }
+            prev = curr
+            curr = next
+        }
+    }
+    if min_total == 0 {
+        mins[0] += 1
+        min_total = 1
+    }
+    if max_total == 0 {
+        maxes[255] += 1
+        max_total = 1
+    }
+    let black = stats_ile_256(mins, min_total, 0.25f64).to_f32()
+    let white = stats_ile_256(maxes, max_total, 0.75f64).to_f32()
+    (black, white)
+}
+
+/// Populates `io` from an 8-bit grayscale image using the current `int_mode`,
+/// dispatching to 1D vertical strips when `shape.height == 1` (`Copy1DGreyImage`)
+/// or 2D pixel layout otherwise (`Copy2DImage`).
+pub fn NetworkIo.from_gray_image(mut io: NetworkIo, shape: StaticShape, img: tess.img.GrayImage, mut rand: TessRand) {
+    let target_width = if shape.width != 0 { shape.width } else { img.width.to_i32() }
+    let target_height = if shape.height != 0 { shape.height } else { img.height.to_i32() }
+    let depth = if shape.depth > 0 { shape.depth.to_u64() } else { 1u64 }
+
+    let map = StrideMap.new()
+    let pairs: [(i32, i32); 1] = [(target_height, target_width)]
+    map.set_stride(pairs)
+    let mode = io.int_mode
+    io.resize_to_map(mode, map, depth)
+
+    let (black, white) = compute_black_white(img)
+    let contrast_raw = (white - black) / 2.0f32
+    let contrast = if contrast_raw <= 0.0f32 { 1.0f32 } else { contrast_raw }
+
+    let copy_w = std.num.min(img.width.to_i32(), target_width)
+    if shape.height == 1 {
+        let copy_h = std.num.min(img.height.to_u64(), io.num_features)
+        let t: u64 = 0
+        for x in 0..copy_w {
+            for y in 0..copy_h {
+                let pixel = img.pixel(x.to_u32(), y.to_u32())
+                io.set_pixel(t, y, pixel, black, contrast)
+            }
+            if copy_h < io.num_features {
+                io.randomize(t, copy_h, io.num_features - copy_h, mut rand)
+            }
+            t += 1
+        }
+        let pad_x = copy_w
+        while pad_x < target_width {
+            io.randomize(t, 0, io.num_features, mut rand)
+            t += 1
+            pad_x += 1
+        }
+    } else {
+        let img_h = img.height.to_i32()
+        let t: u64 = 0
+        for y in 0..target_height {
+            let x = 0i32
+            if y < img_h {
+                for cx in 0..copy_w {
+                    let pixel = img.pixel(cx.to_u32(), y.to_u32())
+                    io.set_pixel(t, 0, pixel, black, contrast)
+                    t += 1
+                }
+                x = copy_w
+            }
+            while x < target_width {
+                io.randomize(t, 0, io.num_features, mut rand)
+                t += 1
+                x += 1
+            }
+        }
+    }
+}
+
+/// Populates `io` from a 24-bit RGB image using the current `int_mode`.
+/// For `shape.depth == 3`, skips contrast stretching (`black = 0`, `contrast = 127.5`)
+/// matching `NetworkIO::FromPixes` / `Copy2DImage`.
+pub fn NetworkIo.from_rgb_image(mut io: NetworkIo, shape: StaticShape, img: tess.img.RgbImage, mut rand: TessRand) {
+    if shape.depth != 3 {
+        let gray = img.to_gray()
+        io.from_gray_image(shape, gray, mut rand)
+        return
+    }
+    let target_width = if shape.width != 0 { shape.width } else { img.width.to_i32() }
+    let target_height = if shape.height != 0 { shape.height } else { img.height.to_i32() }
+
+    let map = StrideMap.new()
+    let pairs: [(i32, i32); 1] = [(target_height, target_width)]
+    map.set_stride(pairs)
+    let mode = io.int_mode
+    io.resize_to_map(mode, map, 3)
+
+    let black = 0.0f32
+    let contrast = 127.5f32
+    let copy_w = std.num.min(img.width.to_i32(), target_width)
+    let img_h = img.height.to_i32()
+    let img_w_u64 = img.width.to_u64()
+    let t: u64 = 0
+    for y in 0..target_height {
+        let x = 0i32
+        if y < img_h {
+            let row_base = y.to_u64() * img_w_u64
+            for cx in 0..copy_w {
+                let p_base = (row_base + cx.to_u64()) * 3
+                io.set_pixel(t, 0, img.pixels[p_base], black, contrast)
+                io.set_pixel(t, 1, img.pixels[p_base + 1], black, contrast)
+                io.set_pixel(t, 2, img.pixels[p_base + 2], black, contrast)
+                t += 1
+            }
+            x = copy_w
+        }
+        while x < target_width {
+            io.randomize(t, 0, io.num_features, mut rand)
+            t += 1
+            x += 1
+        }
+    }
+}
+
+/// Scales and stores one image channel sample at `(t, f)`, matching `NetworkIO::SetPixel`.
+/// Note: in `int_mode`, Tesseract scales `float_pixel` by `128.0` before rounding and clamping
+/// to `[-127, 127]`.
+@inline
+pub fn NetworkIo.set_pixel(mut io: NetworkIo, t: u64, f: u64, pixel: u8, black: f32, contrast: f32) {
+    let float_pixel = (pixel.to_f32() - black) / contrast - 1.0f32
+    let idx = t * io.num_features + f
+    if io.int_mode {
+        let scaled = 128.0f32 * float_pixel
+        let q = if scaled <= -127.0f32 {
+            -127i32
+        } else if scaled >= 127.0f32 {
+            127i32
+        } else if scaled.is_nan() {
+            0i32
+        } else {
+            std.num.clamp(int_cast_rounded_f32(scaled), -127i32, 127i32)
+        }
+        io.i_data[idx] = q.to_i8()
+    } else {
+        io.f_data[idx] = float_pixel
+    }
+}
+
+/// Fills `[offset .. offset + num_features)` of timestep `t` with uniform random noise.
+pub fn NetworkIo.randomize(mut io: NetworkIo, t: u64, offset: u64, num_features: u64, mut rand: TessRand) {
+    let base = t * io.num_features + offset
+    if io.int_mode {
+        for i in 0..num_features {
+            let v = std.num.clamp(int_cast_rounded_f64(rand.signed_rand(127.0f64)), -127i32, 127i32)
+            io.i_data[base + i] = v.to_i8()
+        }
+    } else {
+        for i in 0..num_features {
+            io.f_data[base + i] = rand.signed_rand(1.0f64).to_f32()
+        }
+    }
+}
+
+/// Reads timestep `t` into `out` as floats in `[-1, 1]`, dequantizing by `1 / 127` in `int_mode`.
+pub fn NetworkIo.read_timestep(io: NetworkIo, t: u64, mut out: [f32]) {
+    let base = t * io.num_features
+    if io.int_mode {
+        for i in 0..io.num_features {
+            out[i] = io.i_data[base + i].to_f32() / 127.0f32
+        }
+    } else {
+        for i in 0..io.num_features {
+            out[i] = io.f_data[base + i]
+        }
+    }
+}
+
+/// Writes `src` into timestep `t`, quantizing to `[-127, 127]` when in `int_mode`.
+pub fn NetworkIo.write_timestep(mut io: NetworkIo, t: u64, src: [f32]) {
+    io.write_timestep_part(t, 0, src)
+}
+
+/// Writes `src` into timestep `t` starting at feature `offset`.
+pub fn NetworkIo.write_timestep_part(mut io: NetworkIo, t: u64, offset: u64, src: [f32]) {
+    let base = t * io.num_features + offset
+    let n = src.len()
+    if io.int_mode {
+        let dst = io.i_data.slice_mut(base, base + n)
+        float_to_i8_vec(src, mut dst)
+    } else {
+        for i in 0..n {
+            io.f_data[base + i] = src[i]
+        }
+    }
+}
+
+/// Copies a full timestep from `src[src_t]` to `io[dest_t]`.
+pub fn NetworkIo.copy_timestep_from(mut io: NetworkIo, dest_t: u64, src: NetworkIo, src_t: u64) {
+    io.copy_timestep_general(dest_t, 0, io.num_features, src, src_t, 0)
+}
+
+/// Copies `count` features from `src[src_t][src_offset..]` into `io[dest_t][dest_offset..]`.
+pub fn NetworkIo.copy_timestep_general(
+    mut io: NetworkIo,
+    dest_t: u64,
+    dest_offset: u64,
+    count: u64,
+    src: NetworkIo,
+    src_t: u64,
+    src_offset: u64,
+) {
+    let dst_base = dest_t * io.num_features + dest_offset
+    let src_base = src_t * src.num_features + src_offset
+    if io.int_mode && src.int_mode {
+        for i in 0..count {
+            io.i_data[dst_base + i] = src.i_data[src_base + i]
+        }
+    } else if !io.int_mode && !src.int_mode {
+        for i in 0..count {
+            io.f_data[dst_base + i] = src.f_data[src_base + i]
+        }
+    } else if io.int_mode {
+        let src_slice = src.f_data.view_of()[src_base..src_base + count]
+        let dst_slice = io.i_data.slice_mut(dst_base, dst_base + count)
+        float_to_i8_vec(src_slice, mut dst_slice)
+    } else {
+        for i in 0..count {
+            io.f_data[dst_base + i] = src.i_data[src_base + i].to_f32() / 127.0f32
+        }
+    }
+}
+
+/// Copies `src` into `io`, reversing valid `x` coordinates within every `(batch, y)` row.
+pub fn NetworkIo.copy_with_x_reversal(mut io: NetworkIo, src: NetworkIo) {
+    io.resize_like(src, src.num_features)
+    if src.width == 0 || src.num_features == 0 {
+        return
+    }
+    let b_index = src.stride_map.first_index()
+    while b_index.is_valid(src.stride_map) {
+        let y_index = b_index
+        while y_index.is_valid(src.stride_map) {
+            let fwd_index = y_index
+            let rev_index = y_index
+            let max_x = rev_index.max_index_of(src.stride_map, .Width)
+            if rev_index.add_offset(src.stride_map, max_x, .Width) {
+                while true {
+                    io.copy_timestep_from(rev_index.t.to_u64(), src, fwd_index.t.to_u64())
+                    let ok_fwd = fwd_index.add_offset(src.stride_map, 1, .Width)
+                    let ok_rev = rev_index.add_offset(src.stride_map, -1, .Width)
+                    if !ok_fwd || !ok_rev {
+                        break
+                    }
+                }
+            }
+            if !y_index.add_offset(src.stride_map, 1, .Height) {
+                break
+            }
+        }
+        if !b_index.add_offset(src.stride_map, 1, .Batch) {
+            break
+        }
+    }
+}
+
+/// Copies `src` into `io`, reversing valid `y` coordinates within every batch item.
+pub fn NetworkIo.copy_with_y_reversal(mut io: NetworkIo, src: NetworkIo) {
+    io.resize_like(src, src.num_features)
+    if src.width == 0 || src.num_features == 0 {
+        return
+    }
+    let b_index = src.stride_map.first_index()
+    while b_index.is_valid(src.stride_map) {
+        let row_w = b_index.max_index_of(src.stride_map, .Width) + 1
+        let fwd_index = b_index
+        let rev_index = b_index
+        let max_y = rev_index.max_index_of(src.stride_map, .Height)
+        if row_w > 0 && rev_index.add_offset(src.stride_map, max_y, .Height) {
+            while true {
+                let fwd_t = fwd_index.t.to_u64()
+                let rev_t = rev_index.t.to_u64()
+                for x in 0..row_w.to_u64() {
+                    io.copy_timestep_from(rev_t + x, src, fwd_t + x)
+                }
+                let ok_fwd = fwd_index.add_offset(src.stride_map, 1, .Height)
+                let ok_rev = rev_index.add_offset(src.stride_map, -1, .Height)
+                if !ok_fwd || !ok_rev {
+                    break
+                }
+            }
+        }
+        if !b_index.add_offset(src.stride_map, 1, .Batch) {
+            break
+        }
+    }
+}
+
+/// Copies `src` into `io`, transposing the `x` and `y` dimensions per batch item.
+pub fn NetworkIo.copy_with_xy_transpose(mut io: NetworkIo, src: NetworkIo) {
+    let dest_map = src.stride_map.clone()
+    dest_map.transpose_xy()
+    io.resize_to_map(src.int_mode, dest_map, src.num_features)
+    if src.width == 0 || src.num_features == 0 {
+        return
+    }
+    let src_b = src.stride_map.first_index()
+    let dst_b = dest_map.first_index()
+    while src_b.is_valid(src.stride_map) && dst_b.is_valid(dest_map) {
+        let src_y = src_b
+        let dst_x = dst_b
+        while src_y.is_valid(src.stride_map) && dst_x.is_valid(dest_map) {
+            let src_x = src_y
+            let dst_y = dst_x
+            while src_x.is_valid(src.stride_map) && dst_y.is_valid(dest_map) {
+                io.copy_timestep_from(dst_y.t.to_u64(), src, src_x.t.to_u64())
+                let ok_s = src_x.add_offset(src.stride_map, 1, .Width)
+                let ok_d = dst_y.add_offset(dest_map, 1, .Height)
+                if !ok_s || !ok_d {
+                    break
+                }
+            }
+            let ok_s = src_y.add_offset(src.stride_map, 1, .Height)
+            let ok_d = dst_x.add_offset(dest_map, 1, .Width)
+            if !ok_s || !ok_d {
+                break
+            }
+        }
+        let ok_s = src_b.add_offset(src.stride_map, 1, .Batch)
+        let ok_d = dst_b.add_offset(dest_map, 1, .Batch)
+        if !ok_s || !ok_d {
+            break
+        }
+    }
+}
+
+/// Packs `src`'s features into `io` starting at `feature_offset` across every timestep,
+/// returning `feature_offset + src.num_features()`.
+pub fn NetworkIo.copy_packing(mut io: NetworkIo, src: NetworkIo, feature_offset: u64) -> u64 {
+    let nf = src.num_features
+    let copy_w = std.num.min(src.width, io.width)
+    for t in 0..copy_w {
+        io.copy_timestep_general(t, feature_offset, nf, src, t, 0)
+    }
+    for t in copy_w..io.width {
+        let start = t * io.num_features + feature_offset
+        if io.int_mode {
+            zero_i8_range(mut io.i_data, start, nf)
+        } else {
+            zero_f32_range(mut io.f_data, start, nf)
+        }
+    }
+    feature_offset + nf
+}
+
+/// Element-wise max-pools `src[src_t]` into `io[dest_t]`.
+pub fn NetworkIo.maxpool_timestep(mut io: NetworkIo, dest_t: u64, src: NetworkIo, src_t: u64) {
+    let dst_base = dest_t * io.num_features
+    let src_base = src_t * src.num_features
+    let nf = io.num_features
+    if io.int_mode {
+        for i in 0..nf {
+            let v = src.i_data[src_base + i]
+            if io.i_data[dst_base + i] < v {
+                io.i_data[dst_base + i] = v
+            }
+        }
+    } else {
+        for i in 0..nf {
+            let v = src.f_data[src_base + i]
+            if io.f_data[dst_base + i] < v {
+                io.f_data[dst_base + i] = v
+            }
+        }
+    }
+}
+
+/// Converts a probability in `[0, 1]` to a log-certainty clamped below at `MIN_CERTAINTY` (`-20.0`).
+@inline
+pub fn prob_to_certainty(prob: f32) -> f32 {
+    if prob <= 0.0f32 || prob.is_nan() {
+        return MIN_CERTAINTY
+    }
+    let lp = std.f32.ln(prob)
+    if lp < MIN_CERTAINTY {
+        MIN_CERTAINTY
+    } else {
+        lp
+    }
+}
+
+/// Returns `(best_label, certainty)` at float-mode timestep `t`, matching `NetworkIO::BestLabel`.
+pub fn NetworkIo.best_label(io: NetworkIo, t: u64) -> (u32, f32) {
+    if io.num_features == 0 {
+        return (0u32, MIN_CERTAINTY)
+    }
+    let base = t * io.num_features
+    let best_index: u64 = 0
+    let best_score = io.f_data[base]
+    for i in 1..io.num_features {
+        let v = io.f_data[base + i]
+        if v > best_score {
+            best_score = v
+            best_index = i
+        }
+    }
+    (best_index.to_u32(), prob_to_certainty(best_score))
+}
+
+/// Computes `(min, mean, sd)` of the winning non-null probabilities across timesteps,
+/// matching `LSTMRecognizer::OutputStats` (quantized to `STATS(0, 127)`).
+pub fn NetworkIo.output_stats(io: NetworkIo, null_char: u32) -> (f32, f32, f32) {
+    let buckets: [i32; 128] = [0; 128]
+    let total = 0i32
+    for t in 0..io.width {
+        if io.num_features == 0 {
+            continue
+        }
+        let (label, _) = io.best_label(t)
+        if label != null_char {
+            let prob = io.f_data[t * io.num_features + label.to_u64()]
+            let raw_bucket = (127.0f32 * prob).to_i32()
+            let bucket = std.num.clamp(raw_bucket, 0i32, 127i32)
+            buckets[bucket.to_u64()] += 1
+            total += 1
+        }
+    }
+    if total == 0 {
+        return (0.0f32, 0.0f32, 1.0f32)
+    }
+    let min_bucket = 0u64
+    while min_bucket < 128 && buckets[min_bucket] == 0 {
+        min_bucket += 1
+    }
+    let sum = 0i64
+    let sqsum = 0.0f64
+    for i in 0u64..128 {
+        let c = buckets[i]
+        if c != 0 {
+            sum += i.to_i64() * c.to_i64()
+            let fi = i.to_f64()
+            sqsum += fi * fi * c.to_f64()
+        }
+    }
+    let total_f = total.to_f64()
+    let mean_bucket = sum.to_f64() / total_f
+    let variance = sqsum / total_f - mean_bucket * mean_bucket
+    let sd_bucket = if variance > 0.0f64 { std.f64.sqrt(variance) } else { 0.0f64 }
+    (
+        min_bucket.to_f32() / 127.0f32,
+        (mean_bucket / 127.0f64).to_f32(),
+        (sd_bucket / 127.0f64).to_f32(),
+    )
+}
+
+/// Exact equivalent of `STATS(0, 255)::ile(frac)`.
+priv fn stats_ile_256(buckets: [i32; 256], total_count: i32, frac: f64) -> f64 {
+    if total_count <= 0 {
+        return 0.0f64
+    }
+    let total_f = total_count.to_f64()
+    let target_raw = frac * total_f
+    let target = if target_raw < 1.0f64 {
+        1.0f64
+    } else if target_raw > total_f {
+        total_f
+    } else {
+        target_raw
+    }
+    let sum = 0i32
+    let index: u64 = 0
+    while index < 256 && sum.to_f64() < target {
+        sum += buckets[index]
+        index += 1
+    }
+    if index > 0 {
+        let last_count = buckets[index - 1]
+        if last_count > 0 {
+            return index.to_f64() - (sum.to_f64() - target) / last_count.to_f64()
+        }
+    }
+    0.0f64
+}
+
+priv fn resize_f32_vec(mut v: Vec<f32>, len: u64) {
+    let cur = v.len()
+    if len <= cur {
+        v.truncate(len)
+    } else {
+        v.reserve(len - cur)
+        for _ in cur..len {
+            v.push(0.0f32)
+        }
+    }
+}
+
+priv fn resize_i8_vec(mut v: Vec<i8>, len: u64) {
+    let cur = v.len()
+    if len <= cur {
+        v.truncate(len)
+    } else {
+        v.reserve(len - cur)
+        for _ in cur..len {
+            v.push(0i8)
+        }
+    }
+}
+
+priv fn zero_f32_range(mut v: Vec<f32>, start: u64, count: u64) {
+    for i in start..start + count {
+        v[i] = 0.0f32
+    }
+}
+
+priv fn zero_i8_range(mut v: Vec<i8>, start: u64, count: u64) {
+    for i in start..start + count {
+        v[i] = 0i8
+    }
+}

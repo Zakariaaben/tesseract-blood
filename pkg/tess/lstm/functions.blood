@@ -1,0 +1,249 @@
+namespace tess.lstm
+
+/// Number of entries in Tesseract's `TanhTable` and `LogisticTable` (`kTableSize`).
+pub const LUT_SIZE: u64 = 4096
+
+/// Input scaling factor mapping `f32` arguments to LUT indices (`kScaleFactor`).
+pub const LUT_SCALE: f32 = 256.0f32
+
+/// Upper saturation threshold `(kTableSize - 1) / kScaleFactor` (`15.99609375f32`).
+priv const LUT_MAX_INPUT: f32 = 4095.0f32 / 256.0f32
+
+/// Lower-bound magnitude clamp inside `SoftmaxInPlace` (`kMaxSoftmaxActivation`).
+priv const MAX_SOFTMAX_ACTIVATION: f32 = 86.0f32
+
+/// Precomputed 4096-entry lookup tables for `tanh` and `logistic` activations,
+/// matching Tesseract's `generate_lut.py` and `functions.h`.
+pub struct LutTables {
+    priv tanh_table: Vec<f32>
+    priv logistic_table: Vec<f32>
+}
+
+/// Builds the 4096-entry `tanh` and `logistic` tables in `f64`, narrowed to `f32`.
+pub fn LutTables.new() -> LutTables {
+    let tanh_table: Vec<f32> = Vec.with_capacity(LUT_SIZE)
+    let logistic_table: Vec<f32> = Vec.with_capacity(LUT_SIZE)
+    for i in 0..LUT_SIZE {
+        let x = i.to_f64() / 256.0f64
+        tanh_table.push(std.f64.tanh(x).to_f32())
+        logistic_table.push((1.0f64 / (1.0f64 + std.f64.exp(-x))).to_f32())
+    }
+    LutTables { tanh_table, logistic_table }
+}
+
+/// Evaluates `tanh(x)` using negative reflection, upper clamp, and linear interpolation.
+@inline
+pub fn LutTables.tanh(lut: LutTables, x: f32) -> f32 {
+    if x < 0.0f32 {
+        return -lut.tanh_nonneg(-x)
+    }
+    lut.tanh_nonneg(x)
+}
+
+@inline
+priv fn LutTables.tanh_nonneg(lut: LutTables, x: f32) -> f32 {
+    if x >= LUT_MAX_INPUT {
+        return 1.0f32
+    }
+    let scaled = x * LUT_SCALE
+    let idx = scaled.to_u64()
+    if idx >= LUT_SIZE - 1 {
+        return 1.0f32
+    }
+    let y0 = lut.tanh_table[idx]
+    let y1 = lut.tanh_table[idx + 1]
+    y0 + (y1 - y0) * (scaled - idx.to_f32())
+}
+
+/// Evaluates `1 / (1 + exp(-x))` using negative reflection, upper clamp, and linear interpolation.
+@inline
+pub fn LutTables.logistic(lut: LutTables, x: f32) -> f32 {
+    if x < 0.0f32 {
+        return 1.0f32 - lut.logistic_nonneg(-x)
+    }
+    lut.logistic_nonneg(x)
+}
+
+@inline
+priv fn LutTables.logistic_nonneg(lut: LutTables, x: f32) -> f32 {
+    if x >= LUT_MAX_INPUT {
+        return 1.0f32
+    }
+    let scaled = x * LUT_SCALE
+    let idx = scaled.to_u64()
+    if idx >= LUT_SIZE - 1 {
+        return 1.0f32
+    }
+    let l0 = lut.logistic_table[idx]
+    let l1 = lut.logistic_table[idx + 1]
+    l0 + (l1 - l0) * (scaled - idx.to_f32())
+}
+
+/// Applies LUT `tanh` in place to every element of `xs`.
+pub fn LutTables.tanh_in_place(lut: LutTables, mut xs: [f32]) {
+    for i in 0..xs.len() {
+        xs[i] = lut.tanh(xs[i])
+    }
+}
+
+/// Applies LUT `logistic` in place to every element of `xs`.
+pub fn LutTables.logistic_in_place(lut: LutTables, mut xs: [f32]) {
+    for i in 0..xs.len() {
+        xs[i] = lut.logistic(xs[i])
+    }
+}
+
+/// Computes `out[i] = tanh(u[i]) * v[i]` element-wise.
+pub fn LutTables.tanh_multiply(lut: LutTables, u: [f32], v: [f32], mut out: [f32]) {
+    for i in 0..out.len() {
+        out[i] = lut.tanh(u[i]) * v[i]
+    }
+}
+
+/// Clips `x` to `[0, 1]` (`ClipFFunc`).
+@inline
+pub fn clip_f(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        0.0f32
+    } else if x >= 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+/// Clips `x` to `[-1, 1]` (`ClipGFunc`).
+@inline
+pub fn clip_g(x: f32) -> f32 {
+    if x <= -1.0f32 {
+        -1.0f32
+    } else if x >= 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+/// Rectified linear unit `max(0, x)` (`Relu`).
+@inline
+pub fn relu(x: f32) -> f32 {
+    if x <= 0.0f32 {
+        0.0f32
+    } else {
+        x
+    }
+}
+
+/// Applies `clip_f` in place to every element of `xs`.
+pub fn clip_f_in_place(mut xs: [f32]) {
+    for i in 0..xs.len() {
+        xs[i] = clip_f(xs[i])
+    }
+}
+
+/// Applies `clip_g` in place to every element of `xs`.
+pub fn clip_g_in_place(mut xs: [f32]) {
+    for i in 0..xs.len() {
+        xs[i] = clip_g(xs[i])
+    }
+}
+
+/// Applies `relu` in place to every element of `xs`.
+pub fn relu_in_place(mut xs: [f32]) {
+    for i in 0..xs.len() {
+        xs[i] = relu(xs[i])
+    }
+}
+
+/// Applies numerically stable softmax in place to `xs`, clamping shifted logits
+/// to `[-86.0, 0.0]` matching Tesseract's `SoftmaxInPlace`.
+pub fn softmax_in_place(mut xs: [f32]) {
+    let n = xs.len()
+    if n == 0 {
+        return
+    }
+    let max_output = xs[0]
+    for i in 1..n {
+        let output = xs[i]
+        if output > max_output {
+            max_output = output
+        }
+    }
+    let prob_total = 0.0f32
+    for i in 0..n {
+        let diff = xs[i] - max_output
+        let clamped = if diff < -MAX_SOFTMAX_ACTIVATION {
+            -MAX_SOFTMAX_ACTIVATION
+        } else if diff > 0.0f32 {
+            0.0f32
+        } else {
+            diff
+        }
+        let prob = std.f32.exp(clamped)
+        prob_total += prob
+        xs[i] = prob
+    }
+    if prob_total > 0.0f32 {
+        for i in 0..n {
+            xs[i] = xs[i] / prob_total
+        }
+    }
+}
+
+/// Rounds `x` to the nearest `i32` (half away from zero), matching `IntCastRounded(float)`.
+@inline
+pub fn int_cast_rounded_f32(x: f32) -> i32 {
+    if x >= 0.0f32 {
+        (x + 0.5f32).to_i32()
+    } else {
+        -((-x + 0.5f32).to_i32())
+    }
+}
+
+/// Rounds `x` to the nearest `i32` (half away from zero), matching `IntCastRounded(double)`.
+@inline
+pub fn int_cast_rounded_f64(x: f64) -> i32 {
+    if x >= 0.0f64 {
+        (x + 0.5f64).to_i32()
+    } else {
+        -((-x + 0.5f64).to_i32())
+    }
+}
+
+/// Quantizes `src` floats in `[-1, 1]` to `i8` in `[-127, 127]`, matching `FloatToInt8VectorGeneric`.
+pub fn float_to_i8_vec(src: [f32], mut dst: [i8]) {
+    for i in 0..src.len() {
+        let scaled = src[i] * 127.0f32
+        let q = if scaled <= -127.0f32 {
+            -127i32
+        } else if scaled >= 127.0f32 {
+            127i32
+        } else if scaled.is_nan() {
+            0i32
+        } else {
+            int_cast_rounded_f32(scaled)
+        }
+        dst[i] = q.to_i8()
+    }
+}
+
+/// Replaces the first `nf` entries of `xs` with the little-endian binary encoding
+/// of `argmax(xs)` (`1.0` / `0.0`), matching `CodeInBinary`.
+pub fn code_in_binary(mut xs: [f32], nf: u64) {
+    let n = xs.len()
+    if nf == 0 || n < nf {
+        return
+    }
+    let best_index: u64 = 0
+    let best_score = xs[0]
+    for i in 1..n {
+        if xs[i] > best_score {
+            best_score = xs[i]
+            best_index = i
+        }
+    }
+    for i in 0..nf {
+        let bit = if i < 64 { (best_index >> i) & 1u64 } else { 0u64 }
+        xs[i] = if bit != 0 { 1.0f32 } else { 0.0f32 }
+    }
+}

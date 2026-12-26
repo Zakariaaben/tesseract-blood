@@ -1,0 +1,357 @@
+namespace tess.lstm
+
+/// Loss / output interpretation type for a network (`tesseract::LossType`).
+@derive(Copy, Eq, Show)
+pub enum LossType {
+    None
+    Ctc
+    Softmax
+    Logistic
+}
+
+/// Converts a serialized `i32` loss code to `LossType`.
+pub fn LossType.from_i32(value: i32) -> Option<LossType> {
+    match value {
+        0 => .Some(.None)
+        1 => .Some(.Ctc)
+        2 => .Some(.Softmax)
+        3 => .Some(.Logistic)
+        _ => .None
+    }
+}
+
+/// Converts a `LossType` to its serialized `i32` representation.
+pub fn LossType.to_i32(loss: LossType) -> i32 {
+    match loss {
+        .None => 0
+        .Ctc => 1
+        .Softmax => 2
+        .Logistic => 3
+    }
+}
+
+/// Build-time 4D tensor shape and output loss type (`tesseract::StaticShape`).
+/// Zero indicates a variable runtime dimension for `batch`, `height`, and `width`.
+@derive(Copy, Eq, Show)
+pub struct StaticShape {
+    pub batch: i32
+    pub height: i32
+    pub width: i32
+    pub depth: i32
+    pub loss_type: LossType
+}
+
+/// Creates a zeroed `StaticShape` with `.None` loss type.
+pub fn StaticShape.new() -> StaticShape {
+    StaticShape { batch: 0, height: 0, width: 0, depth: 0, loss_type: .None }
+}
+
+/// Deserializes a `StaticShape` (five `i32` fields) from `r`.
+pub fn StaticShape.parse(mut r: tess.data.Reader) -> StaticShape fails { Error } {
+    let batch = read_data_i32(mut r)?
+    let height = read_data_i32(mut r)?
+    let width = read_data_i32(mut r)?
+    let depth = read_data_i32(mut r)?
+    let loss_raw = read_data_i32(mut r)?
+    if batch < 0 || height < 0 || width < 0 || depth < 0 {
+        fail .InvalidShape { reason: "negative dimension in StaticShape" }
+    }
+    let .Some(loss_type) = LossType.from_i32(loss_raw) else {
+        fail .InvalidShape { reason: "unknown LossType in StaticShape" }
+    }
+    StaticShape { batch, height, width, depth, loss_type }
+}
+
+priv fn read_data_i32(mut r: tess.data.Reader) -> i32 fails { Error } {
+    try {
+        r.next_i32()?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+/// Non-depth flexible dimensions of a `NetworkIo` tensor (`tesseract::FlexDimensions`).
+@derive(Copy, Eq, Show)
+pub enum FlexDim {
+    Batch
+    Height
+    Width
+}
+
+@inline
+priv fn flex_dim_index(dim: FlexDim) -> u64 {
+    match dim {
+        .Batch => 0
+        .Height => 1
+        .Width => 2
+    }
+}
+
+/// Mapping between `[batch][y][x]` tensor coordinates and flat timestep index `t`,
+/// supporting variable-sized images packed into a single batch (`tesseract::StrideMap`).
+@derive(Eq, Show)
+pub struct StrideMap {
+    priv shape: [i32; 3]
+    priv t_increments: [i32; 3]
+    priv heights: Vec<i32>
+    priv widths: Vec<i32>
+}
+
+/// Coordinate tuple and flat timestep index into a `StrideMap` (`StrideMap::Index`).
+@derive(Copy, Eq, Show)
+pub struct StrideIndex {
+    pub t: i32
+    pub batch: i32
+    pub y: i32
+    pub x: i32
+}
+
+/// Creates an empty `StrideMap`.
+pub fn StrideMap.new() -> StrideMap {
+    StrideMap {
+        shape: [0, 0, 0]
+        t_increments: [0, 0, 0]
+        heights: []
+        widths: []
+    }
+}
+
+/// Configures the stride map for a batch of `(height, width)` image dimensions.
+pub fn StrideMap.set_stride(mut map: StrideMap, hw_pairs: [(i32, i32)]) {
+    map.heights.clear()
+    map.widths.clear()
+    let max_height = 0i32
+    let max_width = 0i32
+    for pair in hw_pairs {
+        let h = pair.0
+        let w = pair.1
+        map.heights.push(h)
+        map.widths.push(w)
+        if h > max_height {
+            max_height = h
+        }
+        if w > max_width {
+            max_width = w
+        }
+    }
+    map.shape[0] = map.heights.len().to_i32()
+    map.shape[1] = max_height
+    map.shape[2] = max_width
+    map.compute_t_increments()
+}
+
+/// Scales width and height dimensions down by integer factors `(x_factor, y_factor)`.
+pub fn StrideMap.scale_xy(mut map: StrideMap, x_factor: i32, y_factor: i32) {
+    if x_factor <= 0 || y_factor <= 0 {
+        return
+    }
+    for h in mut map.heights {
+        h = h / y_factor
+    }
+    for w in mut map.widths {
+        w = w / x_factor
+    }
+    map.shape[1] = map.shape[1] / y_factor
+    map.shape[2] = map.shape[2] / x_factor
+    map.compute_t_increments()
+}
+
+/// Reduces width to `1` across every image in the batch.
+pub fn StrideMap.reduce_width_to_1(mut map: StrideMap) {
+    for w in mut map.widths {
+        w = 1
+    }
+    map.shape[2] = 1
+    map.compute_t_increments()
+}
+
+/// Transposes the height (`y`) and width (`x`) dimensions.
+pub fn StrideMap.transpose_xy(mut map: StrideMap) {
+    let old_h = map.shape[1]
+    map.shape[1] = map.shape[2]
+    map.shape[2] = old_h
+    let h_vec = std.mem.take(mut map.heights)
+    let w_vec = std.mem.take(mut map.widths)
+    map.heights = move w_vec
+    map.widths = move h_vec
+    map.compute_t_increments()
+}
+
+/// Returns the outer padded size of `dim`.
+@inline
+pub fn StrideMap.size(map: StrideMap, dim: FlexDim) -> i32 {
+    map.shape[flex_dim_index(dim)]
+}
+
+/// Returns the total flat timestep count (`batch * height * width`).
+@inline
+pub fn StrideMap.width(map: StrideMap) -> i32 {
+    map.t_increments[0] * map.shape[0]
+}
+
+/// Returns the first coordinate index `(0, 0, 0)`.
+@inline
+pub fn StrideMap.first_index(map: StrideMap) -> StrideIndex {
+    let _ = map.shape[0]
+    StrideIndex { t: 0, batch: 0, y: 0, x: 0 }
+}
+
+/// Returns the last valid coordinate index in `map` (or an invalid index if empty).
+pub fn StrideMap.last_index(map: StrideMap) -> StrideIndex {
+    let last_batch = map.shape[0] - 1
+    if last_batch < 0 {
+        return StrideIndex { t: -1, batch: -1, y: -1, x: -1 }
+    }
+    stride_index_last_of_batch(map, last_batch)
+}
+
+/// Constructs a `StrideIndex` for `(batch, y, x)` with its computed timestep `t`.
+@inline
+pub fn StrideMap.index_at(map: StrideMap, batch: i32, y: i32, x: i32) -> StrideIndex {
+    let t = map.t_increments[0] * batch + map.t_increments[1] * y + map.t_increments[2] * x
+    StrideIndex { t, batch, y, x }
+}
+
+priv fn StrideMap.compute_t_increments(mut map: StrideMap) {
+    map.t_increments[2] = 1
+    map.t_increments[1] = map.t_increments[2] * map.shape[2]
+    map.t_increments[0] = map.t_increments[1] * map.shape[1]
+}
+
+/// Returns the coordinate value along `dim`.
+@inline
+pub fn StrideIndex.index(idx: StrideIndex, dim: FlexDim) -> i32 {
+    match dim {
+        .Batch => idx.batch
+        .Height => idx.y
+        .Width => idx.x
+    }
+}
+
+/// Returns the maximum valid index for `dim` given the current `batch` coordinate.
+pub fn StrideIndex.max_index_of(idx: StrideIndex, map: StrideMap, dim: FlexDim) -> i32 {
+    let max_index = map.shape[flex_dim_index(dim)] - 1
+    match dim {
+        .Batch => max_index
+        .Height => {
+            if idx.batch < 0 {
+                return -1
+            }
+            let b = idx.batch.to_u64()
+            if b >= map.heights.len() || map.heights[b] > max_index {
+                max_index
+            } else {
+                map.heights[b] - 1
+            }
+        }
+        .Width => {
+            if idx.batch < 0 {
+                return -1
+            }
+            let b = idx.batch.to_u64()
+            if b >= map.widths.len() || map.widths[b] > max_index {
+                max_index
+            } else {
+                map.widths[b] - 1
+            }
+        }
+    }
+}
+
+/// Returns `true` when all three coordinates lie within the valid bounds of `map`.
+pub fn StrideIndex.is_valid(idx: StrideIndex, map: StrideMap) -> bool {
+    if idx.batch < 0 || idx.y < 0 || idx.x < 0 {
+        return false
+    }
+    if idx.batch > idx.max_index_of(map, .Batch) {
+        return false
+    }
+    if idx.y > idx.max_index_of(map, .Height) {
+        return false
+    }
+    if idx.x > idx.max_index_of(map, .Width) {
+        return false
+    }
+    true
+}
+
+/// Returns `true` when the coordinate for `dim` equals its maximum valid index.
+@inline
+pub fn StrideIndex.is_last(idx: StrideIndex, map: StrideMap, dim: FlexDim) -> bool {
+    idx.index(dim) == idx.max_index_of(map, dim)
+}
+
+/// Adds `offset` to coordinate `dim`, updates `t`, and returns whether the result is valid.
+pub fn StrideIndex.add_offset(mut idx: StrideIndex, map: StrideMap, offset: i32, dim: FlexDim) -> bool {
+    match dim {
+        .Batch => idx.batch += offset
+        .Height => idx.y += offset
+        .Width => idx.x += offset
+    }
+    idx.t = map.t_increments[0] * idx.batch + map.t_increments[1] * idx.y + map.t_increments[2] * idx.x
+    idx.is_valid(map)
+}
+
+/// Advances `idx` to the next valid position in `(batch, y, x)` order, returning `false` at the end.
+pub fn StrideIndex.increment(mut idx: StrideIndex, map: StrideMap) -> bool {
+    if idx.x < idx.max_index_of(map, .Width) {
+        idx.t += map.t_increments[2]
+        idx.x += 1
+        return true
+    }
+    idx.t -= map.t_increments[2] * idx.x
+    idx.x = 0
+
+    if idx.y < idx.max_index_of(map, .Height) {
+        idx.t += map.t_increments[1]
+        idx.y += 1
+        return true
+    }
+    idx.t -= map.t_increments[1] * idx.y
+    idx.y = 0
+
+    if idx.batch < idx.max_index_of(map, .Batch) {
+        idx.t += map.t_increments[0]
+        idx.batch += 1
+        return true
+    }
+    idx.t -= map.t_increments[0] * idx.batch
+    idx.batch = 0
+    false
+}
+
+/// Steps `idx` backward to the previous valid position in `(batch, y, x)` order,
+/// returning `false` when stepping past `(0, 0, 0)`.
+pub fn StrideIndex.decrement(mut idx: StrideIndex, map: StrideMap) -> bool {
+    if idx.x > 0 {
+        idx.x -= 1
+        idx.t -= map.t_increments[2]
+        return true
+    }
+    idx.x = idx.max_index_of(map, .Width)
+    idx.t += map.t_increments[2] * idx.x
+
+    if idx.y > 0 {
+        idx.y -= 1
+        idx.t -= map.t_increments[1]
+        return true
+    }
+    idx.y = idx.max_index_of(map, .Height)
+    idx.t += map.t_increments[1] * idx.y
+
+    if idx.batch > 0 {
+        let prev_batch = idx.batch - 1
+        idx = stride_index_last_of_batch(map, prev_batch)
+        return true
+    }
+    idx.batch = idx.max_index_of(map, .Batch)
+    idx.t += map.t_increments[0] * idx.batch
+    false
+}
+
+priv fn stride_index_last_of_batch(map: StrideMap, batch: i32) -> StrideIndex {
+    let base = StrideIndex { t: 0, batch, y: 0, x: 0 }
+    let last_y = base.max_index_of(map, .Height)
+    let last_x = base.max_index_of(map, .Width)
+    map.index_at(batch, last_y, last_x)
+}
