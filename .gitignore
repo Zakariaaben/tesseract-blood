@@ -12,6 +12,7 @@
 
 # Downloaded models, test corpora, and benchmark outputs
 testdata/tessdata/
+testdata/tessdata_best/
 testdata/downloads/
 testdata/generated/
 bench/out/

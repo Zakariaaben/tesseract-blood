@@ -48,8 +48,11 @@ pub fn GrayImage.from_raw(width: u32, height: u32, move pixels: Vec<u8>) -> Gray
     GrayImage { width, height, pixels }
 }
 
-/// Decodes PNG, JPEG, BMP, PPM, GIF, WebP, QOI, or binary/ASCII PGM (`P5`/`P2`) into an 8-bit `GrayImage`.
+/// Decodes PNG, JPEG, BMP, PPM, GIF, WebP, QOI, TIFF, or binary/ASCII PGM (`P5`/`P2`) into an 8-bit `GrayImage`.
 pub fn GrayImage.decode(bytes: [u8]) -> GrayImage fails { Error } {
+    if is_tiff(bytes) {
+        return decode_tiff_gray(bytes)?
+    }
     if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '5' || bytes[1] == '2') {
         return decode_pgm(bytes)?
     }
@@ -213,8 +216,15 @@ pub fn RgbImage.from_raw(width: u32, height: u32, move pixels: Vec<u8>) -> RgbIm
     RgbImage { width, height, pixels }
 }
 
-/// Decodes an image buffer into a 24-bit `RgbImage`.
+/// Decodes an image buffer (PNG, JPEG, BMP, PPM, GIF, WebP, QOI, TIFF, or PGM) into a 24-bit `RgbImage`.
 pub fn RgbImage.decode(bytes: [u8]) -> RgbImage fails { Error } {
+    if is_tiff(bytes) {
+        let page = decode_tiff_page(bytes, 0)?
+        if page.rgb is .Some(rgb) {
+            return rgb.clone()
+        }
+        return page.gray.to_rgb()
+    }
     if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '5' || bytes[1] == '2') {
         let g = decode_pgm(bytes)?
         let out: Vec<u8> = Vec.with_capacity(g.pixels.len() * 3)

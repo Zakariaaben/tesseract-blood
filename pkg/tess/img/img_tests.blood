@@ -76,3 +76,15 @@ test "rejects invalid dimensions and scale" {
     let bad_scale = try ok.scaled(0.0f32, 1.0f32)
     assert bad_scale is .Err(.InvalidScale)
 }
+
+test "gray and rgb decode dispatch seamlessly to pure-blood tiff" {
+    let raw: Vec<u8> = [10u8, 80, 160, 240]
+    let img = GrayImage.from_raw(2, 2, move raw)?
+    let tiff = encode_tiff_gray(img, 300, 300)?
+    let decoded_g = GrayImage.decode(tiff)?
+    assert decoded_g.width == 2 && decoded_g.height == 2
+    assert decoded_g.pixels == img.pixels
+    let decoded_rgb = RgbImage.decode(tiff)?
+    assert decoded_rgb.width == 2 && decoded_rgb.height == 2
+    assert decoded_rgb.pixels[0] == 10u8 && decoded_rgb.pixels[11] == 240u8
+}
