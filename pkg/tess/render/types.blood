@@ -181,7 +181,40 @@ pub fn Options.default() -> Options {
     }
 }
 
+/// Aggregate element counts across a document, used to size output buffers up front.
+@derive(Copy)
+priv struct DocStats {
+    priv blocks: u64 = 0
+    priv paragraphs: u64 = 0
+    priv lines: u64 = 0
+    priv words: u64 = 0
+    priv symbols: u64 = 0
+    priv text_bytes: u64 = 0
+}
+
+priv fn doc_stats(pages: [Page]) -> DocStats {
+    let s = DocStats {}
+    for page in pages {
+        s.blocks += page.blocks.len()
+        for block in page.blocks {
+            s.paragraphs += block.paragraphs.len()
+            for paragraph in block.paragraphs {
+                s.lines += paragraph.lines.len()
+                for line in paragraph.lines {
+                    s.words += line.words.len()
+                    for word in line.words {
+                        s.symbols += word.symbols.len()
+                        s.text_bytes += word.text.len()
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
 /// 0-based page index, the form Tesseract's `page_number` arguments take.
+@inline
 priv fn page_index(page: Page) -> u32 {
     if page.page_num == 0 { 0u32 } else { page.page_num - 1 }
 }

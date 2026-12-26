@@ -16,28 +16,48 @@ priv struct TsvPosition {
 /// carry a confidence and text; the others have `-1` and an empty text column. Pictures and rule
 /// lines appear as a block holding one blank word of confidence 95.
 pub fn render_tsv(pages: [Page]) -> str {
-    let out = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+    let stats = doc_stats(pages)
+    let est = 96
+        + pages.len() * 48
+        + (stats.blocks + stats.paragraphs + stats.lines) * 44
+        + stats.words * 56
+        + stats.text_bytes
+    let out = std.text.Builder.with_capacity(est)
+    out.push_str("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n")
+    let bidi = bidi_scratch_new()
     for page in pages {
-        push_page_tsv(mut out, page)
+        push_page_tsv(mut out, mut bidi, page)
     }
-    out
+    out.finish()
 }
 
-priv fn push_page_tsv(mut out: str, page: Page) {
-    out.push("1\t${page.page_num}\t0\t0\t0\t0\t0\t0\t${page.width}\t${page.height}\t-1\t\n")
+priv fn push_page_tsv(mut out: std.text.Builder, mut bidi: BidiScratch, page: Page) {
+    out.push_str("1\t")
+    out.push_u64(page.page_num.to_u64())
+    out.push_str("\t0\t0\t0\t0\t0\t0\t")
+    out.push_u64(page.width.to_u64())
+    out.push_byte('\t')
+    out.push_u64(page.height.to_u64())
+    out.push_str("\t-1\t\n")
     let at = TsvPosition { page: page.page_num }
     for block in page.blocks {
         if block_has_words(block) {
             at = TsvPosition { page: at.page, block: at.block + 1 }
-            push_block_tsv(mut out, at, block.box, block.paragraphs)
+            push_block_tsv(mut out, mut bidi, at, block.box, block.paragraphs)
         } else if !block.kind.is_text() {
             at = TsvPosition { page: at.page, block: at.block + 1 }
-            push_block_tsv(mut out, at, block.box, [placeholder(block)])
+            push_block_tsv(mut out, mut bidi, at, block.box, [placeholder(block)])
         }
     }
 }
 
-priv fn push_block_tsv(mut out: str, start: TsvPosition, box: BBox, paragraphs: [Paragraph]) {
+priv fn push_block_tsv(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    start: TsvPosition,
+    box: BBox,
+    paragraphs: [Paragraph],
+) {
     push_group_row(mut out, 2, start, box)
     let at = start
     for paragraph in paragraphs {
@@ -52,28 +72,55 @@ priv fn push_block_tsv(mut out: str, start: TsvPosition, box: BBox, paragraphs: 
             }
             at = TsvPosition { line: at.line + 1, word: 0, ..at }
             push_group_row(mut out, 4, at, line.box)
-            let flow = line_flow(line, paragraph.is_ltr)
+            let simple_ltr = is_simple_ltr_line(line, paragraph.is_ltr)
+            if !simple_ltr {
+                fill_line_flow(mut bidi, line, paragraph.is_ltr)
+            }
             for i in 0..line.words.len() {
                 at.word += 1
-                push_row_start(mut out, 5, at, line.words[i].box)
-                out.push("\t")
-                std.text.push_f64_ties_even(mut out, line.words[i].confidence.to_f64(), 6)
-                out.push("\t")
-                push_marked_text(mut out, line.words[i].text, flow.words[i])
-                out.push("\n")
+                let word = line.words[i]
+                push_row_start(mut out, 5, at, word.box)
+                out.push_byte('\t')
+                push_f64_six(mut out, word.confidence)
+                out.push_byte('\t')
+                if simple_ltr {
+                    out.push_str(word.text)
+                } else {
+                    push_marked_text(mut out, word.text, bidi.words[i])
+                }
+                out.push_byte('\n')
             }
         }
     }
 }
 
 /// Row for a block, paragraph, or line.
-priv fn push_group_row(mut out: str, level: u32, at: TsvPosition, box: BBox) {
+@inline
+priv fn push_group_row(mut out: std.text.Builder, level: u32, at: TsvPosition, box: BBox) {
     push_row_start(mut out, level, at, box)
-    out.push("\t-1\t\n")
+    out.push_str("\t-1\t\n")
 }
 
 /// Columns `level` to `height`.
-priv fn push_row_start(mut out: str, level: u32, at: TsvPosition, box: BBox) {
-    out.push("$level\t${at.page}\t${at.block}\t${at.paragraph}\t${at.line}\t${at.word}")
-    out.push("\t${box.left}\t${box.top}\t${box.width()}\t${box.height()}")
+@inline
+priv fn push_row_start(mut out: std.text.Builder, level: u32, at: TsvPosition, box: BBox) {
+    out.push_u64(level.to_u64())
+    out.push_byte('\t')
+    out.push_u64(at.page.to_u64())
+    out.push_byte('\t')
+    out.push_u64(at.block.to_u64())
+    out.push_byte('\t')
+    out.push_u64(at.paragraph.to_u64())
+    out.push_byte('\t')
+    out.push_u64(at.line.to_u64())
+    out.push_byte('\t')
+    out.push_u64(at.word.to_u64())
+    out.push_byte('\t')
+    out.push_i64(box.left.to_i64())
+    out.push_byte('\t')
+    out.push_i64(box.top.to_i64())
+    out.push_byte('\t')
+    out.push_i64(box.width().to_i64())
+    out.push_byte('\t')
+    out.push_i64(box.height().to_i64())
 }

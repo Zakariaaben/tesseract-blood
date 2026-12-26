@@ -3,47 +3,299 @@ namespace tess.render
 /// Significant digits in Tesseract's hOCR and PDF streams (`stream.precision(8)`).
 priv const SIGNIFICANT_DIGITS: i64 = 8
 
-/// Appends a decimal integer.
-priv fn push_int(mut out: str, value: i32) {
-    std.text.push_i64(mut out, value.to_i64())
-}
+/// Uppercase hex digits for fast fixed-width PDF hex encoding.
+priv const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
 
 /// Appends `x` as a C++ stream with `precision(8)` does (`%.8g`): 8 significant digits without
 /// trailing zeros, in scientific notation outside `1e-4 <= |x| < 1e8`.
 priv fn push_general(mut out: str, x: f64) {
+    let b = std.text.Builder.with_capacity(24)
+    push_general_builder(mut b, x)
+    out.push(b.finish())
+}
+
+/// Fast-path decimal places (`7 - exponent`) when `|x|` is strictly away from a power-of-10
+/// rounding boundary in `[1e-4, 1e8)`, avoiding a preliminary `push_f64_sci` call.
+/// Returns `255` when the value lies near a power-of-10 boundary or outside `[1e-4, 1e8)`.
+@inline
+priv fn safe_fixed_decimals(abs_x: f64) -> u8 {
+    if abs_x >= 10.0f64 {
+        if abs_x < 99.99999f64 {
+            return 6
+        }
+        if abs_x >= 100.0f64 && abs_x < 999.9999f64 {
+            return 5
+        }
+        if abs_x >= 1000.0f64 && abs_x < 9999.999f64 {
+            return 4
+        }
+        if abs_x >= 10000.0f64 && abs_x < 99999.99f64 {
+            return 3
+        }
+        if abs_x >= 100000.0f64 && abs_x < 999999.9f64 {
+            return 2
+        }
+        if abs_x >= 1000000.0f64 && abs_x < 9999999.0f64 {
+            return 1
+        }
+        if abs_x >= 10000000.0f64 && abs_x < 99999990.0f64 {
+            return 0
+        }
+        return 255
+    }
+    if abs_x >= 1.0f64 {
+        if abs_x < 9.999999f64 {
+            return 7
+        }
+        return 255
+    }
+    if abs_x >= 0.1f64 {
+        if abs_x < 0.9999999f64 {
+            return 8
+        }
+        return 255
+    }
+    if abs_x >= 0.01f64 {
+        if abs_x < 0.09999999f64 {
+            return 9
+        }
+        return 255
+    }
+    if abs_x >= 0.001f64 {
+        if abs_x < 0.009999999f64 {
+            return 10
+        }
+        return 255
+    }
+    if abs_x >= 0.0001f64 && abs_x < 0.0009999999f64 {
+        return 11
+    }
+    255
+}
+
+/// Appends `x` formatted like C++ `%.8g` directly into a `std.text.Builder`.
+priv fn push_general_builder(mut out: std.text.Builder, x: f64) {
     if !x.is_finite() {
-        std.text.push_f64(mut out, x, 0)
+        let tmp = ""
+        std.text.push_f64(mut tmp, x, 0)
+        out.push_str(tmp)
         return
     }
-    let scientific = std.text.fmt_f64_sci(x, (SIGNIFICANT_DIGITS - 1).to_u64())
+    if x == 0.0f64 {
+        if (x.to_bits() >> 63u64) != 0 {
+            out.push_str("-0")
+        } else {
+            out.push_byte('0')
+        }
+        return
+    }
+    let abs_x = x.abs()
+    if x == x.trunc() && abs_x < 100_000_000.0f64 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let fast_dec = safe_fixed_decimals(abs_x)
+    if fast_dec != 255 {
+        let fixed = ""
+        std.text.push_f64_ties_even(mut fixed, x, fast_dec)
+        out.push_str(without_trailing_zeros(fixed))
+        return
+    }
+    let scientific = ""
+    std.text.push_f64_sci(mut scientific, x, (SIGNIFICANT_DIGITS - 1).to_u8())
     let split = std.text.find_byte_in(scientific, 0, scientific.len(), 'e')
     let exponent = decimal_exponent(scientific, split + 1)
     if exponent < -4 || exponent >= SIGNIFICANT_DIGITS {
-        out.push(without_trailing_zeros(scientific[..split]))
-        out.push(scientific[split..])
+        out.push_str(without_trailing_zeros(scientific[..split]))
+        out.push_str(scientific[split..])
         return
     }
-    let decimals = (SIGNIFICANT_DIGITS - 1 - exponent).to_u64()
-    out.push(without_trailing_zeros(std.text.fmt_f64_fixed_ties_even(x, decimals)))
+    let decimals = (SIGNIFICANT_DIGITS - 1 - exponent).to_u8()
+    let fixed = ""
+    std.text.push_f64_ties_even(mut fixed, x, decimals)
+    out.push_str(without_trailing_zeros(fixed))
+}
+
+/// Appends `x` formatted like C++ `%.8g` directly into `std.bytes.Bytes`.
+priv fn push_general_bytes(mut out: std.bytes.Bytes, x: f64) {
+    if !x.is_finite() {
+        let tmp = ""
+        std.text.push_f64(mut tmp, x, 0)
+        out.push_str(tmp)
+        return
+    }
+    if x == 0.0f64 {
+        if (x.to_bits() >> 63u64) != 0 {
+            out.push_str("-0")
+        } else {
+            out.push_byte('0')
+        }
+        return
+    }
+    let abs_x = x.abs()
+    if x == x.trunc() && abs_x < 100_000_000.0f64 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let fast_dec = safe_fixed_decimals(abs_x)
+    if fast_dec != 255 {
+        let fixed = ""
+        std.text.push_f64_ties_even(mut fixed, x, fast_dec)
+        out.push_str(without_trailing_zeros(fixed))
+        return
+    }
+    let scientific = ""
+    std.text.push_f64_sci(mut scientific, x, (SIGNIFICANT_DIGITS - 1).to_u8())
+    let split = std.text.find_byte_in(scientific, 0, scientific.len(), 'e')
+    let exponent = decimal_exponent(scientific, split + 1)
+    if exponent < -4 || exponent >= SIGNIFICANT_DIGITS {
+        out.push_str(without_trailing_zeros(scientific[..split]))
+        out.push_str(scientific[split..])
+        return
+    }
+    let decimals = (SIGNIFICANT_DIGITS - 1 - exponent).to_u8()
+    let fixed = ""
+    std.text.push_f64_ties_even(mut fixed, x, decimals)
+    out.push_str(without_trailing_zeros(fixed))
+}
+
+/// Appends `m / 1000` (for `|m| < 100_000_000`) with trailing fractional zeros trimmed.
+/// Guarantees exact agreement with `push_general(m / 1000.0)` and never prints `-0`.
+@inline
+priv fn push_milli_builder(mut out: std.text.Builder, m: i64) {
+    if m == 0 {
+        out.push_byte('0')
+        return
+    }
+    let abs_m: u64 = if m < 0 {
+        out.push_byte('-')
+        (-m).to_u64()
+    } else {
+        m.to_u64()
+    }
+    out.push_u64(abs_m / 1000)
+    let frac = abs_m % 1000
+    if frac != 0 {
+        out.push_byte('.')
+        let d1 = frac / 100
+        let r1 = frac % 100
+        out.push_byte('0' + d1.to_u8())
+        if r1 != 0 {
+            let d2 = r1 / 10
+            let d3 = r1 % 10
+            out.push_byte('0' + d2.to_u8())
+            if d3 != 0 {
+                out.push_byte('0' + d3.to_u8())
+            }
+        }
+    }
+}
+
+/// Appends `m / 1000` (for `|m| < 100_000_000`) with trailing fractional zeros trimmed to `Bytes`.
+@inline
+priv fn push_milli_bytes(mut out: std.bytes.Bytes, m: i64) {
+    if m == 0 {
+        out.push_byte('0')
+        return
+    }
+    let abs_m: u64 = if m < 0 {
+        out.push_byte('-')
+        (-m).to_u64()
+    } else {
+        m.to_u64()
+    }
+    out.push_u64(abs_m / 1000)
+    let frac = abs_m % 1000
+    if frac != 0 {
+        out.push_byte('.')
+        let d1 = frac / 100
+        let r1 = frac % 100
+        out.push_byte('0' + d1.to_u8())
+        if r1 != 0 {
+            let d2 = r1 / 10
+            let d3 = r1 % 10
+            out.push_byte('0' + d2.to_u8())
+            if d3 != 0 {
+                out.push_byte('0' + d3.to_u8())
+            }
+        }
+    }
+}
+
+/// Appends `round_to_thousandths(x)` (never `-0`) to a `std.text.Builder`.
+@inline
+priv fn push_rounded_thousandths_builder(mut out: std.text.Builder, x: f64) {
+    if x.is_finite() {
+        let scaled = (x * 1000.0f64).round()
+        if scaled.abs() < 100_000_000.0f64 {
+            push_milli_builder(mut out, scaled.to_i64())
+            return
+        }
+    }
+    let rounded = round_to_thousandths(x)
+    push_general_builder(mut out, if rounded == 0.0f64 { 0.0f64 } else { rounded })
+}
+
+/// Appends `round_to_thousandths(x)` (never `-0`) to `std.bytes.Bytes`.
+@inline
+priv fn push_rounded_thousandths_bytes(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_finite() {
+        let scaled = (x * 1000.0f64).round()
+        if scaled.abs() < 100_000_000.0f64 {
+            push_milli_bytes(mut out, scaled.to_i64())
+            return
+        }
+    }
+    let rounded = round_to_thousandths(x)
+    push_general_bytes(mut out, if rounded == 0.0f64 { 0.0f64 } else { rounded })
+}
+
+/// Appends `percent / 100` formatted to 2 decimal places (`"0.00"` .. `"1.00"`) for `0 <= percent <= 100`.
+@inline
+priv fn push_percent_hundredths(mut out: std.text.Builder, percent: i32) {
+    if percent >= 100 {
+        out.push_str("1.00")
+        return
+    }
+    let p = if percent < 0 { 0 } else { percent }
+    out.push_str("0.")
+    out.push_byte('0' + (p / 10).to_u8())
+    out.push_byte('0' + (p % 10).to_u8())
+}
+
+/// Appends `value` formatted with 6 decimal places (ties to even), matching TSV confidence output.
+@inline
+priv fn push_f64_six(mut out: std.text.Builder, value: f32) {
+    if value >= 0.0f32 && value <= 100.0f32 && value == value.trunc() && (value.to_bits() >> 31u32) == 0 {
+        out.push_u64(value.to_u64())
+        out.push_str(".000000")
+        return
+    }
+    let tmp = ""
+    std.text.push_f64_ties_even(mut tmp, value.to_f64(), 6)
+    out.push_str(tmp)
 }
 
 /// Reads the signed exponent of `d.ddde±dd` starting at its sign.
 priv fn decimal_exponent(scientific: str, sign_at: u64) -> i64 {
+    let bytes: [u8] = scientific
     let magnitude: i64 = 0
-    for i in sign_at + 1..scientific.len() {
-        magnitude = magnitude * 10 + (scientific.byte(i) - '0').to_i64()
+    for i in sign_at + 1..bytes.len() {
+        magnitude = magnitude * 10 + (bytes[i] - '0').to_i64()
     }
-    if scientific.byte(sign_at) == '-' { -magnitude } else { magnitude }
+    if bytes[sign_at] == '-' { -magnitude } else { magnitude }
 }
 
 /// Drops trailing fractional zeros, and the point if nothing follows it.
 priv fn without_trailing_zeros(number: str) -> view str {
-    let point = std.text.find_byte_in(number, 0, number.len(), '.')
-    if point == number.len() {
+    let bytes: [u8] = number
+    let len = bytes.len()
+    let point = std.bytes.find_byte(bytes, 0, len, '.')
+    if point == len {
         return number
     }
-    let end = number.len()
-    while number.byte(end - 1) == '0' {
+    let end = len
+    while bytes[end - 1] == '0' {
         end -= 1
     }
     if end == point + 1 {
@@ -53,58 +305,117 @@ priv fn without_trailing_zeros(number: str) -> view str {
 }
 
 /// Rounds to three decimals, the precision Tesseract keeps in hOCR baselines and PDF operands.
+@inline
 priv fn round_to_thousandths(x: f64) -> f64 {
     (x * 1000.0f64).round() / 1000.0f64
 }
 
-/// Appends `text` with the five XML special characters escaped as by Tesseract's `HOcrEscape`.
-/// Characters that XML 1.0 forbids outright are dropped, so the output always stays well-formed.
-priv fn push_escaped(mut out: str, text: str) {
-    for c in text.chars() {
-        match c {
-            '<' => out.push("&lt;")
-            '>' => out.push("&gt;")
-            '&' => out.push("&amp;")
-            '"' => out.push("&quot;")
-            '\'' => out.push("&#39;")
-            _ => {
-                if is_xml_char(c) {
-                    std.text.push_scalar(mut out, c)
-                }
+/// Appends `text` with the five XML special characters escaped as by Tesseract's `HOcrEscape`,
+/// scanning spans in bulk rather than character by character. Characters forbidden in XML 1.0
+/// are dropped so the output always stays well-formed.
+priv fn push_escaped(mut out: std.text.Builder, text: str) {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = bytes[i]
+        // Fast path: all ASCII letters/symbols above '>' and all non-0xEF UTF-8 bytes need no escaping.
+        if b > '>' && b != 0xef {
+            i += 1
+            continue
+        }
+        if b >= 0x20 && b <= '>' {
+            if b == '<' {
+                if start < i { out.push_str(text[start..i]) }
+                out.push_str("&lt;")
+                i += 1
+                start = i
+            } else if b == '>' {
+                if start < i { out.push_str(text[start..i]) }
+                out.push_str("&gt;")
+                i += 1
+                start = i
+            } else if b == '&' {
+                if start < i { out.push_str(text[start..i]) }
+                out.push_str("&amp;")
+                i += 1
+                start = i
+            } else if b == '"' {
+                if start < i { out.push_str(text[start..i]) }
+                out.push_str("&quot;")
+                i += 1
+                start = i
+            } else if b == '\'' {
+                if start < i { out.push_str(text[start..i]) }
+                out.push_str("&#39;")
+                i += 1
+                start = i
+            } else {
+                i += 1
             }
+        } else if b < 0x20 {
+            if b == 0x09 || b == 0x0a || b == 0x0d {
+                i += 1
+            } else {
+                if start < i { out.push_str(text[start..i]) }
+                i += 1
+                start = i
+            }
+        } else if i + 2 < len && bytes[i + 1] == 0xbf && (bytes[i + 2] == 0xbe || bytes[i + 2] == 0xbf) {
+            // U+FFFE (EF BF BE) and U+FFFF (EF BF BF) are forbidden in XML 1.0.
+            if start < i { out.push_str(text[start..i]) }
+            i += 3
+            start = i
+        } else {
+            i += 1
         }
     }
-}
-
-priv fn is_xml_char(c: u32) -> bool {
-    if c < 0x20 {
-        return c == 0x09 || c == 0x0a || c == 0x0d
+    if start == 0 {
+        out.push_str(text)
+    } else if start < len {
+        out.push_str(text[start..len])
     }
-    c != 0xfffe && c != 0xffff
 }
 
 /// Word confidence as the whole percentage that hOCR and ALTO report.
+@inline
 priv fn whole_percent(confidence: f32) -> i32 {
     std.num.clamp(confidence.to_i32(), 0, 100)
 }
 
 /// Appends a word's text with the directional marks Tesseract puts around it.
-priv fn push_marked_text(mut out: str, text: str, flow: WordFlow) {
+@inline
+priv fn push_marked_text(mut out: std.text.Builder, text: str, flow: WordFlow) {
     push_prefix_mark(mut out, flow)
-    out.push(text)
+    out.push_str(text)
     push_suffix_mark(mut out, flow)
 }
 
-priv fn push_prefix_mark(mut out: str, flow: WordFlow) {
+@inline
+priv fn push_prefix_mark(mut out: std.text.Builder, flow: WordFlow) {
     if flow.starts_run {
-        out.push(if flow.is_ltr { LRM } else { RLM })
+        out.push_str(if flow.is_ltr { LRM } else { RLM })
     }
 }
 
-priv fn push_suffix_mark(mut out: str, flow: WordFlow) {
+@inline
+priv fn push_suffix_mark(mut out: std.text.Builder, flow: WordFlow) {
     match flow.suffix {
         .None => ()
-        .Lrm => out.push(LRM)
-        .Rlm => out.push(RLM)
+        .Lrm => out.push_str(LRM)
+        .Rlm => out.push_str(RLM)
     }
+}
+
+/// Appends a 16-bit code unit as 4 uppercase hex digits to `Bytes`.
+@inline
+priv fn push_hex4_upper_bytes(mut out: std.bytes.Bytes, code: u32) {
+    let digits: [u8; 4] = [
+        HEX_UPPER[((code >> 12u32) & 0xfu32).to_u64()],
+        HEX_UPPER[((code >> 8u32) & 0xfu32).to_u64()],
+        HEX_UPPER[((code >> 4u32) & 0xfu32).to_u64()],
+        HEX_UPPER[(code & 0xfu32).to_u64()],
+    ]
+    out.push_bytes(digits)
 }

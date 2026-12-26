@@ -9,22 +9,25 @@ priv const PAGE_SEPARATOR: str = "\x0c"
 /// a newline. A paragraph is followed by an empty line unless nothing comes after it on its page, and
 /// pages are separated by a form feed.
 pub fn render_text(pages: [Page]) -> str {
-    let out = ""
+    let stats = doc_stats(pages)
+    let est = stats.text_bytes + stats.words + stats.lines * 2 + pages.len()
+    let out = std.text.Builder.with_capacity(est)
+    let bidi = bidi_scratch_new()
     for i in 0..pages.len() {
         if i > 0 {
-            out.push(PAGE_SEPARATOR)
+            out.push_str(PAGE_SEPARATOR)
         }
-        push_page_text(mut out, pages[i])
+        push_page_text(mut out, mut bidi, pages[i])
     }
-    out
+    out.finish()
 }
 
-priv fn push_page_text(mut out: str, page: Page) {
+priv fn push_page_text(mut out: std.text.Builder, mut bidi: BidiScratch, page: Page) {
     let after_paragraph = false
     for block in page.blocks {
         // Any following block closes the paragraph, even an image.
         if after_paragraph {
-            out.push("\n")
+            out.push_byte('\n')
             after_paragraph = false
         }
         if !block.kind.is_text() {
@@ -35,33 +38,66 @@ priv fn push_page_text(mut out: str, page: Page) {
                 continue
             }
             if after_paragraph {
-                out.push("\n")
+                out.push_byte('\n')
             }
             for line in paragraph.lines {
-                push_line_text(mut out, line, paragraph.is_ltr)
+                push_line_text(mut out, mut bidi, line, paragraph.is_ltr)
             }
             after_paragraph = true
         }
     }
 }
 
-priv fn push_line_text(mut out: str, line: Line, paragraph_is_ltr: bool) {
+priv fn push_line_text(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    line: Line,
+    paragraph_is_ltr: bool,
+) {
     if line.words.is_empty() {
         return
     }
-    let flow = line_flow(line, paragraph_is_ltr)
+    if is_simple_ltr_line(line, paragraph_is_ltr) {
+        let is_first = true
+        for word in line.words {
+            if word.text.is_empty() {
+                continue
+            }
+            if !is_first {
+                let sp = word.spaces_before
+                if sp == 1 {
+                    out.push_byte(' ')
+                } else {
+                    for _ in 0..sp {
+                        out.push_byte(' ')
+                    }
+                }
+            }
+            out.push_str(word.text)
+            is_first = false
+        }
+        out.push_byte('\n')
+        return
+    }
+    fill_line_flow(mut bidi, line, paragraph_is_ltr)
     let is_first = true
     for i in 0..line.words.len() {
-        if line.words[i].text.is_empty() {
+        let word = line.words[i]
+        if word.text.is_empty() {
             continue
         }
         if !is_first {
-            for _ in 0..line.words[i].spaces_before {
-                out.push(" ")
+            let sp = word.spaces_before
+            if sp == 1 {
+                out.push_byte(' ')
+            } else {
+                for _ in 0..sp {
+                    out.push_byte(' ')
+                }
             }
         }
-        push_marked_text(mut out, line.words[i].text, flow.words[i])
+        push_marked_text(mut out, word.text, bidi.words[i])
         is_first = false
     }
-    out.push("\n")
+    out.push_byte('\n')
 }

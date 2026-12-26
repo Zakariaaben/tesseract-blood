@@ -49,48 +49,106 @@ priv struct LineFlow {
     priv visual: Vec<u64>
 }
 
-/// Lays out `line` within a paragraph of the given direction.
-priv fn line_flow(line: Line, paragraph_is_ltr: bool) -> LineFlow {
-    let n = line.words.len()
-    let directions = [strong_direction(word) for word in line.words]
-    let words: Vec<WordFlow> = Vec.with_capacity(n)
-    for _ in 0..n {
-        words.push(WordFlow { starts_run: false, is_ltr: paragraph_is_ltr, suffix: .None })
-    }
-    let visual: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n {
-        visual.push(i)
-    }
-    if paragraph_is_ltr && !directions.contains(.RightToLeft) && !directions.contains(.Mixed) {
-        return LineFlow { words, visual }
-    }
+/// Reusable scratch buffers for BiDi line and symbol ordering across a whole document.
+priv struct BidiScratch {
+    priv directions: Vec<Strong>
+    priv words: Vec<WordFlow>
+    priv visual: Vec<u64>
+    priv visual_directions: Vec<Strong>
+    priv steps: Vec<ReadingStep>
+    priv sym_classes: Vec<BidiClass>
+    priv sym_keeps: Vec<bool>
+    priv sym_order: Vec<u64>
+}
 
+priv fn bidi_scratch_new() -> BidiScratch {
+    BidiScratch {
+        directions: []
+        words: []
+        visual: []
+        visual_directions: []
+        steps: []
+        sym_classes: []
+        sym_keeps: []
+        sym_order: []
+    }
+}
+
+/// Fast zero-allocation check: true when a line in an LTR paragraph holds no RTL or mixed words,
+/// so every word has plain LTR flow (`starts_run: false, is_ltr: true, suffix: .None`) and
+/// visual order equals logical order `0..n`.
+priv fn is_simple_ltr_line(line: Line, paragraph_is_ltr: bool) -> bool {
+    if !paragraph_is_ltr {
+        return false
+    }
+    for word in line.words {
+        if strong_direction(word) is .RightToLeft | .Mixed {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes bidirectional line flow into `scratch.words` and `scratch.visual`, reusing capacity.
+priv fn fill_line_flow(mut scratch: BidiScratch, line: Line, paragraph_is_ltr: bool) {
+    let n = line.words.len()
+    scratch.directions.clear()
+    scratch.words.clear()
+    scratch.visual.clear()
+    scratch.directions.reserve(n)
+    scratch.words.reserve(n)
+    scratch.visual.reserve(n)
+    let has_rtl_or_mixed = false
+    for i in 0..n {
+        let dir = strong_direction(line.words[i])
+        if dir is .RightToLeft | .Mixed {
+            has_rtl_or_mixed = true
+        }
+        scratch.directions.push(dir)
+        scratch.words.push(WordFlow { starts_run: false, is_ltr: paragraph_is_ltr, suffix: .None })
+        scratch.visual.push(i)
+    }
+    if paragraph_is_ltr && !has_rtl_or_mixed {
+        return
+    }
     // Words of equal position keep the paragraph's order.
-    visual.sort_by { a, b =>
+    scratch.visual.sort_by { a, b =>
         match line.words[a].box.left.cmp(line.words[b].box.left) {
             .Equal => if paragraph_is_ltr { a.cmp(b) } else { b.cmp(a) }
             order => order
         }
     }
-    let visual_directions = [directions[i] for i in visual]
-    let steps = reading_steps(visual_directions, paragraph_is_ltr)
+    scratch.visual_directions.clear()
+    scratch.visual_directions.reserve(n)
+    for i in scratch.visual {
+        scratch.visual_directions.push(scratch.directions[i])
+    }
+    scratch.steps.reserve(n + 2)
+    fill_reading_steps(mut scratch.steps, scratch.visual_directions, paragraph_is_ltr)
     let in_run = false
-    for at in 0..steps.len() {
-        match steps[at] {
+    let step_count = scratch.steps.len()
+    for at in 0..step_count {
+        match scratch.steps[at] {
             .RunStart => { in_run = true }
             .RunEnd => { in_run = false }
             .MixedWord => ()
             .Word(position) => {
                 let is_ltr = paragraph_is_ltr != in_run
-                words[visual[position]] = WordFlow {
-                    starts_run: at > 0 && steps[at - 1] == .RunStart
+                scratch.words[scratch.visual[position]] = WordFlow {
+                    starts_run: at > 0 && scratch.steps[at - 1] == .RunStart
                     is_ltr
-                    suffix: suffix_after(steps, at, is_ltr, paragraph_is_ltr)
+                    suffix: suffix_after(scratch.steps, at, is_ltr, paragraph_is_ltr)
                 }
             }
         }
     }
-    LineFlow { words, visual }
+}
+
+/// Lays out `line` within a paragraph of the given direction.
+priv fn line_flow(line: Line, paragraph_is_ltr: bool) -> LineFlow {
+    let scratch = bidi_scratch_new()
+    fill_line_flow(mut scratch, line, paragraph_is_ltr)
+    LineFlow { words: scratch.words, visual: scratch.visual }
 }
 
 /// Mark that follows the word at `steps[at]` (`ResultIterator::AppendSuffixMarks`).
@@ -122,9 +180,15 @@ priv enum ReadingStep {
 /// (`ResultIterator::CalculateTextlineOrder`).
 priv fn reading_steps(directions: [Strong], paragraph_is_ltr: bool) -> Vec<ReadingStep> {
     let steps: Vec<ReadingStep> = Vec.with_capacity(directions.len() + 2)
+    fill_reading_steps(mut steps, directions, paragraph_is_ltr)
+    steps
+}
+
+priv fn fill_reading_steps(mut steps: Vec<ReadingStep>, directions: [Strong], paragraph_is_ltr: bool) {
+    steps.clear()
     let n = directions.len()
     if n == 0 {
-        return steps
+        return
     }
     let major: Strong = if paragraph_is_ltr { .LeftToRight } else { .RightToLeft }
     let minor: Strong = if paragraph_is_ltr { .RightToLeft } else { .LeftToRight }
@@ -157,7 +221,6 @@ priv fn reading_steps(directions: [Strong], paragraph_is_ltr: bool) -> Vec<Readi
         steps.push(.RunEnd)
         at = end + 1
     }
-    steps
 }
 
 @inline
@@ -201,38 +264,53 @@ priv fn push_leading_ltr_run(mut steps: Vec<ReadingStep>, directions: [Strong]) 
     n - left
 }
 
-/// Symbol indices of a word from left to right on the page, undoing the reordering done by
-/// `ResultIterator::CalculateBlobOrder`: right-to-left text is reversed except for the numbers and
-/// left-to-right runs inside it. Where two layouts read the same, as around the signs in `1%-2`, this
-/// picks the one that keeps the number together.
-priv fn visual_symbols(symbols: [Symbol], is_ltr: bool) -> Vec<u64> {
+/// Computes visual symbol indices into `scratch.sym_order` without reallocating per word.
+priv fn fill_visual_symbols(mut scratch: BidiScratch, symbols: [Symbol], is_ltr: bool) {
     let n = symbols.len()
-    let order: Vec<u64> = Vec.with_capacity(n)
+    scratch.sym_order.clear()
     if is_ltr {
         for i in 0..n {
-            order.push(i)
+            scratch.sym_order.push(i)
         }
-        return order
+        return
     }
-    let keeps_order = ltr_runs([first_class(symbol.text) for symbol in symbols])
+    scratch.sym_classes.clear()
+    scratch.sym_keeps.clear()
+    let has_ltr_seed = false
+    for symbol in symbols {
+        let cls = first_class(symbol.text)
+        if cls is .LeftToRight | .EuropeanNumber {
+            has_ltr_seed = true
+        }
+        scratch.sym_classes.push(cls)
+        scratch.sym_keeps.push(false)
+    }
+    if !has_ltr_seed {
+        let end = n
+        while end > 0 {
+            end -= 1
+            scratch.sym_order.push(end)
+        }
+        return
+    }
+    mark_ltr_runs(mut scratch.sym_classes, mut scratch.sym_keeps)
     let end = n
     while end > 0 {
         let start = end - 1
-        if keeps_order[start] {
-            while start > 0 && keeps_order[start - 1] {
+        if scratch.sym_keeps[start] {
+            while start > 0 && scratch.sym_keeps[start - 1] {
                 start -= 1
             }
         }
         for i in start..end {
-            order.push(i)
+            scratch.sym_order.push(i)
         }
         end = start
     }
-    order
 }
 
 /// Marks the symbols that keep left-to-right order inside right-to-left text.
-priv fn ltr_runs(move classes: Vec<BidiClass>) -> Vec<bool> {
+priv fn mark_ltr_runs(mut classes: Vec<BidiClass>, mut keeps: Vec<bool>) {
     let n = classes.len()
     // A lone separator between two digits, and terminators next to digits, count as digits.
     for i in 1..n {
@@ -242,8 +320,8 @@ priv fn ltr_runs(move classes: Vec<BidiClass>) -> Vec<bool> {
             classes[i] = .EuropeanNumber
         }
     }
-    for i in 0..n {
-        if i > 0 && classes[i] == .NumberTerminator && classes[i - 1] == .EuropeanNumber {
+    for i in 1..n {
+        if classes[i] == .NumberTerminator && classes[i - 1] == .EuropeanNumber {
             classes[i] = .EuropeanNumber
         }
     }
@@ -255,7 +333,6 @@ priv fn ltr_runs(move classes: Vec<BidiClass>) -> Vec<bool> {
         }
     }
     // Runs start and end on a letter or digit and may hold separators and neutrals in between.
-    let keeps = Vec.filled<bool>(n, false)
     let i: u64 = 0
     while i < n {
         if !(classes[i] is .LeftToRight | .EuropeanNumber) {
@@ -277,24 +354,46 @@ priv fn ltr_runs(move classes: Vec<BidiClass>) -> Vec<bool> {
         }
         i = last + 1
     }
-    keeps
 }
 
 /// Direction of a word's strong characters (`LTRResultIterator::WordDirection`). The word's own
 /// `direction` decides between left and right; its text decides whether it is neutral or mixed.
 priv fn strong_direction(word: Word) -> Strong {
+    let bytes: [u8] = word.text
+    let len = bytes.len()
     let has_ltr = false
     let has_rtl = false
-    for c in word.text.chars() {
-        match bidi_class(c) {
-            .LeftToRight | .ArabicNumber => { has_ltr = true }
-            .RightToLeft => { has_rtl = true }
-            .EuropeanNumber | .NumberSeparator | .NumberTerminator | .CommonSeparator | .OtherNeutral
-            | .Unclassified => ()
+    let i: u64 = 0
+    while i < len {
+        let b = bytes[i]
+        if b < 0x80 {
+            if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+                has_ltr = true
+                if has_rtl {
+                    return .Mixed
+                }
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(word.text, i)
+            match bidi_class(dec.c) {
+                .LeftToRight | .ArabicNumber => {
+                    has_ltr = true
+                    if has_rtl {
+                        return .Mixed
+                    }
+                }
+                .RightToLeft => {
+                    has_rtl = true
+                    if has_ltr {
+                        return .Mixed
+                    }
+                }
+                .EuropeanNumber | .NumberSeparator | .NumberTerminator | .CommonSeparator
+                | .OtherNeutral | .Unclassified => ()
+            }
+            i += dec.len
         }
-    }
-    if has_ltr && has_rtl {
-        return .Mixed
     }
     if !has_ltr && !has_rtl {
         return .Neutral
@@ -307,26 +406,22 @@ priv fn strong_direction(word: Word) -> Strong {
 }
 
 /// Class of a symbol: that of its first code point, as in Tesseract's unicharsets.
+@inline
 priv fn first_class(text: str) -> BidiClass {
-    if text.is_empty() {
+    let bytes: [u8] = text
+    if bytes.is_empty() {
         return .Unclassified
+    }
+    let b = bytes[0]
+    if b < 0x80 {
+        return ascii_bidi_class(b)
     }
     bidi_class(std.text.decode_char(text, 0).c)
 }
 
-/// Bidirectional class of code point `c`, by binary search in `BIDI_RUNS`.
-priv fn bidi_class(c: u32) -> BidiClass {
-    let low: u64 = 0
-    let high = BIDI_RUNS.len()
-    while high - low > 1 {
-        let middle = (low + high) / 2
-        if BIDI_RUNS[middle] >> 4u32 <= c {
-            low = middle
-        } else {
-            high = middle
-        }
-    }
-    match BIDI_RUNS[low] & 0xfu32 {
+@inline
+priv fn decode_bidi_code(code: u8) -> BidiClass {
+    match code {
         0 => .LeftToRight
         1 => .RightToLeft
         2 => .EuropeanNumber
@@ -338,6 +433,57 @@ priv fn bidi_class(c: u32) -> BidiClass {
         _ => .Unclassified
     }
 }
+
+@inline
+priv fn ascii_bidi_class(b: u8) -> BidiClass {
+    decode_bidi_code(ASCII_BIDI[b.to_u64()])
+}
+
+/// Bidirectional class of code point `c`: O(1) fast paths for ASCII, Latin-1/Extended letters,
+/// and core Arabic letters, falling back to binary search in `BIDI_RUNS`.
+priv fn bidi_class(c: u32) -> BidiClass {
+    if c < 0x80 {
+        return ascii_bidi_class(c.to_u8())
+    }
+    if c <= 0x02b8 && c >= 0x00c0 && c != 0x00d7 && c != 0x00f7 {
+        return .LeftToRight
+    }
+    if (c >= 0x061b && c <= 0x064a) || (c >= 0x0671 && c <= 0x06d5) {
+        return .RightToLeft
+    }
+    let low: u64 = 15
+    let high = BIDI_RUNS.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if BIDI_RUNS[middle] >> 4u32 <= c {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    decode_bidi_code((BIDI_RUNS[low] & 0xfu32).to_u8())
+}
+
+/// Exact `Bidi_Class` codes for ASCII code points `0x00..=0x7F`, matching `BIDI_RUNS[0..16]`.
+priv const ASCII_BIDI: [u8; 128] = [
+    // 0x00..0x0F: Unclassified (15)
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    // 0x10..0x1F: Unclassified (15)
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    // 0x20=' '(15), 0x21='!'(10), 0x22='\"'(10), 0x23='#'(4), 0x24='$'(4), 0x25='%'(4),
+    // 0x26='&'..0x2A='*'(10), 0x2B='+'(3), 0x2C=','(6), 0x2D='-'(3), 0x2E='.'(6), 0x2F='/'(6)
+    15, 10, 10, 4, 4, 4, 10, 10, 10, 10, 10, 3, 6, 3, 6, 6,
+    // 0x30..0x39='0'..'9'(2), 0x3A=':'(6), 0x3B..0x3F=';'..'?'(10)
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 6, 10, 10, 10, 10, 10,
+    // 0x40='@'(10), 0x41..0x4F='A'..'O'(0)
+    10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x50..0x5A='P'..'Z'(0), 0x5B..0x5F='['..'_'(10)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 10, 10, 10, 10,
+    // 0x60='`'(10), 0x61..0x6F='a'..'o'(0)
+    10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x70..0x7A='p'..'z'(0), 0x7B..0x7E='{'..'~'(10), 0x7F=DEL(15)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 10, 10, 10, 15,
+]
 
 /// `Bidi_Class` of Unicode 16.0 as sorted runs of `first_code_point << 4 | class`. The low digit is
 /// Tesseract's `UNICHARSET::Direction` code, with `AL` folded into `R` (1) and every class the

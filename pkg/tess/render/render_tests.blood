@@ -630,3 +630,75 @@ test "PDF rejects invalid pages and images" {
     let empty = try render_pdf(pages, [.Some(move hollow)], options)
     assert empty is .Err(.ImageEncode(.EmptyImage))
 }
+
+test "precompressed PDF font streams inflate identically to generated tables" {
+    let glyphs = std.compress.deflate.inflate_zlib(GLYPH_MAP_ZLIB, std.compress.deflate.Options.default())?
+    assert glyphs.len() == 131_072
+    for i in 0..65_536u64 {
+        assert glyphs[2 * i] == 0 && glyphs[2 * i + 1] == 1
+    }
+    let cmap = std.text.from_utf8(
+        std.compress.deflate.inflate_zlib(BMP_UNICODE_MAP_ZLIB, std.compress.deflate.Options.default())?,
+    )?
+    assert cmap == unicode_map(Map.new())
+}
+
+test "bidi_class fast paths match BIDI_RUNS across ASCII, Latin, and Arabic" {
+    for c in 0..=0x07ffu32 {
+        let low: u64 = 0
+        let high = BIDI_RUNS.len()
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if BIDI_RUNS[middle] >> 4u32 <= c {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        let expected = decode_bidi_code((BIDI_RUNS[low] & 0xfu32).to_u8())
+        assert bidi_class(c) == expected
+    }
+}
+
+test "fast float, percentage, and XML escape helpers match reference edge cases" {
+    // ALTO percentages 0..=100
+    for p in 0..=100i32 {
+        let got = std.text.Builder.with_capacity(8)
+        push_percent_hundredths(mut got, p)
+        let ref_str = ""
+        std.text.push_f64(mut ref_str, p.to_f64() / 100.0f64, 2)
+        assert got.finish() == ref_str
+    }
+    // Thousandths & power-of-10 rounding boundaries
+    let boundary_cases: Vec<(f64, str)> = [
+        (9.9999999, "9.9999999"),
+        (9.99999999, "10"),
+        (99.9999994, "99.999999"),
+        (99.9999996, "100"),
+        (99999999.4, "99999999"),
+        (99999999.6, "1e+08"),
+        (0.000099999999, "9.9999999e-05"),
+        (0.0000999999999, "0.0001"),
+        (99999.999, "99999.999"),
+        (100000.001, "100000"),
+        (-0.0, "-0"),
+    ]
+    for (x, expected) in boundary_cases {
+        let got = ""
+        push_general(mut got, x)
+        assert got == expected
+    }
+    // Thousandths fast path vs push_general(round_to_thousandths(x))
+    for x in [-0.0002f64, 0.0, 0.0005, -0.019, 50.4, 72.0, 886.6285714, 99999.999, 100000.001, -123456.789] {
+        let fast = ""
+        push_operand(mut fast, x)
+        let r = round_to_thousandths(x)
+        let ref_s = ""
+        push_general(mut ref_s, if r == 0.0f64 { 0.0f64 } else { r })
+        assert fast == ref_s
+    }
+    // Span-based XML escaping including control chars and U+FFFD/U+FFFE/U+FFFF
+    let esc = std.text.Builder.with_capacity(64)
+    push_escaped(mut esc, "a<b&c>\"'d\x00\x09\x0a\x0d\x1f\u{FFFD}\u{FFFE}\u{FFFF}éع")
+    assert esc.finish() == "a&lt;b&amp;c&gt;&quot;&#39;d\t\n\r\u{FFFD}éع"
+}

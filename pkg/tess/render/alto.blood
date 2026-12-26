@@ -15,121 +15,188 @@ priv struct AltoIds {
 /// The source file name is that of the first page. `options.creator` is split at its last space into
 /// the software name and version.
 pub fn render_alto(pages: [Page], options: Options) -> str {
-    let out = ""
-    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    out.push("<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v3#\"")
-    out.push(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"")
-    out.push(" xsi:schemaLocation=\"http://www.loc.gov/standards/alto/ns-v3# http://www.loc.gov/alto/v3/alto-3-0.xsd\">\n")
-    out.push("\t<Description>\n\t\t<MeasurementUnit>pixel</MeasurementUnit>\n\t\t<sourceImageInformation>\n\t\t\t<fileName>")
+    let stats = doc_stats(pages)
+    let est = 768
+        + pages.len() * 192
+        + stats.blocks * 112
+        + stats.paragraphs * 112
+        + stats.lines * 112
+        + stats.words * 168
+        + stats.text_bytes
+    let out = std.text.Builder.with_capacity(est)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v3#\"")
+    out.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"")
+    out.push_str(" xsi:schemaLocation=\"http://www.loc.gov/standards/alto/ns-v3# http://www.loc.gov/alto/v3/alto-3-0.xsd\">\n")
+    out.push_str("\t<Description>\n\t\t<MeasurementUnit>pixel</MeasurementUnit>\n\t\t<sourceImageInformation>\n\t\t\t<fileName>")
     if !pages.is_empty() {
         push_escaped(mut out, pages[0].image_name)
     }
-    out.push("</fileName>\n\t\t</sourceImageInformation>\n\t\t<OCRProcessing ID=\"OCR_0\">\n\t\t\t<ocrProcessingStep>\n")
+    out.push_str("</fileName>\n\t\t</sourceImageInformation>\n\t\t<OCRProcessing ID=\"OCR_0\">\n\t\t\t<ocrProcessingStep>\n")
     let name_end = std.text.rfind(options.creator, " ") ?? options.creator.len()
     let version_start = std.num.min(name_end + 1, options.creator.len())
-    out.push("\t\t\t\t<processingSoftware>\n\t\t\t\t\t<softwareName>")
+    out.push_str("\t\t\t\t<processingSoftware>\n\t\t\t\t\t<softwareName>")
     push_escaped(mut out, options.creator[..name_end])
-    out.push("</softwareName>\n\t\t\t\t\t<softwareVersion>")
+    out.push_str("</softwareName>\n\t\t\t\t\t<softwareVersion>")
     push_escaped(mut out, options.creator[version_start..])
-    out.push("</softwareVersion>\n\t\t\t\t</processingSoftware>\n\t\t\t</ocrProcessingStep>\n")
-    out.push("\t\t</OCRProcessing>\n\t</Description>\n\t<Layout>\n")
+    out.push_str("</softwareVersion>\n\t\t\t\t</processingSoftware>\n\t\t\t</ocrProcessingStep>\n")
+    out.push_str("\t\t</OCRProcessing>\n\t</Description>\n\t<Layout>\n")
+    let bidi = bidi_scratch_new()
     for page in pages {
-        push_page_alto(mut out, page)
+        push_page_alto(mut out, mut bidi, page)
     }
-    out.push("\t</Layout>\n</alto>\n")
-    out
+    out.push_str("\t</Layout>\n</alto>\n")
+    out.finish()
 }
 
-priv fn push_page_alto(mut out: str, page: Page) {
+priv fn push_page_alto(mut out: std.text.Builder, mut bidi: BidiScratch, page: Page) {
     let ids = AltoIds { page: page_index(page) }
-    out.push("\t\t<Page WIDTH=\"${page.width}\" HEIGHT=\"${page.height}\" PHYSICAL_IMG_NR=\"${ids.page}\" ID=\"page_${ids.page}\">\n")
-    out.push("\t\t\t<PrintSpace HPOS=\"0\" VPOS=\"0\" WIDTH=\"${page.width}\" HEIGHT=\"${page.height}\">\n")
+    out.push_str("\t\t<Page WIDTH=\"")
+    out.push_u64(page.width.to_u64())
+    out.push_str("\" HEIGHT=\"")
+    out.push_u64(page.height.to_u64())
+    out.push_str("\" PHYSICAL_IMG_NR=\"")
+    out.push_u64(ids.page.to_u64())
+    out.push_str("\" ID=\"page_")
+    out.push_u64(ids.page.to_u64())
+    out.push_str("\">\n\t\t\t<PrintSpace HPOS=\"0\" VPOS=\"0\" WIDTH=\"")
+    out.push_u64(page.width.to_u64())
+    out.push_str("\" HEIGHT=\"")
+    out.push_u64(page.height.to_u64())
+    out.push_str("\">\n")
     for block in page.blocks {
         match block.kind {
             .Image => {
                 push_open_alto(mut out, "\t\t\t\t<Illustration", "cblock", ids.page, ids.composed_block, block.box)
-                out.push("></Illustration>\n")
+                out.push_str("></Illustration>\n")
                 ids.composed_block += 1
             }
             .HorizontalLine | .VerticalLine => {
                 push_open_alto(mut out, "\t\t\t\t<GraphicalElement", "cblock", ids.page, ids.composed_block, block.box)
-                out.push("></GraphicalElement >\n")
+                out.push_str("></GraphicalElement >\n")
                 ids.composed_block += 1
             }
-            .Text | .Table | .Equation => push_block_alto(mut out, block, mut ids)
+            .Text | .Table | .Equation => push_block_alto(mut out, mut bidi, block, mut ids)
         }
     }
-    out.push("\t\t\t</PrintSpace>\n\t\t</Page>\n")
+    out.push_str("\t\t\t</PrintSpace>\n\t\t</Page>\n")
 }
 
-priv fn push_block_alto(mut out: str, block: Block, mut ids: AltoIds) {
+priv fn push_block_alto(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    block: Block,
+    mut ids: AltoIds,
+) {
     if !block_has_words(block) {
         return
     }
     push_open_alto(mut out, "\t\t\t\t<ComposedBlock", "cblock", ids.page, ids.composed_block, block.box)
-    out.push(">\n")
+    out.push_str(">\n")
     for paragraph in block.paragraphs {
         if !paragraph_has_words(paragraph) {
             continue
         }
         push_open_alto(mut out, "\t\t\t\t\t<TextBlock", "block", ids.page, ids.text_block, paragraph.box)
-        out.push(">\n")
+        out.push_str(">\n")
         for line in paragraph.lines {
-            push_line_alto(mut out, line, paragraph.is_ltr, mut ids)
+            push_line_alto(mut out, mut bidi, line, paragraph.is_ltr, mut ids)
         }
-        out.push("\t\t\t\t\t</TextBlock>\n")
+        out.push_str("\t\t\t\t\t</TextBlock>\n")
         ids.text_block += 1
     }
-    out.push("\t\t\t\t</ComposedBlock>\n")
+    out.push_str("\t\t\t\t</ComposedBlock>\n")
     ids.composed_block += 1
 }
 
-priv fn push_line_alto(mut out: str, line: Line, paragraph_is_ltr: bool, mut ids: AltoIds) {
-    if line.words.is_empty() {
+priv fn push_line_alto(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    line: Line,
+    paragraph_is_ltr: bool,
+    mut ids: AltoIds,
+) {
+    let n = line.words.len()
+    if n == 0 {
         return
     }
     push_open_alto(mut out, "\t\t\t\t\t\t<TextLine", "line", ids.page, ids.line, line.box)
-    out.push(">\n")
-    let flow = line_flow(line, paragraph_is_ltr)
-    for i in 0..line.words.len() {
+    out.push_str(">\n")
+    let simple_ltr = is_simple_ltr_line(line, paragraph_is_ltr)
+    if !simple_ltr {
+        fill_line_flow(mut bidi, line, paragraph_is_ltr)
+    }
+    for i in 0..n {
         let word = line.words[i]
         push_open_alto(mut out, "\t\t\t\t\t\t\t<String", "string", ids.page, ids.string, word.box)
-        out.push(" WC=\"")
-        std.text.push_f64(mut out, whole_percent(word.confidence).to_f64() / 100.0f64, 2)
-        out.push("\" CONTENT=\"")
-        push_prefix_mark(mut out, flow.words[i])
-        push_escaped(mut out, word.text)
-        push_suffix_mark(mut out, flow.words[i])
-        out.push("\"")
+        out.push_str(" WC=\"")
+        push_percent_hundredths(mut out, whole_percent(word.confidence))
+        out.push_str("\" CONTENT=\"")
+        if simple_ltr {
+            push_escaped(mut out, word.text)
+        } else {
+            let wf = bidi.words[i]
+            push_prefix_mark(mut out, wf)
+            push_escaped(mut out, word.text)
+            push_suffix_mark(mut out, wf)
+        }
+        out.push_byte('"')
         push_style_alto(mut out, word)
-        out.push("/>")
+        out.push_str("/>")
         ids.string += 1
-        if i + 1 < line.words.len() {
+        if i + 1 < n {
             // Negative between right-to-left words, as in Tesseract.
             let width = line.words[i + 1].box.left - word.box.right
-            out.push("<SP WIDTH=\"$width\" VPOS=\"${word.box.top}\" HPOS=\"${word.box.right}\"/>\n")
+            out.push_str("<SP WIDTH=\"")
+            out.push_i64(width.to_i64())
+            out.push_str("\" VPOS=\"")
+            out.push_i64(word.box.top.to_i64())
+            out.push_str("\" HPOS=\"")
+            out.push_i64(word.box.right.to_i64())
+            out.push_str("\"/>\n")
         }
     }
-    out.push("\n\t\t\t\t\t\t</TextLine>\n")
+    out.push_str("\n\t\t\t\t\t\t</TextLine>\n")
     ids.line += 1
 }
 
-priv fn push_style_alto(mut out: str, word: Word) {
+@inline
+priv fn push_style_alto(mut out: std.text.Builder, word: Word) {
     if word.is_bold && word.is_italic {
-        out.push(" STYLE=\"bold italics\"")
+        out.push_str(" STYLE=\"bold italics\"")
     } else if word.is_bold {
-        out.push(" STYLE=\"bold\"")
+        out.push_str(" STYLE=\"bold\"")
     } else if word.is_italic {
-        out.push(" STYLE=\"italics\"")
+        out.push_str(" STYLE=\"italics\"")
     }
 }
 
 /// Opens an element with its ID and position. IDs name the page from the second page on.
-priv fn push_open_alto(mut out: str, open: str, prefix: str, page: u32, number: u32, box: BBox) {
-    if page == 0 {
-        out.push("$open ID=\"${prefix}_$number\"")
-    } else {
-        out.push("$open ID=\"${prefix}_${page}_$number\"")
+@inline
+priv fn push_open_alto(
+    mut out: std.text.Builder,
+    open: str,
+    prefix: str,
+    page: u32,
+    number: u32,
+    box: BBox,
+) {
+    out.push_str(open)
+    out.push_str(" ID=\"")
+    out.push_str(prefix)
+    out.push_byte('_')
+    if page != 0 {
+        out.push_u64(page.to_u64())
+        out.push_byte('_')
     }
-    out.push(" HPOS=\"${box.left}\" VPOS=\"${box.top}\" WIDTH=\"${box.width()}\" HEIGHT=\"${box.height()}\"")
+    out.push_u64(number.to_u64())
+    out.push_str("\" HPOS=\"")
+    out.push_i64(box.left.to_i64())
+    out.push_str("\" VPOS=\"")
+    out.push_i64(box.top.to_i64())
+    out.push_str("\" WIDTH=\"")
+    out.push_i64(box.width().to_i64())
+    out.push_str("\" HEIGHT=\"")
+    out.push_i64(box.height().to_i64())
+    out.push_byte('"')
 }

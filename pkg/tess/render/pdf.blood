@@ -27,6 +27,13 @@ priv const REPLACEMENT_CHARACTER: u32 = 0xfffd
 /// Steepest baseline that can be placed on a page. Anything beyond it is a broken line fit.
 priv const MAX_BASELINE_SLOPE: f32 = 65536.0f32
 
+/// Fast lossless Flate level for large 8-bit grayscale page images (~9x faster than level 6 on
+/// scanned pages while still achieving ~28x compression).
+priv const IMAGE_FLATE_LEVEL: u8 = 1
+
+/// Flate level for compact PDF text-layer content streams and custom CMaps.
+priv const TEXT_FLATE_LEVEL: u8 = 3
+
 /// Renders `pages` as a searchable PDF 1.5, matching the text layer of `TessPDFRenderer`.
 ///
 /// Each page shows its scan from `images` with the recognized words laid over it as invisible text.
@@ -43,33 +50,46 @@ pub fn render_pdf(
     if !options.text_only_pdf && images.len() != pages.len() {
         fail .InvalidPage { reason: "${pages.len()} pages but ${images.len()} image entries" }
     }
-    for page in pages {
-        check_page(page)?
+    let est_out: u64 = 4096
+    for i in 0..pages.len() {
+        check_page(pages[i])?
+        est_out += 2048
+        if !options.text_only_pdf && images[i] is .Some(im) {
+            est_out += im.pixels.len() / 20
+        }
     }
 
-    let w = PdfWriter.new()
-    w.object("<<\n  /Type /Catalog\n  /Pages $PAGES_OBJECT 0 R\n>>")
-    let kids = ""
+    let w = PdfWriter.with_capacity(est_out, 9 + pages.len() * 3)
+    w.object("<<\n  /Type /Catalog\n  /Pages 2 0 R\n>>")
+
+    w.begin_object()
+    w.out.push_str("<<\n  /Type /Pages\n  /Kids [ ")
     let next_page = FIRST_PAGE_OBJECT
     for i in 0..pages.len() {
-        kids.push("$next_page 0 R ")
+        w.out.push_u64(next_page)
+        w.out.push_str(" 0 R ")
         next_page += if shows_image(images, i, options) { 3 } else { 2 }
     }
-    w.object("<<\n  /Type /Pages\n  /Kids [ $kids]\n  /Count ${pages.len()}\n>>")
+    w.out.push_str("]\n  /Count ")
+    w.out.push_u64(pages.len())
+    w.out.push_str("\n>>\nendobj\n")
+
     let astral = astral_codes(pages)
     push_font_objects(mut w, astral)
+    let bidi = bidi_scratch_new()
     for i in 0..pages.len() {
-        push_page_objects(mut w, pages[i], astral, shows_image(images, i, options))
+        push_page_objects(mut w, mut bidi, pages[i], astral, shows_image(images, i, options))
         if !options.text_only_pdf && images[i] is .Some(image) {
             push_image_object(mut w, image)?
         }
     }
-    let info = "<<\n  /Producer "
-    push_text_string(mut info, options.creator)
-    info.push("\n  /Title ")
-    push_text_string(mut info, options.title)
-    info.push("\n>>")
-    w.object(info)
+
+    w.begin_object()
+    w.out.push_str("<<\n  /Producer ")
+    push_text_string_bytes(mut w.out, options.creator)
+    w.out.push_str("\n  /Title ")
+    push_text_string_bytes(mut w.out, options.title)
+    w.out.push_str("\n>>\nendobj\n")
     w.finish()
 }
 
@@ -92,6 +112,7 @@ priv fn check_page(page: Page) fails { Error } {
     }
 }
 
+@inline
 priv fn shows_image(images: [Option<tess.img.GrayImage>], i: u64, options: Options) -> bool {
     !options.text_only_pdf && images[i].is_some()
 }
@@ -101,19 +122,30 @@ priv struct PdfWriter {
     priv out: std.bytes.Bytes
     /// Byte offset of each object written so far.
     priv offsets: Vec<u64>
+    /// Reused deflate scratch & output buffers across all streams in the document.
+    priv deflate_scratch: std.compress.deflate.CompressScratch
+    priv compressed: Vec<u8>
+    priv content_buf: std.bytes.Bytes
 }
 
-priv fn PdfWriter.new() -> PdfWriter {
-    let out = std.bytes.Bytes.new()
+priv fn PdfWriter.with_capacity(out_cap: u64, object_cap: u64) -> PdfWriter {
+    let out = std.bytes.Bytes.with_capacity(out_cap)
     // High bytes in the second line mark the file as binary.
     out.push_str("%PDF-1.5\n%")
     out.push_bytes(b"\xde\xad\xbe\xeb\n")
-    PdfWriter { out, offsets: [] }
+    PdfWriter {
+        out
+        offsets: Vec.with_capacity(object_cap)
+        deflate_scratch: std.compress.deflate.CompressScratch.new()
+        compressed: Vec.with_capacity(4096)
+        content_buf: std.bytes.Bytes.with_capacity(4096)
+    }
 }
 
 priv fn PdfWriter.begin_object(mut w: PdfWriter) {
     w.offsets.push(w.out.len())
-    w.out.push_str("${w.offsets.len()} 0 obj\n")
+    w.out.push_u64(w.offsets.len())
+    w.out.push_str(" 0 obj\n")
 }
 
 priv fn PdfWriter.object(mut w: PdfWriter, body: str) {
@@ -125,58 +157,104 @@ priv fn PdfWriter.object(mut w: PdfWriter, body: str) {
 /// Writes a stream object; `entries` holds its other dictionary lines.
 priv fn PdfWriter.stream(mut w: PdfWriter, entries: str, data: [u8]) {
     w.begin_object()
-    w.out.push_str("<<\n  /Length ${data.len()}\n$entries>>\nstream\n")
+    w.out.push_str("<<\n  /Length ")
+    w.out.push_u64(data.len())
+    w.out.push_byte('\n')
+    w.out.push_str(entries)
+    w.out.push_str(">>\nstream\n")
     w.out.push_bytes(data)
     w.out.push_str("\nendstream\nendobj\n")
 }
 
-priv fn PdfWriter.compressed_stream(mut w: PdfWriter, entries: str, data: [u8]) {
-    w.stream("$entries  /Filter /FlateDecode\n", std.compress.deflate.deflate_zlib(data))
+/// Writes an already zlib-compressed Flate stream without re-compressing.
+priv fn PdfWriter.raw_flate_stream(mut w: PdfWriter, entries: str, data: [u8]) {
+    w.begin_object()
+    w.out.push_str("<<\n  /Length ")
+    w.out.push_u64(data.len())
+    w.out.push_byte('\n')
+    w.out.push_str(entries)
+    w.out.push_str("  /Filter /FlateDecode\n>>\nstream\n")
+    w.out.push_bytes(data)
+    w.out.push_str("\nendstream\nendobj\n")
+}
+
+priv fn PdfWriter.compressed_stream(mut w: PdfWriter, entries: str, data: [u8], level: u8) {
+    w.compressed.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        data,
+        level,
+        mut w.deflate_scratch,
+        mut w.compressed,
+    )
+    w.begin_object()
+    w.out.push_str("<<\n  /Length ")
+    w.out.push_u64(w.compressed.len())
+    w.out.push_byte('\n')
+    w.out.push_str(entries)
+    w.out.push_str("  /Filter /FlateDecode\n>>\nstream\n")
+    w.out.push_bytes(w.compressed)
+    w.out.push_str("\nendstream\nendobj\n")
 }
 
 /// Writes the cross-reference table and trailer. The last object must be the document information.
 priv fn PdfWriter.finish(move w: PdfWriter) -> Vec<u8> {
     let start = w.out.len()
     let count = w.offsets.len() + 1
-    let tail = "xref\n0 $count\n0000000000 65535 f \n"
+    w.out.reserve(128 + count * 20)
+    w.out.push_str("xref\n0 ")
+    w.out.push_u64(count)
+    w.out.push_str("\n0000000000 65535 f \n")
     for offset in w.offsets {
-        std.text.push_u64_pad_start(mut tail, offset, 10, std.text.Char('0'))
-        tail.push(" 00000 n \n")
+        push_u64_pad10(mut w.out, offset)
+        w.out.push_str(" 00000 n \n")
     }
-    tail.push("trailer\n<<\n  /Size $count\n  /Root 1 0 R\n  /Info ${count - 1} 0 R\n>>\n")
-    tail.push("startxref\n$start\n%%EOF\n")
-    w.out.push_str(tail)
+    w.out.push_str("trailer\n<<\n  /Size ")
+    w.out.push_u64(count)
+    w.out.push_str("\n  /Root 1 0 R\n  /Info ")
+    w.out.push_u64(count - 1)
+    w.out.push_str(" 0 R\n>>\nstartxref\n")
+    w.out.push_u64(start)
+    w.out.push_str("\n%%EOF\n")
     w.out.into_vec()
+}
+
+/// Writes `value` as a 10-digit zero-padded decimal offset for PDF xref tables.
+priv fn push_u64_pad10(mut out: std.bytes.Bytes, value: u64) {
+    if value < 10_000_000_000u64 {
+        let buf: [u8; 10] = ['0'; 10]
+        let v = value
+        let i: u64 = 10
+        while i > 0 {
+            i -= 1
+            buf[i] = '0' + (v % 10).to_u8()
+            v /= 10
+        }
+        out.push_bytes(buf)
+        return
+    }
+    out.push_u64(value)
 }
 
 /// Writes the glyphless composite font: objects `FONT_OBJECT` to `FONT_FILE_OBJECT`.
 priv fn push_font_objects(mut w: PdfWriter, astral: Map<u32, u32>) {
-    let font = "<<\n  /Type /Font\n  /Subtype /Type0\n  /BaseFont /GlyphLessFont\n"
-    font.push("  /Encoding /Identity-H\n  /DescendantFonts [ $CID_FONT_OBJECT 0 R ]\n")
-    font.push("  /ToUnicode $UNICODE_MAP_OBJECT 0 R\n>>")
-    w.object(font)
-
-    let cid_font = "<<\n  /Type /Font\n  /Subtype /CIDFontType2\n  /BaseFont /GlyphLessFont\n"
-    cid_font.push("  /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n")
-    cid_font.push("  /CIDToGIDMap $GLYPH_MAP_OBJECT 0 R\n  /FontDescriptor $FONT_DESCRIPTOR_OBJECT 0 R\n")
-    cid_font.push("  /DW ${1000 / CHAR_WIDTH}\n>>")
-    w.object(cid_font)
-
+    w.object(
+        "<<\n  /Type /Font\n  /Subtype /Type0\n  /BaseFont /GlyphLessFont\n  /Encoding /Identity-H\n  /DescendantFonts [ 4 0 R ]\n  /ToUnicode 6 0 R\n>>",
+    )
+    w.object(
+        "<<\n  /Type /Font\n  /Subtype /CIDFontType2\n  /BaseFont /GlyphLessFont\n  /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n  /CIDToGIDMap 5 0 R\n  /FontDescriptor 7 0 R\n  /DW 500\n>>",
+    )
     // Every CID draws glyph 1: Acrobat refuses to extract the font when they map to glyph 0.
-    let glyph_map = std.bytes.Bytes.with_capacity(2 * 65536)
-    for _ in 0..65536 {
-        glyph_map.push_u16_be(1u16)
+    w.raw_flate_stream("", GLYPH_MAP_ZLIB)
+    if astral.is_empty() {
+        w.raw_flate_stream("", BMP_UNICODE_MAP_ZLIB)
+    } else {
+        let cmap = unicode_map(astral)
+        w.compressed_stream("", cmap, TEXT_FLATE_LEVEL)
     }
-    w.compressed_stream("", glyph_map)
-    w.compressed_stream("", unicode_map(astral))
-
-    let descriptor = "<<\n  /Type /FontDescriptor\n  /FontName /GlyphLessFont\n"
-    // Fixed-pitch and symbolic.
-    descriptor.push("  /Flags 5\n  /FontBBox [ 0 0 ${1000 / CHAR_WIDTH} 1000 ]\n")
-    descriptor.push("  /ItalicAngle 0\n  /Ascent 1000\n  /Descent -1\n  /CapHeight 1000\n  /StemV 80\n")
-    descriptor.push("  /FontFile2 $FONT_FILE_OBJECT 0 R\n>>")
-    w.object(descriptor)
-    w.stream("  /Length1 ${GLYPHLESS_FONT.len()}\n", GLYPHLESS_FONT)
+    w.object(
+        "<<\n  /Type /FontDescriptor\n  /FontName /GlyphLessFont\n  /Flags 5\n  /FontBBox [ 0 0 500 1000 ]\n  /ItalicAngle 0\n  /Ascent 1000\n  /Descent -1\n  /CapHeight 1000\n  /StemV 80\n  /FontFile2 8 0 R\n>>",
+    )
+    w.stream("  /Length1 572\n", GLYPHLESS_FONT)
 }
 
 /// Assigns a character code to each character outside the Basic Multilingual Plane, in order of
@@ -187,13 +265,31 @@ priv fn push_font_objects(mut w: PdfWriter, astral: Map<u32, u32>) {
 /// surrogate range has room for 2048 of them; any more become replacement characters.
 priv fn astral_codes(pages: [Page]) -> Map<u32, u32> {
     let codes = Map.new<u32, u32>()
-    each_text_line(pages) { _, _, line =>
-        for word in line.words {
-            for c in word.text.chars() {
-                let scalar: u32 = c
-                let next = FIRST_ASTRAL_CODE + codes.len().to_u32()
-                if scalar >= 0x10000 && next <= LAST_ASTRAL_CODE && !codes.contains(scalar) {
-                    codes.insert(scalar, next)
+    for page in pages {
+        for block in page.blocks {
+            for paragraph in block.paragraphs {
+                for line in paragraph.lines {
+                    for word in line.words {
+                        let bytes: [u8] = word.text
+                        // Non-BMP scalars in UTF-8 always start with a 4-byte lead byte >= 0xF0.
+                        let has_astral = for b in bytes {
+                            if b >= 0xf0 {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !has_astral {
+                            continue
+                        }
+                        for c in word.text.chars() {
+                            let scalar: u32 = c
+                            let next = FIRST_ASTRAL_CODE + codes.len().to_u32()
+                            if scalar >= 0x10000 && next <= LAST_ASTRAL_CODE && !codes.contains(scalar) {
+                                codes.insert(scalar, next)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -208,60 +304,103 @@ priv fn astral_code(astral: Map<u32, u32>, c: u32) -> u32 {
 /// `ToUnicode` CMap. The code of a character is its UTF-16 code unit, so each code maps to itself,
 /// apart from those in `astral`.
 priv fn unicode_map(astral: Map<u32, u32>) -> str {
-    let map = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo\n<<\n"
-    map.push("  /Registry (Adobe)\n  /Ordering (UCS)\n  /Supplement 0\n>> def\n")
-    map.push("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
-    map.push("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let out = std.bytes.Bytes.with_capacity(5800 + astral.len() * 24)
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo\n<<\n")
+    out.push_str("  /Registry (Adobe)\n  /Ordering (UCS)\n  /Supplement 0\n>> def\n")
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    out.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
     // A range may only step the last byte of its target.
-    let ranges: Vec<str> = []
+    // Valid high bytes outside 0xD8..=0xDF: 0x00..=0xD7 (216) and 0xE0..=0xFF (32) = 248 ranges.
+    let highs: Vec<u64> = Vec.with_capacity(248)
     for high in 0..256u64 {
         if high < (FIRST_ASTRAL_CODE >> 8u32).to_u64() || high > (LAST_ASTRAL_CODE >> 8u32).to_u64() {
-            let byte = std.text.fmt_hex_u64_upper(high, 2)
-            ranges.push("<${byte}00> <${byte}FF> <${byte}00>\n")
+            highs.push(high)
         }
     }
-    push_map_blocks(mut map, "bfrange", ranges)
-    let singles: Vec<str> = []
-    for c in astral.keys_view() {
-        let single = "<${std.text.fmt_hex_u64_upper(astral_code(astral, c).to_u64(), 4)}> <"
-        push_utf16_hex(mut single, c)
-        single.push(">\n")
-        singles.push(single)
-    }
-    push_map_blocks(mut map, "bfchar", singles)
-    map.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
-    map
-}
-
-/// Writes CMap entries in blocks of at most 100, the most that one block may hold.
-priv fn push_map_blocks(mut map: str, operator: str, entries: [str]) {
     let first: u64 = 0
-    while first < entries.len() {
-        let end = std.num.min(first + 100, entries.len())
-        map.push("${end - first} begin$operator\n")
+    while first < highs.len() {
+        let end = std.num.min(first + 100, highs.len())
+        out.push_u64(end - first)
+        out.push_str(" beginbfrange\n")
         for i in first..end {
-            map.push(entries[i])
+            let h = highs[i]
+            let hi = HEX_UPPER[(h >> 4u64) & 0xfu64]
+            let lo = HEX_UPPER[h & 0xfu64]
+            let line: [u8; 21] = [
+                '<', hi, lo, '0', '0', '>', ' ',
+                '<', hi, lo, 'F', 'F', '>', ' ',
+                '<', hi, lo, '0', '0', '>', '\n',
+            ]
+            out.push_bytes(line)
         }
-        map.push("end$operator\n")
+        out.push_str("endbfrange\n")
         first = end
     }
+    let keys = astral.keys_view()
+    first = 0
+    while first < keys.len() {
+        let end = std.num.min(first + 100, keys.len())
+        out.push_u64(end - first)
+        out.push_str(" beginbfchar\n")
+        for i in first..end {
+            let c = keys[i]
+            out.push_byte('<')
+            push_hex4_upper_bytes(mut out, astral_code(astral, c))
+            out.push_str("> <")
+            push_utf16_hex_bytes(mut out, c)
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        first = end
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Writes a page and its content stream. The image, if any, must follow as the next object.
-priv fn push_page_objects(mut w: PdfWriter, page: Page, astral: Map<u32, u32>, has_image: bool) {
+priv fn push_page_objects(
+    mut w: PdfWriter,
+    mut bidi: BidiScratch,
+    page: Page,
+    astral: Map<u32, u32>,
+    has_image: bool,
+) {
     let contents = w.offsets.len() + 2
-    let body = "<<\n  /Type /Page\n  /Parent $PAGES_OBJECT 0 R\n  /MediaBox [0 0 "
-    std.text.push_f64_ties_even(mut body, to_points(page.width, page), 2)
-    body.push(" ")
-    std.text.push_f64_ties_even(mut body, to_points(page.height, page), 2)
-    body.push("]\n  /Contents $contents 0 R\n  /Resources\n  <<\n")
+    w.begin_object()
+    w.out.push_str("<<\n  /Type /Page\n  /Parent 2 0 R\n  /MediaBox [0 0 ")
+    let box_w = ""
+    std.text.push_f64_ties_even(mut box_w, to_points(page.width, page), 2)
+    w.out.push_str(box_w)
+    w.out.push_byte(' ')
+    let box_h = ""
+    std.text.push_f64_ties_even(mut box_h, to_points(page.height, page), 2)
+    w.out.push_str(box_h)
+    w.out.push_str("]\n  /Contents ")
+    w.out.push_u64(contents)
+    w.out.push_str(" 0 R\n  /Resources\n  <<\n")
     if has_image {
-        body.push("    /XObject << /Im1 ${contents + 1} 0 R >>\n")
+        w.out.push_str("    /XObject << /Im1 ")
+        w.out.push_u64(contents + 1)
+        w.out.push_str(" 0 R >>\n")
     }
-    body.push("    /ProcSet [ /PDF /Text /ImageB /ImageI /ImageC ]\n")
-    body.push("    /Font << /f-0-0 $FONT_OBJECT 0 R >>\n  >>\n>>")
-    w.object(body)
-    w.compressed_stream("", page_content(page, astral, has_image))
+    w.out.push_str("    /ProcSet [ /PDF /Text /ImageB /ImageI /ImageC ]\n")
+    w.out.push_str("    /Font << /f-0-0 3 0 R >>\n  >>\n>>\nendobj\n")
+
+    w.content_buf.clear()
+    fill_page_content(mut w.content_buf, mut bidi, page, astral, has_image)
+    w.compressed.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        w.content_buf.view_of(),
+        TEXT_FLATE_LEVEL,
+        mut w.deflate_scratch,
+        mut w.compressed,
+    )
+    w.begin_object()
+    w.out.push_str("<<\n  /Length ")
+    w.out.push_u64(w.compressed.len())
+    w.out.push_str("\n  /Filter /FlateDecode\n>>\nstream\n")
+    w.out.push_bytes(w.compressed)
+    w.out.push_str("\nendstream\nendobj\n")
 }
 
 /// Writes an 8-bit grayscale image. It is stretched over the page, so its size need not match.
@@ -273,11 +412,26 @@ priv fn push_image_object(mut w: PdfWriter, image: tess.img.GrayImage) fails { E
     if image.pixels.len() != expected {
         fail .ImageEncode(.BufferSizeMismatch { expected, actual: image.pixels.len() })
     }
-    let entries = "  /Type /XObject\n  /Subtype /Image\n  /Width ${image.width}\n  /Height ${image.height}\n"
-    entries.push("  /ColorSpace /DeviceGray\n  /BitsPerComponent 8\n")
-    w.compressed_stream(entries, image.pixels)
+    w.compressed.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        image.pixels,
+        IMAGE_FLATE_LEVEL,
+        mut w.deflate_scratch,
+        mut w.compressed,
+    )
+    w.begin_object()
+    w.out.push_str("<<\n  /Length ")
+    w.out.push_u64(w.compressed.len())
+    w.out.push_str("\n  /Type /XObject\n  /Subtype /Image\n  /Width ")
+    w.out.push_u64(image.width.to_u64())
+    w.out.push_str("\n  /Height ")
+    w.out.push_u64(image.height.to_u64())
+    w.out.push_str("\n  /ColorSpace /DeviceGray\n  /BitsPerComponent 8\n  /Filter /FlateDecode\n>>\nstream\n")
+    w.out.push_bytes(w.compressed)
+    w.out.push_str("\nendstream\nendobj\n")
 }
 
+@inline
 priv fn to_points(pixels: u32, page: Page) -> f64 {
     pixels.to_f64() * POINTS_PER_INCH / page.y_dpi.to_f64()
 }
@@ -291,6 +445,7 @@ priv struct Baseline {
     priv y2: i64
 }
 
+@inline
 priv fn Baseline.length(at: Baseline) -> f64 {
     let dx = (at.x2 - at.x1).to_f64()
     let dy = (at.y2 - at.y1).to_f64()
@@ -313,19 +468,38 @@ priv struct Pen {
     priv d: f64
 }
 
-/// Content stream of a page (`TessPDFRenderer::GetPDFTextObjects`).
+/// Content stream of a page (`TessPDFRenderer::GetPDFTextObjects`), as an owned string.
 priv fn page_content(page: Page, astral: Map<u32, u32>, has_image: bool) -> str {
-    let out = "q "
-    push_operand(mut out, to_points(page.width, page))
-    out.push(" 0 0 ")
-    push_operand(mut out, to_points(page.height, page))
-    out.push(" 0 0 cm")
-    if has_image {
-        out.push(" /Im1 Do")
-    }
-    out.push(" Q\n")
+    let out = std.bytes.Bytes.with_capacity(64 + word_count(page) * 64)
+    let bidi = bidi_scratch_new()
+    fill_page_content(mut out, mut bidi, page, astral, has_image)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
 
+/// Writes the content stream of a page directly into `out`.
+priv fn fill_page_content(
+    mut out: std.bytes.Bytes,
+    mut bidi: BidiScratch,
+    page: Page,
+    astral: Map<u32, u32>,
+    has_image: bool,
+) {
     let words_left = word_count(page)
+    out.reserve(64 + words_left * 64)
+    let dpi = page.y_dpi.to_f64()
+    let page_h_trunc = to_points(page.height, page).trunc()
+    let inv_dpi_pts = POINTS_PER_INCH / dpi
+
+    out.push_str("q ")
+    push_rounded_thousandths_bytes(mut out, to_points(page.width, page))
+    out.push_str(" 0 0 ")
+    push_rounded_thousandths_bytes(mut out, to_points(page.height, page))
+    out.push_str(" 0 0 cm")
+    if has_image {
+        out.push_str(" /Im1 Do")
+    }
+    out.push_str(" Q\n")
+
     let pen = Pen {
         is_placed: false
         direction: .LeftToRight
@@ -337,12 +511,14 @@ priv fn page_content(page: Page, astral: Map<u32, u32>, has_image: bool) -> str 
         c: 0.0f64
         d: 1.0f64
     }
-    for i in 0..page.blocks.len() {
+    let has_astral = !astral.is_empty()
+    let nblocks = page.blocks.len()
+    for i in 0..nblocks {
         if !page.blocks[i].kind.is_text() || !block_has_words(page.blocks[i]) {
             continue
         }
         // Text rendering mode 3 is invisible.
-        out.push("BT\n3 Tr")
+        out.push_str("BT\n3 Tr")
         pen.is_placed = false
         pen.font_size = 0
         for paragraph in page.blocks[i].paragraphs {
@@ -351,27 +527,39 @@ priv fn page_content(page: Page, astral: Map<u32, u32>, has_image: bool) -> str 
                     continue
                 }
                 let baseline = flattened(line_baseline(line), page.y_dpi)
-                let flow = line_flow(line, paragraph.is_ltr)
+                let dx_line = (baseline.x2 - baseline.x1).to_f64()
+                let dy_line = (baseline.y2 - baseline.y1).to_f64()
+                let line_sq = dx_line * dx_line + dy_line * dy_line
+                let simple_ltr = is_simple_ltr_line(line, paragraph.is_ltr)
+                if !simple_ltr {
+                    fill_line_flow(mut bidi, line, paragraph.is_ltr)
+                }
+                let plain_flow = WordFlow { starts_run: false, is_ltr: true, suffix: .None }
                 for k in 0..line.words.len() {
                     let word = line.words[k]
                     let span = word_baseline(line, word)
-                    place_word(mut out, mut pen, page, writing_direction(line, word, pen.direction), span, baseline)
+                    let wdir = if simple_ltr && line.direction != .Vertical && word.direction != .Vertical && pen.direction == .LeftToRight {
+                        TextDirection.LeftToRight
+                    } else if !simple_ltr {
+                        writing_direction_from_strong(line, word, bidi.directions[k], pen.direction)
+                    } else {
+                        writing_direction(line, word, pen.direction)
+                    }
+                    place_word(mut out, mut pen, page_h_trunc, inv_dpi_pts, wdir, span, baseline, dx_line, dy_line, line_sq)
                     select_font(mut out, mut pen, word.font_size)
                     words_left -= 1
-                    let has_next = words_left > 0 || i + 1 < page.blocks.len()
-                    let text = ""
-                    push_marked_text(mut text, word.text, flow.words[k])
-                    let width = span.length() * POINTS_PER_INCH / page.y_dpi.to_f64()
+                    let has_next = words_left > 0 || i + 1 < nblocks
+                    let width = span.length() * inv_dpi_pts
                     if width > 0.0f64 && !word.text.is_empty() {
-                        push_glyphs(mut out, text, astral, width, pen.font_size, has_next)
+                        let wf = if simple_ltr { plain_flow } else { bidi.words[k] }
+                        push_glyphs(mut out, word.text, wf, astral, has_astral, width, pen.font_size, has_next)
                     }
                 }
-                out.push(" \n")
+                out.push_str(" \n")
             }
         }
-        out.push("ET\n")
+        out.push_str("ET\n")
     }
-    out
 }
 
 priv fn word_count(page: Page) -> u64 {
@@ -390,76 +578,144 @@ priv fn word_count(page: Page) -> u64 {
 
 /// Moves the pen to where reading of the word that spans `span` starts, projected onto `line_at`.
 priv fn place_word(
-    mut out: str,
+    mut out: std.bytes.Bytes,
     mut pen: Pen,
-    page: Page,
+    page_h_trunc: f64,
+    inv_dpi_pts: f64,
     direction: TextDirection,
     span: Baseline,
     line_at: Baseline,
+    dx_line: f64,
+    dy_line: f64,
+    line_sq: f64,
 ) {
     let is_mirrored = direction == .RightToLeft
-    let (px, py) = if is_mirrored { projected(span.x2, span.y2, line_at) } else { projected(span.x1, span.y1, line_at) }
-    let dpi = page.y_dpi.to_f64()
-    let x = px * POINTS_PER_INCH / dpi
+    let sx = if is_mirrored { span.x2 } else { span.x1 }
+    let sy = if is_mirrored { span.y2 } else { span.y1 }
+    let (px, py) = if line_sq == 0.0f64 {
+        (line_at.x1.to_f64(), line_at.y1.to_f64())
+    } else {
+        let t = ((sx - line_at.x2).to_f64() * dx_line + (sy - line_at.y2).to_f64() * dy_line) / line_sq
+        (line_at.x2.to_f64() + t * dx_line, line_at.y2.to_f64() + t * dy_line)
+    }
+    let x = px * inv_dpi_pts
     // Tesseract drops the fraction of the page height here, which lowers all text by under a point.
-    let y = to_points(page.height, page).trunc() - py * POINTS_PER_INCH / dpi
+    let y = page_h_trunc - py * inv_dpi_pts
     if !pen.is_placed || direction != pen.direction {
-        let angle = std.f64.atan2((line_at.y1 - line_at.y2).to_f64(), (line_at.x2 - line_at.x1).to_f64())
+        let angle = std.f64.atan2(-dy_line, dx_line)
         let (sin, cos) = std.f64.sin_cos(angle)
         // Right-to-left text is mirrored so that glyphs advance leftwards.
         pen.a = if is_mirrored { -cos } else { cos }
         pen.b = if is_mirrored { -sin } else { sin }
         pen.c = -sin
         pen.d = cos
-        for operand in [pen.a, pen.b, pen.c, pen.d, x, y] {
-            out.push(" ")
-            push_operand(mut out, operand)
-        }
-        out.push(" Tm ")
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, pen.a)
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, pen.b)
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, pen.c)
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, pen.d)
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, x)
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, y)
+        out.push_str(" Tm ")
         pen.is_placed = true
         pen.direction = direction
     } else {
         let dx = x - pen.x
         let dy = y - pen.y
-        out.push(" ")
-        push_operand(mut out, dx * pen.a + dy * pen.b)
-        out.push(" ")
-        push_operand(mut out, dx * pen.c + dy * pen.d)
-        out.push(" Td ")
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, dx * pen.a + dy * pen.b)
+        out.push_byte(' ')
+        push_rounded_thousandths_bytes(mut out, dx * pen.c + dy * pen.d)
+        out.push_str(" Td ")
     }
     pen.x = x
     pen.y = y
 }
 
-priv fn select_font(mut out: str, mut pen: Pen, word_font_size: i32) {
+@inline
+priv fn select_font(mut out: std.bytes.Bytes, mut pen: Pen, word_font_size: i32) {
     let font_size = if word_font_size > 0 { word_font_size } else { DEFAULT_FONT_SIZE }
     if font_size != pen.font_size {
-        out.push("/f-0-0 $font_size Tf ")
+        out.push_str("/f-0-0 ")
+        out.push_i64(font_size.to_i64())
+        out.push_str(" Tf ")
         pen.font_size = font_size
     }
 }
 
-/// Shows `text`, stretched to `width` points, and a space if another word follows.
+/// Shows `word_text` (with any directional marks from `flow`), stretched to `width` points, and a
+/// space if another word follows.
 priv fn push_glyphs(
-    mut out: str,
-    text: str,
+    mut out: std.bytes.Bytes,
+    word_text: str,
+    flow: WordFlow,
     astral: Map<u32, u32>,
+    has_astral: bool,
     width: f64,
     font_size: i32,
     has_next: bool,
 ) {
-    let natural = font_size.to_f64() * std.text.char_count(text).to_f64()
-    push_general(mut out, CHAR_WIDTH.to_f64() * round_to_thousandths(100.0f64 * width / natural))
-    out.push(" Tz [ <")
-    for c in text.chars() {
-        let scalar: u32 = c
-        let code = if scalar < 0x10000 { scalar } else { astral_code(astral, scalar) }
-        std.text.push_hex_u64_upper(mut out, code.to_u64(), 4)
+    let bytes: [u8] = word_text
+    let is_ascii = for b in bytes {
+        if b >= 0x80 {
+            break false
+        }
+    } else {
+        true
     }
-    out.push(if has_next { "0020> ] TJ" } else { "> ] TJ" })
+    let mark_chars: u64 = (if flow.starts_run { 1u64 } else { 0u64 })
+        + (if flow.suffix is .None { 0u64 } else { 1u64 })
+    let text_chars = if is_ascii { bytes.len() } else { std.text.char_count(word_text) }
+    let natural = font_size.to_f64() * (text_chars + mark_chars).to_f64()
+    let ratio = 100.0f64 * width / natural
+    let scaled = (ratio * 1000.0f64).round()
+    if scaled >= 0.0f64 && scaled < 50_000_000.0f64 {
+        push_milli_bytes(mut out, scaled.to_i64() * CHAR_WIDTH.to_i64())
+    } else {
+        push_general_bytes(mut out, CHAR_WIDTH.to_f64() * round_to_thousandths(ratio))
+    }
+    out.push_str(" Tz [ <")
+    if flow.starts_run {
+        out.push_str(if flow.is_ltr { "200E" } else { "200F" })
+    }
+    if is_ascii {
+        for b in bytes {
+            let digits: [u8; 4] = [
+                '0',
+                '0',
+                HEX_UPPER[(b >> 4u8).to_u64()],
+                HEX_UPPER[(b & 0xfu8).to_u64()],
+            ]
+            out.push_bytes(digits)
+        }
+    } else {
+        for c in word_text.chars() {
+            let scalar: u32 = c
+            let code = if scalar < 0x10000 {
+                scalar
+            } else if has_astral {
+                astral_code(astral, scalar)
+            } else {
+                REPLACEMENT_CHARACTER
+            }
+            push_hex4_upper_bytes(mut out, code)
+        }
+    }
+    match flow.suffix {
+        .None => ()
+        .Lrm => out.push_str("200E")
+        .Rlm => out.push_str("200F")
+    }
+    out.push_str(if has_next { "0020> ] TJ" } else { "> ] TJ" })
 }
 
 /// Direction for the text matrix. Words without a direction of their own keep the previous one.
+@inline
 priv fn writing_direction(line: Line, word: Word, previous: TextDirection) -> TextDirection {
     if line.direction == .Vertical || word.direction == .Vertical {
         return .Vertical
@@ -471,15 +727,35 @@ priv fn writing_direction(line: Line, word: Word, previous: TextDirection) -> Te
     }
 }
 
+@inline
+priv fn writing_direction_from_strong(
+    line: Line,
+    word: Word,
+    dir: Strong,
+    previous: TextDirection,
+) -> TextDirection {
+    if line.direction == .Vertical || word.direction == .Vertical {
+        return .Vertical
+    }
+    match dir {
+        .LeftToRight => .LeftToRight
+        .RightToLeft => .RightToLeft
+        .Neutral | .Mixed => previous
+    }
+}
+
+@inline
 priv fn line_baseline(line: Line) -> Baseline {
     baseline_between(line, line.box)
 }
 
+@inline
 priv fn word_baseline(line: Line, word: Word) -> Baseline {
     baseline_between(line, word.box)
 }
 
 /// The part of the line's baseline that spans `box`.
+@inline
 priv fn baseline_between(line: Line, box: BBox) -> Baseline {
     if line.direction == .Vertical {
         let x = line.box.left.to_i64() - line.baseline_intercept.to_i64()
@@ -494,6 +770,7 @@ priv fn baseline_between(line: Line, box: BBox) -> Baseline {
 }
 
 /// Baseline height at column `x`, rounded to the nearest pixel.
+@inline
 priv fn baseline_y(line: Line, x: i32) -> i64 {
     let start = line.box.bottom.to_i64() + line.baseline_intercept.to_i64()
     let run = (x.to_i64() - line.box.left.to_i64()).to_f64()
@@ -513,40 +790,30 @@ priv fn flattened(at: Baseline, dpi: u32) -> Baseline {
     at
 }
 
-/// Projects a point onto the line through `at`, so that words never wander off their baseline.
-priv fn projected(x: i64, y: i64, at: Baseline) -> (f64, f64) {
-    let dx = (at.x2 - at.x1).to_f64()
-    let dy = (at.y2 - at.y1).to_f64()
-    let squared = dx * dx + dy * dy
-    if squared == 0.0f64 {
-        return (at.x1.to_f64(), at.y1.to_f64())
-    }
-    let t = ((x - at.x2).to_f64() * dx + (y - at.y2).to_f64() * dy) / squared
-    (at.x2.to_f64() + t * dx, at.y2.to_f64() + t * dy)
-}
-
-/// Appends a number rounded to three decimals, never as a negative zero.
+/// Appends a number rounded to three decimals, never as a negative zero (used in unit tests).
 priv fn push_operand(mut out: str, x: f64) {
-    let rounded = round_to_thousandths(x)
-    push_general(mut out, if rounded == 0.0f64 { 0.0f64 } else { rounded })
+    let b = std.bytes.Bytes.with_capacity(24)
+    push_rounded_thousandths_bytes(mut b, x)
+    out.push(std.bytes.Bytes.into_str_lossy(move b))
 }
 
 /// Appends a PDF text string: UTF-16BE with a byte order mark, in hexadecimal.
-priv fn push_text_string(mut out: str, text: str) {
-    out.push("<FEFF")
+priv fn push_text_string_bytes(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("<FEFF")
     for c in text.chars() {
-        push_utf16_hex(mut out, c)
+        push_utf16_hex_bytes(mut out, c)
     }
-    out.push(">")
+    out.push_byte('>')
 }
 
 /// Appends the UTF-16BE code units of character `c` as uppercase hexadecimal.
-priv fn push_utf16_hex(mut out: str, c: u32) {
+@inline
+priv fn push_utf16_hex_bytes(mut out: std.bytes.Bytes, c: u32) {
     if c < 0x10000 {
-        std.text.push_hex_u64_upper(mut out, c.to_u64(), 4)
+        push_hex4_upper_bytes(mut out, c)
     } else {
-        let offset = (c - 0x10000).to_u64()
-        std.text.push_hex_u64_upper(mut out, 0xd800 + (offset >> 10u64), 4)
-        std.text.push_hex_u64_upper(mut out, 0xdc00 + (offset & 0x3ff), 4)
+        let offset = c - 0x10000
+        push_hex4_upper_bytes(mut out, 0xd800u32 + (offset >> 10u32))
+        push_hex4_upper_bytes(mut out, 0xdc00u32 + (offset & 0x3ffu32))
     }
 }

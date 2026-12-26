@@ -1,7 +1,7 @@
 namespace tess.render
 
 /// Stands in for a space inside a symbol, which would break the box format (`kTesseractReject`).
-priv const REJECT: str = "~"
+priv const REJECT_BYTE: u8 = '~'
 
 /// How far right of a line its end-of-line box extends.
 priv const LINE_END_PADDING: i64 = 5
@@ -11,31 +11,39 @@ priv const LINE_END_PADDING: i64 = 5
 ///
 /// A word without symbols is written as one box.
 pub fn render_box(pages: [Page]) -> str {
-    let out = ""
+    let stats = doc_stats(pages)
+    let items = std.num.max(stats.symbols, stats.words)
+    let out = std.text.Builder.with_capacity(items * 26 + stats.text_bytes)
+    let bidi = bidi_scratch_new()
     each_text_line(pages) { page, paragraph, line =>
-        push_line_boxes(mut out, page, line, paragraph.is_ltr)
+        push_line_boxes(mut out, mut bidi, page, line, paragraph.is_ltr)
     }
-    out
+    out.finish()
 }
 
 /// Renders `pages` as one `WordStr` box per line, followed by the line's text and an end-of-line tab
 /// box, matching `TessWordStrBoxRenderer`. Text is in left-to-right page order.
 pub fn render_wordstr_box(pages: [Page]) -> str {
-    let out = ""
+    let stats = doc_stats(pages)
+    let out = std.text.Builder.with_capacity(stats.lines * 64 + stats.words + stats.text_bytes)
+    let bidi = bidi_scratch_new()
     each_text_line(pages) { page, paragraph, line =>
-        push_line_wordstr(mut out, page, line, paragraph.is_ltr)
+        push_line_wordstr(mut out, mut bidi, page, line, paragraph.is_ltr)
     }
-    out
+    out.finish()
 }
 
 /// Renders `pages` as LSTM training boxes, matching `TessLSTMBoxRenderer`: every symbol, word space,
 /// and end-of-line tab carries the box of its whole line.
 pub fn render_lstm_box(pages: [Page]) -> str {
-    let out = ""
+    let stats = doc_stats(pages)
+    let items = std.num.max(stats.symbols, stats.words) + stats.words + stats.lines
+    let out = std.text.Builder.with_capacity(items * 26 + stats.text_bytes)
+    let bidi = bidi_scratch_new()
     each_text_line(pages) { page, paragraph, line =>
-        push_line_lstm(mut out, page, line, paragraph.is_ltr)
+        push_line_lstm(mut out, mut bidi, page, line, paragraph.is_ltr)
     }
-    out
+    out.finish()
 }
 
 /// Visits every line that holds words, in reading order. Pictures and rule lines count as one blank
@@ -58,78 +66,235 @@ priv fn each_text_line(pages: [Page], visit: (Page, Paragraph, Line) -> ()) {
     }
 }
 
-priv fn push_line_boxes(mut out: str, page: Page, line: Line, paragraph_is_ltr: bool) {
-    let flow = line_flow(line, paragraph_is_ltr)
-    for w in flow.visual {
+priv fn push_line_boxes(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    page: Page,
+    line: Line,
+    paragraph_is_ltr: bool,
+) {
+    let height = page.height.to_i64()
+    let pindex = page_index(page).to_u64()
+    if is_simple_ltr_line(line, paragraph_is_ltr) {
+        for word in line.words {
+            if word.symbols.is_empty() {
+                push_symbol_box(mut out, height, pindex, word.text, word.box)
+            } else {
+                for sym in word.symbols {
+                    push_symbol_box(mut out, height, pindex, sym.text, sym.box)
+                }
+            }
+        }
+        return
+    }
+    fill_line_flow(mut bidi, line, paragraph_is_ltr)
+    let n = bidi.visual.len()
+    for idx in 0..n {
+        let w = bidi.visual[idx]
         let word = line.words[w]
         if word.symbols.is_empty() {
-            push_symbol_box(mut out, page, word.text, word.box)
-        }
-        for s in visual_symbols(word.symbols, flow.words[w].is_ltr) {
-            push_symbol_box(mut out, page, word.symbols[s].text, word.symbols[s].box)
+            push_symbol_box(mut out, height, pindex, word.text, word.box)
+        } else if bidi.words[w].is_ltr {
+            for sym in word.symbols {
+                push_symbol_box(mut out, height, pindex, sym.text, sym.box)
+            }
+        } else {
+            fill_visual_symbols(mut bidi, word.symbols, false)
+            for s in bidi.sym_order {
+                push_symbol_box(mut out, height, pindex, word.symbols[s].text, word.symbols[s].box)
+            }
         }
     }
 }
 
-priv fn push_symbol_box(mut out: str, page: Page, text: str, box: BBox) {
+priv fn push_symbol_box(
+    mut out: std.text.Builder,
+    page_height: i64,
+    pindex: u64,
+    text: str,
+    box: BBox,
+) {
     if text.is_empty() {
         return
     }
-    out.push(text.replace(" ", REJECT))
-    push_flipped(mut out, page, box.left.to_i64(), box.right.to_i64(), box)
-    out.push("\n")
+    push_symbol_text_without_spaces(mut out, text)
+    push_flipped_raw(mut out, page_height, pindex, box.left.to_i64(), box.right.to_i64(), box)
+    out.push_byte('\n')
 }
 
-priv fn push_line_wordstr(mut out: str, page: Page, line: Line, paragraph_is_ltr: bool) {
+/// Appends `text`, replacing any ASCII space byte with `~` without allocating a temporary copy.
+priv fn push_symbol_text_without_spaces(mut out: std.text.Builder, text: str) {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let first_space = std.bytes.find_byte(bytes, 0, len, ' ')
+    if first_space == len {
+        out.push_str(text)
+        return
+    }
+    let start: u64 = 0
+    let i = first_space
+    while i < len {
+        if start < i {
+            out.push_str(text[start..i])
+        }
+        out.push_byte(REJECT_BYTE)
+        start = i + 1
+        i = std.bytes.find_byte(bytes, start, len, ' ')
+    }
+    if start < len {
+        out.push_str(text[start..len])
+    }
+}
+
+priv fn push_line_wordstr(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    page: Page,
+    line: Line,
+    paragraph_is_ltr: bool,
+) {
+    let height = page.height.to_i64()
+    let pindex = page_index(page).to_u64()
     let right = line.box.right.to_i64()
-    out.push("WordStr")
-    push_flipped(mut out, page, line.box.left.to_i64(), right, line.box)
-    out.push(" #")
-    let flow = line_flow(line, paragraph_is_ltr)
-    for w in flow.visual {
-        let word = line.words[w]
-        if word.symbols.is_empty() {
-            out.push(word.text)
+    out.push_str("WordStr")
+    push_flipped_raw(mut out, height, pindex, line.box.left.to_i64(), right, line.box)
+    out.push_str(" #")
+    if is_simple_ltr_line(line, paragraph_is_ltr) {
+        for word in line.words {
+            if word.symbols.is_empty() {
+                out.push_str(word.text)
+            } else {
+                for sym in word.symbols {
+                    out.push_str(sym.text)
+                }
+            }
+            out.push_byte(' ')
         }
-        for s in visual_symbols(word.symbols, flow.words[w].is_ltr) {
-            out.push(word.symbols[s].text)
+    } else {
+        fill_line_flow(mut bidi, line, paragraph_is_ltr)
+        let n = bidi.visual.len()
+        for idx in 0..n {
+            let w = bidi.visual[idx]
+            let word = line.words[w]
+            if word.symbols.is_empty() {
+                out.push_str(word.text)
+            } else if bidi.words[w].is_ltr {
+                for sym in word.symbols {
+                    out.push_str(sym.text)
+                }
+            } else {
+                fill_visual_symbols(mut bidi, word.symbols, false)
+                for s in bidi.sym_order {
+                    out.push_str(word.symbols[s].text)
+                }
+            }
+            out.push_byte(' ')
         }
-        out.push(" ")
     }
-    out.push("\n\t")
-    push_flipped(mut out, page, right + 1, right + LINE_END_PADDING, line.box)
-    out.push("\n")
+    out.push_str("\n\t")
+    push_flipped_raw(mut out, height, pindex, right + 1, right + LINE_END_PADDING, line.box)
+    out.push_byte('\n')
 }
 
-priv fn push_line_lstm(mut out: str, page: Page, line: Line, paragraph_is_ltr: bool) {
-    let flow = line_flow(line, paragraph_is_ltr)
-    for i in 0..flow.visual.len() {
-        if i > 0 {
-            push_lstm_row(mut out, page, " ", line.box)
-        }
-        let word = line.words[flow.visual[i]]
-        if word.symbols.is_empty() {
-            push_lstm_row(mut out, page, word.text, line.box)
-        }
-        for s in visual_symbols(word.symbols, flow.words[flow.visual[i]].is_ltr) {
-            push_lstm_row(mut out, page, word.symbols[s].text, line.box)
-        }
-    }
-    push_lstm_row(mut out, page, "\t", line.box)
-}
+priv fn push_line_lstm(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    page: Page,
+    line: Line,
+    paragraph_is_ltr: bool,
+) {
+    // Every symbol, space, and end-of-line tab on this line shares the exact same box suffix.
+    // Using a short `str` stays inline (<= 23B for typical coordinates) and skips UTF-8 re-checking.
+    let suffix = ""
+    std.text.push_byte(mut suffix, ' ')
+    std.text.push_i64(mut suffix, line.box.left.to_i64())
+    std.text.push_byte(mut suffix, ' ')
+    std.text.push_i64(mut suffix, page.height.to_i64() - line.box.bottom.to_i64())
+    std.text.push_byte(mut suffix, ' ')
+    std.text.push_i64(mut suffix, line.box.right.to_i64() + LINE_END_PADDING)
+    std.text.push_byte(mut suffix, ' ')
+    std.text.push_i64(mut suffix, page.height.to_i64() - line.box.top.to_i64())
+    std.text.push_byte(mut suffix, ' ')
+    std.text.push_u64(mut suffix, page_index(page).to_u64())
+    std.text.push_byte(mut suffix, '\n')
 
-priv fn push_lstm_row(mut out: str, page: Page, text: str, line_box: BBox) {
-    if text.is_empty() {
-        return
+    if is_simple_ltr_line(line, paragraph_is_ltr) {
+        for i in 0..line.words.len() {
+            if i > 0 {
+                out.push_byte(' ')
+                out.push_str(suffix)
+            }
+            let word = line.words[i]
+            if word.symbols.is_empty() {
+                if !word.text.is_empty() {
+                    out.push_str(word.text)
+                    out.push_str(suffix)
+                }
+            } else {
+                for sym in word.symbols {
+                    if !sym.text.is_empty() {
+                        out.push_str(sym.text)
+                        out.push_str(suffix)
+                    }
+                }
+            }
+        }
+    } else {
+        fill_line_flow(mut bidi, line, paragraph_is_ltr)
+        let n = bidi.visual.len()
+        for i in 0..n {
+            if i > 0 {
+                out.push_byte(' ')
+                out.push_str(suffix)
+            }
+            let w = bidi.visual[i]
+            let word = line.words[w]
+            if word.symbols.is_empty() {
+                if !word.text.is_empty() {
+                    out.push_str(word.text)
+                    out.push_str(suffix)
+                }
+            } else if bidi.words[w].is_ltr {
+                for sym in word.symbols {
+                    if !sym.text.is_empty() {
+                        out.push_str(sym.text)
+                        out.push_str(suffix)
+                    }
+                }
+            } else {
+                fill_visual_symbols(mut bidi, word.symbols, false)
+                for s in bidi.sym_order {
+                    if !word.symbols[s].text.is_empty() {
+                        out.push_str(word.symbols[s].text)
+                        out.push_str(suffix)
+                    }
+                }
+            }
+        }
     }
-    out.push(text)
-    push_flipped(mut out, page, line_box.left.to_i64(), line_box.right.to_i64() + LINE_END_PADDING, line_box)
-    out.push("\n")
+    out.push_byte('\t')
+    out.push_str(suffix)
 }
 
 /// Appends ` left bottom right top page` with the vertical extent of `box` measured from the bottom
 /// of the page.
-priv fn push_flipped(mut out: str, page: Page, left: i64, right: i64, box: BBox) {
-    let height = page.height.to_i64()
-    out.push(" $left ${height - box.bottom.to_i64()} $right ${height - box.top.to_i64()} ${page_index(page)}")
+@inline
+priv fn push_flipped_raw(
+    mut out: std.text.Builder,
+    page_height: i64,
+    pindex: u64,
+    left: i64,
+    right: i64,
+    box: BBox,
+) {
+    out.push_byte(' ')
+    out.push_i64(left)
+    out.push_byte(' ')
+    out.push_i64(page_height - box.bottom.to_i64())
+    out.push_byte(' ')
+    out.push_i64(right)
+    out.push_byte(' ')
+    out.push_i64(page_height - box.top.to_i64())
+    out.push_byte(' ')
+    out.push_u64(pindex)
 }

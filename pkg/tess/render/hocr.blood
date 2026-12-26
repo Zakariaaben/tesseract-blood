@@ -15,156 +15,223 @@ priv struct HocrIds {
 /// Right-to-left paragraphs carry `dir='rtl'`, as do right-to-left lines inside left-to-right
 /// paragraphs. Words carry `dir` only where it differs from their surroundings.
 pub fn render_hocr(pages: [Page], options: Options) -> str {
-    let out = ""
-    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    out.push("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"\n")
-    out.push("    \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n")
-    out.push("<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\" lang=\"en\">\n <head>\n  <title>")
+    let stats = doc_stats(pages)
+    let est = 512
+        + pages.len() * 160
+        + stats.blocks * 96
+        + stats.paragraphs * 110
+        + stats.lines * 192
+        + stats.words * (if options.hocr_font_info { 148 } else { 116 })
+        + (if options.hocr_char_boxes { stats.symbols * 96 } else { 0 })
+        + stats.text_bytes
+    let out = std.text.Builder.with_capacity(est)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"\n")
+    out.push_str("    \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n")
+    out.push_str("<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"en\" lang=\"en\">\n <head>\n  <title>")
     push_escaped(mut out, options.title)
-    out.push("</title>\n")
-    out.push("  <meta http-equiv=\"Content-Type\" content=\"text/html;charset=utf-8\"/>\n")
-    out.push("  <meta name='ocr-system' content='")
+    out.push_str("</title>\n")
+    out.push_str("  <meta http-equiv=\"Content-Type\" content=\"text/html;charset=utf-8\"/>\n")
+    out.push_str("  <meta name='ocr-system' content='")
     push_escaped(mut out, options.creator)
-    out.push("' />\n")
-    out.push("  <meta name='ocr-capabilities' content='ocr_page ocr_carea ocr_par ocr_line ocrx_word ocrp_dir ocrp_lang ocrp_wconf")
+    out.push_str("' />\n")
+    out.push_str("  <meta name='ocr-capabilities' content='ocr_page ocr_carea ocr_par ocr_line ocrx_word ocrp_dir ocrp_lang ocrp_wconf")
     if options.hocr_font_info {
-        out.push(" ocrp_font ocrp_fsize")
+        out.push_str(" ocrp_font ocrp_fsize")
     }
-    out.push("'/>\n </head>\n <body>\n")
+    out.push_str("'/>\n </head>\n <body>\n")
+    let bidi = bidi_scratch_new()
     for page in pages {
-        push_page_hocr(mut out, page, options)
+        push_page_hocr(mut out, mut bidi, page, options)
     }
-    out.push(" </body>\n</html>\n")
-    out
+    out.push_str(" </body>\n</html>\n")
+    out.finish()
 }
 
-priv fn push_page_hocr(mut out: str, page: Page, options: Options) {
+priv fn push_page_hocr(mut out: std.text.Builder, mut bidi: BidiScratch, page: Page, options: Options) {
     let index = page_index(page)
     let ids = HocrIds { page: index + 1 }
-    out.push("  <div class='ocr_page' id='page_${ids.page}' title='image \"")
+    out.push_str("  <div class='ocr_page' id='page_")
+    out.push_u64(ids.page.to_u64())
+    out.push_str("' title='image \"")
     push_escaped(mut out, if page.image_name.is_empty() { "unknown" } else { page.image_name })
-    out.push("\"; bbox 0 0 ${page.width} ${page.height}; ppageno $index; scan_res ${page.y_dpi} ${page.y_dpi}'>\n")
+    out.push_str("\"; bbox 0 0 ")
+    out.push_u64(page.width.to_u64())
+    out.push_byte(' ')
+    out.push_u64(page.height.to_u64())
+    out.push_str("; ppageno ")
+    out.push_u64(index.to_u64())
+    out.push_str("; scan_res ")
+    out.push_u64(page.y_dpi.to_u64())
+    out.push_byte(' ')
+    out.push_u64(page.y_dpi.to_u64())
+    out.push_str("'>\n")
     for block in page.blocks {
         match block.kind {
             .Image => push_picture_hocr(mut out, "ocr_photo", mut ids, block)
             .HorizontalLine | .VerticalLine => push_picture_hocr(mut out, "ocr_separator", mut ids, block)
-            .Text | .Table | .Equation => push_block_hocr(mut out, page, block, options, mut ids)
+            .Text | .Table | .Equation => push_block_hocr(mut out, mut bidi, page, block, options, mut ids)
         }
     }
-    out.push("  </div>\n")
+    out.push_str("  </div>\n")
 }
 
 /// Picture or rule line. Tesseract reports the box of its first placeholder line, not of the block.
-priv fn push_picture_hocr(mut out: str, class: str, mut ids: HocrIds, block: Block) {
-    out.push("   <div class='$class' id='block_${ids.page}_${ids.block}' title=\"")
+priv fn push_picture_hocr(mut out: std.text.Builder, class: str, mut ids: HocrIds, block: Block) {
+    out.push_str("   <div class='")
+    out.push_str(class)
+    out.push_str("' id='block_")
+    out.push_u64(ids.page.to_u64())
+    out.push_byte('_')
+    out.push_u64(ids.block.to_u64())
+    out.push_str("' title=\"")
     let has_line = !block.paragraphs.is_empty() && !block.paragraphs[0].lines.is_empty()
     push_bbox(mut out, if has_line { block.paragraphs[0].lines[0].box } else { block.box })
-    out.push("\"></div>\n")
+    out.push_str("\"></div>\n")
     ids.block += 1
 }
 
-priv fn push_block_hocr(mut out: str, page: Page, block: Block, options: Options, mut ids: HocrIds) {
+priv fn push_block_hocr(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    page: Page,
+    block: Block,
+    options: Options,
+    mut ids: HocrIds,
+) {
     if !block_has_words(block) {
         return
     }
-    out.push("   <div class='ocr_carea' id='block_${ids.page}_${ids.block}' title=\"")
+    out.push_str("   <div class='ocr_carea' id='block_")
+    out.push_u64(ids.page.to_u64())
+    out.push_byte('_')
+    out.push_u64(ids.block.to_u64())
+    out.push_str("' title=\"")
     push_bbox(mut out, block.box)
-    out.push("\">")
+    out.push_str("\">")
     for paragraph in block.paragraphs {
         if !paragraph_has_words(paragraph) {
             continue
         }
-        out.push("\n    <p class='ocr_par'")
+        out.push_str("\n    <p class='ocr_par'")
         if !paragraph.is_ltr {
-            out.push(" dir='rtl'")
+            out.push_str(" dir='rtl'")
         }
-        out.push(" id='par_${ids.page}_${ids.paragraph}'")
+        out.push_str(" id='par_")
+        out.push_u64(ids.page.to_u64())
+        out.push_byte('_')
+        out.push_u64(ids.paragraph.to_u64())
+        out.push_byte('\'')
         if !page.lang.is_empty() {
-            out.push(" lang='")
+            out.push_str(" lang='")
             push_escaped(mut out, page.lang)
-            out.push("'")
+            out.push_byte('\'')
         }
-        out.push(" title=\"")
+        out.push_str(" title=\"")
         push_bbox(mut out, paragraph.box)
-        out.push("\">")
+        out.push_str("\">")
         for line in paragraph.lines {
-            push_line_hocr(mut out, line, paragraph.is_ltr, options, mut ids)
+            push_line_hocr(mut out, mut bidi, line, paragraph.is_ltr, options, mut ids)
         }
-        out.push("\n    </p>\n")
+        out.push_str("\n    </p>\n")
         ids.paragraph += 1
     }
-    out.push("   </div>\n")
+    out.push_str("   </div>\n")
     ids.block += 1
 }
 
-priv fn push_line_hocr(mut out: str, line: Line, paragraph_is_ltr: bool, options: Options, mut ids: HocrIds) {
+priv fn push_line_hocr(
+    mut out: std.text.Builder,
+    mut bidi: BidiScratch,
+    line: Line,
+    paragraph_is_ltr: bool,
+    options: Options,
+    mut ids: HocrIds,
+) {
     if line.words.is_empty() {
         return
     }
-    out.push("\n     <span class='ocr_line'")
+    out.push_str("\n     <span class='ocr_line'")
     let opposes_paragraph = paragraph_is_ltr && line.direction == .RightToLeft
     if opposes_paragraph {
-        out.push(" dir='rtl'")
+        out.push_str(" dir='rtl'")
     }
-    out.push(" id='line_${ids.page}_${ids.line}' title=\"")
+    out.push_str(" id='line_")
+    out.push_u64(ids.page.to_u64())
+    out.push_byte('_')
+    out.push_u64(ids.line.to_u64())
+    out.push_str("' title=\"")
     push_bbox(mut out, line.box)
     // The baseline of a vertical line has no slope to report.
     if line.direction != .Vertical && line.box.width() > 0 {
-        out.push("; baseline ")
-        let slope = round_to_thousandths(line.baseline_slope.to_f64())
-        // Never as a negative zero.
-        push_general(mut out, if slope == 0.0f64 { 0.0f64 } else { slope })
-        out.push(" ${line.baseline_intercept}")
+        out.push_str("; baseline ")
+        push_rounded_thousandths_builder(mut out, line.baseline_slope.to_f64())
+        out.push_byte(' ')
+        out.push_i64(line.baseline_intercept.to_i64())
     }
-    out.push("; x_size ")
-    push_general(mut out, line.x_size.to_f64())
-    out.push("; x_descenders ")
-    push_general(mut out, line.descenders.to_f64())
-    out.push("; x_ascenders ")
-    push_general(mut out, line.ascenders.to_f64())
-    out.push("\">")
-    let flow = line_flow(line, paragraph_is_ltr)
+    out.push_str("; x_size ")
+    push_general_builder(mut out, line.x_size.to_f64())
+    out.push_str("; x_descenders ")
+    push_general_builder(mut out, line.descenders.to_f64())
+    out.push_str("; x_ascenders ")
+    push_general_builder(mut out, line.ascenders.to_f64())
+    out.push_str("\">")
     let context: Strong = if paragraph_is_ltr && !opposes_paragraph { .LeftToRight } else { .RightToLeft }
-    for i in 0..line.words.len() {
-        push_word_hocr(mut out, line.words[i], flow.words[i], context, options, mut ids)
+    if is_simple_ltr_line(line, paragraph_is_ltr) {
+        let plain_flow = WordFlow { starts_run: false, is_ltr: true, suffix: .None }
+        for word in line.words {
+            let dir = if context == .LeftToRight { Strong.LeftToRight } else { strong_direction(word) }
+            push_word_hocr(mut out, word, plain_flow, dir, context, options, mut ids)
+        }
+    } else {
+        fill_line_flow(mut bidi, line, paragraph_is_ltr)
+        for i in 0..line.words.len() {
+            push_word_hocr(mut out, line.words[i], bidi.words[i], bidi.directions[i], context, options, mut ids)
+        }
     }
-    out.push("\n     </span>")
+    out.push_str("\n     </span>")
     ids.line += 1
 }
 
 priv fn push_word_hocr(
-    mut out: str,
+    mut out: std.text.Builder,
     word: Word,
     flow: WordFlow,
+    direction: Strong,
     context: Strong,
     options: Options,
     mut ids: HocrIds,
 ) {
-    out.push("\n      <span class='ocrx_word' id='word_${ids.page}_${ids.word}' title='")
+    out.push_str("\n      <span class='ocrx_word' id='word_")
+    out.push_u64(ids.page.to_u64())
+    out.push_byte('_')
+    out.push_u64(ids.word.to_u64())
+    out.push_str("' title='")
     push_bbox(mut out, word.box)
-    out.push("; x_wconf ${whole_percent(word.confidence)}")
+    out.push_str("; x_wconf ")
+    out.push_i64(whole_percent(word.confidence).to_i64())
     if options.hocr_font_info {
         if !word.font_name.is_empty() {
-            out.push("; x_font ")
+            out.push_str("; x_font ")
             push_escaped(mut out, word.font_name)
         }
-        out.push("; x_fsize ${word.font_size}")
+        out.push_str("; x_fsize ")
+        out.push_i64(word.font_size.to_i64())
     }
-    out.push("'")
-    let direction = strong_direction(word)
+    out.push_byte('\'')
     if direction != context {
         match direction {
-            .LeftToRight => out.push(" dir='ltr'")
-            .RightToLeft => out.push(" dir='rtl'")
+            .LeftToRight => out.push_str(" dir='ltr'")
+            .RightToLeft => out.push_str(" dir='rtl'")
             .Neutral | .Mixed => ()
         }
     }
-    out.push(">")
+    out.push_byte('>')
     if word.is_bold {
-        out.push("<strong>")
+        out.push_str("<strong>")
     }
     if word.is_italic {
-        out.push("<em>")
+        out.push_str("<em>")
     }
     let choice_ids = ChoiceIds { page: ids.page, word: ids.word }
     let has_boxes = options.hocr_char_boxes && !word.symbols.is_empty()
@@ -176,20 +243,22 @@ priv fn push_word_hocr(
         push_suffix_mark(mut out, flow)
     }
     if word.is_italic {
-        out.push("</em>")
+        out.push_str("</em>")
     }
     if word.is_bold {
-        out.push("</strong>")
+        out.push_str("</strong>")
     }
     if !has_boxes {
         for symbol in word.symbols {
-            push_choices_hocr(mut out, symbol.choices, "       ", mut choice_ids)
+            if !symbol.choices.is_empty() {
+                push_choices_hocr(mut out, symbol.choices, "       ", mut choice_ids)
+            }
         }
     }
     if options.hocr_char_boxes || choice_ids.group > 1 {
-        out.push("\n      ")
+        out.push_str("\n      ")
     }
-    out.push("</span>")
+    out.push_str("</span>")
     ids.word += 1
 }
 
@@ -203,45 +272,85 @@ priv struct ChoiceIds {
 }
 
 /// The possible readings of a symbol, if there are any, as nested `ocrx_cinfo` elements.
-priv fn push_choices_hocr(mut out: str, choices: [Choice], indent: str, mut ids: ChoiceIds) {
+priv fn push_choices_hocr(mut out: std.text.Builder, choices: [Choice], indent: str, mut ids: ChoiceIds) {
     if choices.is_empty() {
         return
     }
-    out.push("\n$indent<span class='ocrx_cinfo' id='lstm_choices_${ids.page}_${ids.word}_${ids.group}'>")
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_str("<span class='ocrx_cinfo' id='lstm_choices_")
+    out.push_u64(ids.page.to_u64())
+    out.push_byte('_')
+    out.push_u64(ids.word.to_u64())
+    out.push_byte('_')
+    out.push_u64(ids.group.to_u64())
+    out.push_str("'>")
     for choice in choices {
-        out.push("\n$indent <span class='ocrx_cinfo' id='choice_${ids.page}_${ids.word}_${ids.choice}' title='x_confs ")
-        push_general(mut out, choice.confidence.to_f64())
-        out.push("'>")
+        out.push_byte('\n')
+        out.push_str(indent)
+        out.push_str(" <span class='ocrx_cinfo' id='choice_")
+        out.push_u64(ids.page.to_u64())
+        out.push_byte('_')
+        out.push_u64(ids.word.to_u64())
+        out.push_byte('_')
+        out.push_u64(ids.choice.to_u64())
+        out.push_str("' title='x_confs ")
+        push_general_builder(mut out, choice.confidence.to_f64())
+        out.push_str("'>")
         push_escaped(mut out, choice.text)
-        out.push("</span>")
+        out.push_str("</span>")
         ids.choice += 1
     }
-    out.push("</span>")
+    out.push_str("</span>")
     ids.group += 1
 }
 
 /// One `ocrx_cinfo` box per symbol, with the word's directional marks inside the outer ones.
-priv fn push_symbols_hocr(mut out: str, symbols: [Symbol], flow: WordFlow, mut choice_ids: ChoiceIds) {
-    for i in 0..symbols.len() {
+priv fn push_symbols_hocr(
+    mut out: std.text.Builder,
+    symbols: [Symbol],
+    flow: WordFlow,
+    mut choice_ids: ChoiceIds,
+) {
+    let n = symbols.len()
+    for i in 0..n {
         if symbols[i].text.is_empty() {
             continue
         }
         let box = symbols[i].box
-        out.push("\n       <span class='ocrx_cinfo' title='x_bboxes ${box.left} ${box.top} ${box.right} ${box.bottom}; x_conf ")
-        push_general(mut out, symbols[i].confidence.to_f64())
-        out.push("'>")
+        out.push_str("\n       <span class='ocrx_cinfo' title='x_bboxes ")
+        out.push_i64(box.left.to_i64())
+        out.push_byte(' ')
+        out.push_i64(box.top.to_i64())
+        out.push_byte(' ')
+        out.push_i64(box.right.to_i64())
+        out.push_byte(' ')
+        out.push_i64(box.bottom.to_i64())
+        out.push_str("; x_conf ")
+        push_general_builder(mut out, symbols[i].confidence.to_f64())
+        out.push_str("'>")
         if i == 0 {
             push_prefix_mark(mut out, flow)
         }
         push_escaped(mut out, symbols[i].text)
-        if i + 1 == symbols.len() {
+        if i + 1 == n {
             push_suffix_mark(mut out, flow)
         }
-        out.push("</span>")
-        push_choices_hocr(mut out, symbols[i].choices, "        ", mut choice_ids)
+        out.push_str("</span>")
+        if !symbols[i].choices.is_empty() {
+            push_choices_hocr(mut out, symbols[i].choices, "        ", mut choice_ids)
+        }
     }
 }
 
-priv fn push_bbox(mut out: str, box: BBox) {
-    out.push("bbox ${box.left} ${box.top} ${box.right} ${box.bottom}")
+@inline
+priv fn push_bbox(mut out: std.text.Builder, box: BBox) {
+    out.push_str("bbox ")
+    out.push_i64(box.left.to_i64())
+    out.push_byte(' ')
+    out.push_i64(box.top.to_i64())
+    out.push_byte(' ')
+    out.push_i64(box.right.to_i64())
+    out.push_byte(' ')
+    out.push_i64(box.bottom.to_i64())
 }
