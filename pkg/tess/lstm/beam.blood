@@ -26,7 +26,7 @@ priv const BEAM_COUNT: u64 = 60
 /// Entries in `Lattice.bounds` for each timestep.
 priv const BOUNDS_PER_STEP: u64 = 61
 
-/// Entry of `Lattice.dawg_arena` that holds the dictionary state at the start of a word.
+/// Number of the dictionary state at the start of a word in `Lattice.dawgs`.
 priv const INITIAL_DAWGS: u32 = 0
 
 /// What may follow a node.
@@ -168,6 +168,7 @@ pub fn BeamSearch.decode(
     search.lattice.clear(context)
     for t in 0..outputs.width() {
         compute_top_n(mut search.top, outputs.f_row(t), context.null_char, [])
+        search.top.prepare(context, outputs.f_row(t))
         search.lattice.decode_step(context, search.top, outputs.f_row(t))
     }
 }
@@ -223,6 +224,7 @@ priv fn BeamSearch.decode_secondary_beams(
             current += 1
         }
         compute_top_n(mut search.top, outputs.f_row(t), context.null_char, excluded[current])
+        search.top.prepare(context, outputs.f_row(t))
         search.secondary.decode_step(context, search.top, outputs.f_row(t))
     }
 }
@@ -369,10 +371,113 @@ priv struct TopCodes {
     priv best: Option<u32>
     priv second: Option<u32>
     priv heap: MinHeap<RankedCode>
+    /// By code, for all but `AlsoRan`: `BeamContext.certainty_of` its probability, and of that
+    /// added to the null's.
+    priv certainties: Vec<f32>
+    priv certainties_with_null: Vec<f32>
+    /// Codes in `Top2` and in `TopN` that are a whole character.
+    priv single_top2: Vec<i32>
+    priv single_top_n: Vec<i32>
+    /// Codes in `Top2` and in `TopN` that begin a character of several codes.
+    priv first_top2: Vec<i32>
+    priv first_top_n: Vec<i32>
 }
 
 priv fn new_top_codes() -> TopCodes {
-    TopCodes { states: [], best: .None, second: .None, heap: heap_new() }
+    TopCodes {
+        states: []
+        best: .None
+        second: .None
+        heap: heap_new()
+        certainties: []
+        certainties_with_null: []
+        single_top2: []
+        single_top_n: []
+        first_top2: []
+        first_top_n: []
+    }
+}
+
+/// Works out once what every path needs in this timestep. Call it after `compute_top_n`.
+priv fn TopCodes.prepare(mut top: TopCodes, context: BeamContext, outputs: [f32]) {
+    if top.certainties.len() != outputs.len() {
+        top.certainties = Vec.filled(outputs.len(), 0.0)
+        top.certainties_with_null = Vec.filled(outputs.len(), 0.0)
+    }
+    let null_probability = outputs[context.null_char.to_u64()]
+    for code in 0..outputs.len() {
+        if !(top.states[code] is .AlsoRan) {
+            top.certainties[code] = context.certainty_of(outputs[code])
+            top.certainties_with_null[code] = context.certainty_of(outputs[code] + null_probability)
+        }
+    }
+    let start = tess.data.RecodedKey.empty()
+    split_by_rank(context.recoder.final_codes(start), top.states, mut top.single_top2, mut top.single_top_n)
+    split_by_rank(context.recoder.next_codes(start), top.states, mut top.first_top2, mut top.first_top_n)
+}
+
+/// Picks the codes that rank in `Top2` and in `TopN`, keeping their order.
+priv fn split_by_rank(
+    codes: Option<view Vec<i32>>,
+    states: [TopNState],
+    mut top2: Vec<i32>,
+    mut top_n: Vec<i32>,
+) {
+    top2.clear()
+    top_n.clear()
+    let .Some(found) = codes else {
+        return
+    }
+    for code in found {
+        match states[code.to_u64()] {
+            .Top2 => top2.push(code)
+            .TopN => top_n.push(code)
+            .AlsoRan => ()
+        }
+    }
+}
+
+/// Codes that complete a character after `prefix`. Those that do not rank in `tier` may be left out.
+priv fn TopCodes.final_codes(
+    top: TopCodes,
+    context: BeamContext,
+    tier: TopNState,
+    prefix: tess.data.RecodedKey,
+) -> [i32] {
+    if prefix.is_empty() && tier is .Top2 {
+        top.single_top2.view_of()
+    } else if prefix.is_empty() && tier is .TopN {
+        top.single_top_n.view_of()
+    } else if context.recoder.final_codes(prefix) is .Some(codes) {
+        codes.view_of()
+    } else {
+        top.single_top2.view_of()[0..0]
+    }
+}
+
+/// Codes that go on after `prefix` without completing a character. Those that do not rank in `tier`
+/// may be left out.
+priv fn TopCodes.next_codes(
+    top: TopCodes,
+    context: BeamContext,
+    tier: TopNState,
+    prefix: tess.data.RecodedKey,
+) -> [i32] {
+    if prefix.is_empty() && tier is .Top2 {
+        top.first_top2.view_of()
+    } else if prefix.is_empty() && tier is .TopN {
+        top.first_top_n.view_of()
+    } else if context.recoder.next_codes(prefix) is .Some(codes) {
+        codes.view_of()
+    } else {
+        top.single_top2.view_of()[0..0]
+    }
+}
+
+/// `BeamContext.certainty_of` the probability of `code`.
+priv fn TopCodes.certainty_of(top: TopCodes, context: BeamContext, outputs: [f32], code: u32) -> f32 {
+    let at = code.to_u64()
+    if top.states[at] is .AlsoRan { context.certainty_of(outputs[at]) } else { top.certainties[at] }
 }
 
 /// Ranks `outputs`, passing over the `excluded` codes (`ComputeTopN` and `ComputeSecTopN`). The
@@ -384,11 +489,13 @@ priv fn compute_top_n(
     excluded: [u32],
 ) {
     let width = BEAM_WIDTHS[0]
-    top.states.clear()
+    if top.states.len() != outputs.len() {
+        top.states = Vec.filled(outputs.len(), .AlsoRan)
+    }
     top.best = .None
     top.second = .None
     for i in 0..outputs.len() {
-        top.states.push(.AlsoRan)
+        top.states[i] = .AlsoRan
         let code = i.to_u32()
         if heap_accepts(top.heap, width, outputs[i]) && !(excluded.any { barred => barred == code }) {
             heap_push(mut top.heap, width, RankedCode { code, probability: outputs[i] })
@@ -458,7 +565,7 @@ priv struct Lattice {
     /// For each timestep, where each beam starts in `nodes`, then where the last one ends.
     priv bounds: Vec<u32>
     /// Dictionary states, shared by the nodes that refer to them.
-    priv dawg_arena: Vec<Vec<tess.dict.DawgPosition>>
+    priv dawgs: DawgStates
     /// Beams of the timestep being decoded.
     priv heaps: Vec<MinHeap<BeamNode>>
     /// Best node of this timestep from which a dictionary word may start, by continuation. Only
@@ -472,7 +579,7 @@ priv fn new_lattice() -> Lattice {
     Lattice {
         nodes: []
         bounds: []
-        dawg_arena: []
+        dawgs: DawgStates { positions: [], ends: [] }
         heaps: [heap_new() for _ in 0..BEAM_COUNT]
         initial: [.None; 3]
         reached: []
@@ -482,10 +589,34 @@ priv fn new_lattice() -> Lattice {
 priv fn Lattice.clear(mut lattice: Lattice, context: BeamContext) {
     lattice.nodes.clear()
     lattice.bounds.clear()
-    lattice.dawg_arena.clear()
+    lattice.dawgs.positions.clear()
+    lattice.dawgs.ends.clear()
     if context.use_dict {
-        lattice.dawg_arena.push(context.dict.init_active_dawgs(false))
+        let _ = lattice.dawgs.add(context.dict.init_active_dawgs(false))
     }
+}
+
+/// Dictionary states in one array, so that a new one needs no allocation.
+priv struct DawgStates {
+    priv positions: Vec<tess.dict.DawgPosition>
+    /// Where each state ends in `positions`. It starts where the one before ends.
+    priv ends: Vec<u64>
+}
+
+/// Adds a state and returns its number.
+priv fn DawgStates.add(mut states: DawgStates, state: [tess.dict.DawgPosition]) -> u32 {
+    let number = states.ends.len().to_u32()
+    for position in state {
+        states.positions.push(position)
+    }
+    states.ends.push(states.positions.len())
+    number
+}
+
+priv fn DawgStates.at(states: DawgStates, number: u32) -> [tess.dict.DawgPosition] {
+    let index = number.to_u64()
+    let start = if index == 0 { 0u64 } else { states.ends[index - 1] }
+    states.positions.view_of()[start..states.ends[index]]
 }
 
 /// Range in `nodes` of beam `index` at timestep `t`.
@@ -603,7 +734,6 @@ priv fn Lattice.continue_context(
     let .Some(prefix) = lattice.open_codes(context, prev, key.length) else {
         return
     }
-    let null_probability = outputs[context.null_char.to_u64()]
     let before: Option<BeamNode> = match prev {
         .Some(at) => .Some(lattice.nodes[at.to_u64()])
         .None => .None
@@ -614,9 +744,8 @@ priv fn Lattice.continue_context(
         repeated = .Some(node.code)
         let is_null = node.code == context.null_char
         if top.states[node.code.to_u64()] == tier {
-            let probability = outputs[node.code.to_u64()]
             if !(key.continuation is .NoDup) {
-                let certainty = context.certainty_of(probability)
+                let certainty = top.certainty_of(context, outputs, node.code)
                 let next = lattice.follow(context, prev, node.code, node.unichar_id, certainty, true)
                 lattice.push_dup_or_no_dawg_if_better(
                     context,
@@ -625,7 +754,7 @@ priv fn Lattice.continue_context(
                 )
             }
             if key.continuation is .Anything && tier is .Top2 && !is_null {
-                let certainty = context.certainty_of(probability + null_probability)
+                let certainty = top.certainties_with_null[node.code.to_u64()]
                 let next = lattice.follow(context, prev, node.code, node.unichar_id, certainty, true)
                 lattice.push_dup_or_no_dawg_if_better(
                     context,
@@ -639,7 +768,7 @@ priv fn Lattice.continue_context(
         }
         if !is_null && key.length > 0 && top.states[context.null_char.to_u64()] == tier {
             // Nulls may fall between the codes of one character.
-            let certainty = context.certainty_of(null_probability)
+            let certainty = top.certainty_of(context, outputs, context.null_char)
             let next = lattice.follow(context, prev, context.null_char, .None, certainty, false)
             lattice.push_dup_or_no_dawg_if_better(
                 context,
@@ -648,65 +777,61 @@ priv fn Lattice.continue_context(
             )
         }
     }
-    if context.recoder.final_codes(prefix) is .Some(codes) {
-        for raw_code in codes {
-            let code = raw_code.to_u32()
-            if top.states[code.to_u64()] != tier || repeated == .Some(code) {
-                continue
-            }
-            let is_null = code == context.null_char
-            let certainty = context.certainty_of(outputs[code.to_u64()])
-            if certainty < MIN_CERTAINTY && !is_null {
-                continue
-            }
-            let unichar_id: Option<u32> = .None
-            if !(is_null && key.length == 0) {
-                if prefix.with_pushed(raw_code) is .Some(full) {
-                    unichar_id = context.recoder.decode(full)
-                }
-            }
-            if !context.is_enabled(unichar_id) {
-                continue
-            }
-            let use_dawgs = key.use_dawgs
-            let next = NewUnichar { code, unichar_id, certainty, use_dawgs, continuation: .Anything }
-            lattice.continue_unichar(context, prev, next)
-            if tier is .Top2 && !is_null {
-                let sum = shared_probability(context, top, outputs, before, key, code)
-                let shared = NewUnichar {
-                    certainty: context.certainty_of(sum)
-                    continuation: .OnlyDup
-                    ..next
-                }
-                lattice.continue_unichar(context, prev, shared)
+    for raw_code in top.final_codes(context, tier, prefix) {
+        let code = raw_code.to_u32()
+        if top.states[code.to_u64()] != tier || repeated == .Some(code) {
+            continue
+        }
+        let is_null = code == context.null_char
+        let certainty = top.certainty_of(context, outputs, code)
+        if certainty < MIN_CERTAINTY && !is_null {
+            continue
+        }
+        let unichar_id: Option<u32> = .None
+        if !(is_null && key.length == 0) {
+            if prefix.with_pushed(raw_code) is .Some(full) {
+                unichar_id = context.recoder.decode(full)
             }
         }
+        if !context.is_enabled(unichar_id) {
+            continue
+        }
+        let use_dawgs = key.use_dawgs
+        let next = NewUnichar { code, unichar_id, certainty, use_dawgs, continuation: .Anything }
+        lattice.continue_unichar(context, prev, next)
+        if tier is .Top2 && !is_null {
+            let shared = NewUnichar {
+                certainty: shared_certainty(context, top, outputs, before, key, code)
+                continuation: .OnlyDup
+                ..next
+            }
+            lattice.continue_unichar(context, prev, shared)
+        }
     }
-    if context.recoder.next_codes(prefix) is .Some(codes) {
-        for raw_code in codes {
-            let code = raw_code.to_u32()
-            if top.states[code.to_u64()] != tier || repeated == .Some(code) {
-                continue
-            }
-            let longer = BeamKey { continuation: .Anything, length: key.length + 1, ..key }
-            let certainty = context.certainty_of(outputs[code.to_u64()])
-            let next = lattice.follow(context, prev, code, .None, certainty, false)
-            lattice.push_dup_or_no_dawg_if_better(context, longer, next)
-            if tier is .Top2 && code != context.null_char {
-                let sum = shared_probability(context, top, outputs, before, key, code)
-                let shared = lattice.follow(context, prev, code, .None, context.certainty_of(sum), false)
-                lattice.push_dup_or_no_dawg_if_better(
-                    context,
-                    BeamKey { continuation: .OnlyDup, ..longer },
-                    shared,
-                )
-            }
+    for raw_code in top.next_codes(context, tier, prefix) {
+        let code = raw_code.to_u32()
+        if top.states[code.to_u64()] != tier || repeated == .Some(code) {
+            continue
+        }
+        let longer = BeamKey { continuation: .Anything, length: key.length + 1, ..key }
+        let certainty = top.certainty_of(context, outputs, code)
+        let next = lattice.follow(context, prev, code, .None, certainty, false)
+        lattice.push_dup_or_no_dawg_if_better(context, longer, next)
+        if tier is .Top2 && code != context.null_char {
+            let certainty = shared_certainty(context, top, outputs, before, key, code)
+            let shared = lattice.follow(context, prev, code, .None, certainty, false)
+            lattice.push_dup_or_no_dawg_if_better(
+                context,
+                BeamKey { continuation: .OnlyDup, ..longer },
+                shared,
+            )
         }
     }
 }
 
-/// Probability of `code` or null, or of the code before it if those two are the most likely.
-priv fn shared_probability(
+/// Certainty of `code` or null, or of the code before it if those two are the most likely. `code`
+/// must be in `Top2`.
+priv fn shared_certainty(
     context: BeamContext,
     top: TopCodes,
     outputs: [f32],
@@ -714,12 +839,12 @@ priv fn shared_probability(
     key: BeamKey,
     code: u32,
 ) -> f32 {
-    let sum = outputs[code.to_u64()] + outputs[context.null_char.to_u64()]
     if before is .Some(node) && key.continuation is .Anything && node.code != context.null_char
         && are_top_two(top, node.code, code) {
-        sum += outputs[node.code.to_u64()]
+        let sum = outputs[code.to_u64()] + outputs[context.null_char.to_u64()]
+        return context.certainty_of(sum + outputs[node.code.to_u64()])
     }
-    sum
+    top.certainties_with_null[code.to_u64()]
 }
 
 /// A character to add to a path.
@@ -816,7 +941,7 @@ priv fn Lattice.continue_dawg(
         is_word_start = word.start_of_dawg
     }
     let verdict = context.dict.def_letter_is_okay(
-        lattice.dawg_arena[dawgs_idx.to_u64()],
+        lattice.dawgs.at(dawgs_idx),
         .NoPerm,
         unichar_id,
         false,
@@ -832,8 +957,7 @@ priv fn Lattice.continue_dawg(
         ..base
     }
     if lattice.accepts(inside, base.score) {
-        let slot = lattice.dawg_arena.len().to_u32()
-        lattice.dawg_arena.push(std.mem.take(mut lattice.reached))
+        let slot = lattice.dawgs.add(lattice.reached)
         lattice.push_heap_if_better(inside, BeamNode { dawgs_idx: .Some(slot), ..word })
     }
     if verdict.valid_end && !context.dict.is_spaced_language() {

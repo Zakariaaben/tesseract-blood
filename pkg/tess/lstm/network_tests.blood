@@ -582,3 +582,132 @@ test "Recognizer loads real eng.traineddata and runs forward with layer dumps" {
         }
     }
 }
+
+/// Fills a tensor with noise in either mode.
+priv fn noise_io(is_int: bool, height: i32, width: i32, depth: u64, mut rand: TessRand) -> NetworkIo {
+    let map = StrideMap.new()
+    map.set_stride([(height, width)])
+    let io = NetworkIo.new()
+    io.resize_to_map(is_int, map, depth)
+    for t in 0..io.width() {
+        io.randomize(t, 0, depth, mut rand)
+    }
+    io
+}
+
+priv fn assert_same_activations(actual: NetworkIo, expected: NetworkIo) {
+    assert actual.int_mode() == expected.int_mode() && actual.width() == expected.width()
+        && actual.num_features() == expected.num_features() && actual.stride_map() == expected.stride_map()
+    for t in 0..actual.width() {
+        if actual.int_mode() {
+            assert actual.i_row(t) == expected.i_row(t)
+        } else {
+            assert actual.f_row(t) == expected.f_row(t)
+        }
+    }
+}
+
+test "Convolve gives the same activations and noise as checking every neighbour of every position" {
+    let source = TessRand.from_seed(5)
+    let sizes: [(i32, i32); 7] = [(1, 1), (1, 9), (2, 7), (3, 3), (5, 3), (6, 11), (9, 2)]
+    let halves: [(i32, i32); 5] = [(1, 1), (2, 1), (0, 2), (3, 0), (4, 4)]
+    for (height, width) in sizes {
+        for (half_x, half_y) in halves {
+            for features in 1i32..=2 {
+                for is_int in [false, true] {
+                    let input = noise_io(is_int, height, width, features.to_u64(), mut source)
+                    let outputs = features * (2 * half_x + 1) * (2 * half_y + 1)
+                    let rand = TessRand.from_seed(77)
+                    let actual = NetworkIo.new()
+                    forward_convolve(input, features, outputs, half_x, half_y, mut rand, mut actual)
+
+                    let slow_rand = TessRand.from_seed(77)
+                    let expected = NetworkIo.new()
+                    expected.resize_like(input, outputs.to_u64())
+                    let map = clone_stride_map(input.stride_map())
+                    let kernel = ConvolveKernel { features: features.to_u64(), half_x, half_y }
+                    for y in 0..height {
+                        for x in 0..width {
+                            convolve_at_edge(kernel, map, map.index_at(0, y, 0), x, input, mut slow_rand, mut expected)
+                        }
+                    }
+                    assert_same_activations(actual, expected)
+                    assert rand == slow_rand
+                }
+            }
+        }
+    }
+}
+
+/// Random weights with `rows` outputs for `inputs` inputs.
+priv fn noise_weights(is_int: bool, rows: u64, inputs: u64, mut rand: TessRand) -> WeightMatrix fails { Error } {
+    let count = rows * (inputs + 1)
+    if is_int {
+        let weights = [rand.signed_rand(127.0).to_i32().to_i8() for _ in 0..count]
+        let scales = [0.0004f32 for _ in 0..rows]
+        return WeightMatrix.from_i8(rows, inputs + 1, weights, move scales)?
+    }
+    WeightMatrix.from_f32(rows, inputs + 1, [rand.signed_rand(0.7).to_f32() for _ in 0..count])?
+}
+
+priv fn noise_lstm(
+    is_int: bool,
+    kind: NetworkType,
+    inputs: u64,
+    cells: u64,
+    is_2d: bool,
+    mut rand: TessRand,
+) -> Layer fails { Error } {
+    let gates: Vec<WeightMatrix> = []
+    let source = inputs + cells * (if is_2d { 2 } else { 1 })
+    for _ in 0u64..(if is_2d { 5 } else { 4 }) {
+        gates.push(noise_weights(is_int, cells, source, mut rand)?)
+    }
+    Layer.lstm("Lstm", kind, inputs.to_i32(), cells.to_i32(), move gates, .None)?
+}
+
+test "a network gives the same outputs for a line whatever lines came before it" {
+    let lut = LutTables.new()
+    for is_int in [false, true] {
+        // Shaped like the published models, plus a 2D layer: convolution, pooling, a summary of
+        // each column, layers in both directions, and a softmax.
+        let weights = TessRand.from_seed(3)
+        let nodes: Vec<Layer> = [
+            Layer.convolve("Conv", 1, 1, 1)?,
+            Layer.fully_connected("Tanh", .Tanh, noise_weights(is_int, 16, 9, mut weights)?)?,
+            Layer.maxpool("Pool", 16, 3, 3)?,
+            noise_lstm(is_int, .Lstm, 16, 5, true, mut weights)?,
+            noise_lstm(is_int, .LstmSummary, 5, 20, false, mut weights)?,
+            Layer.reversed("Columns", .XYTranspose, 4, 5, 20)?,
+            noise_lstm(is_int, .Lstm, 20, 33, false, mut weights)?,
+            Layer.reversed("Backwards", .XReversed, 6, 20, 33)?,
+            Layer.fully_connected("Softmax", .Softmax, noise_weights(is_int, 11, 33, mut weights)?)?,
+            Layer.series("Top", [0, 1, 2, 3, 5, 7, 8], 1, 11)?,
+        ]
+        let net = Network.from_nodes(move nodes, 9)?
+        let source = TessRand.from_seed(8)
+        let line = noise_io(false, 12, 40, 1, mut source)
+        let long_line = noise_io(false, 12, 95, 1, mut source)
+        let short_line = noise_io(false, 12, 3, 1, mut source)
+
+        let rand = TessRand.from_seed(21)
+        let first = NetworkIo.new()
+        net.forward(line, lut, mut rand, mut first)?
+        assert first.width() == 13 && first.num_features() == 11 && !first.int_mode()
+        let sum: f32 = 0.0
+        for probability in first.f_row(12) {
+            sum += probability
+        }
+        assert_net_f32_near(sum, 1.0, 1e-5)
+        // The outputs depend on the line, so that equal ones mean something.
+        assert first.f_row(0) != first.f_row(12)
+
+        let output = NetworkIo.new()
+        net.forward(long_line, lut, mut rand, mut output)?
+        net.forward(short_line, lut, mut rand, mut output)?
+        assert output.width() == 1
+        rand = TessRand.from_seed(21)
+        net.forward(line, lut, mut rand, mut output)?
+        assert_same_activations(output, first)
+    }
+}

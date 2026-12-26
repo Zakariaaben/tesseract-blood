@@ -5,6 +5,7 @@ pub const MIN_CERTAINTY: f32 = -20.0f32
 
 /// Activation tensor passed between LSTM network layers (`tesseract::NetworkIO`),
 /// stored as flat row-major `[width * num_features]` buffers in either `f32` or `i8` mode.
+/// Buffers may be longer than that, as they are kept when a tensor shrinks.
 pub struct NetworkIo {
     priv f_data: Vec<f32>
     priv i_data: Vec<i8>
@@ -84,7 +85,24 @@ pub fn NetworkIo.i_row_mut(mut io: NetworkIo, t: u64) -> [i8] {
     io.i_data.slice_mut(start, start + io.num_features)
 }
 
+/// Makes `io` a copy of `src`, reusing its buffers.
+pub fn NetworkIo.copy_from(mut io: NetworkIo, src: NetworkIo) {
+    io.stride_map = src.stride_map.clone()
+    io.int_mode = src.int_mode
+    io.width = src.width
+    io.num_features = src.num_features
+    let total = src.width * src.num_features
+    if src.int_mode {
+        ensure_len(mut io.i_data, total, 0)
+        let _ = std.slice.copy_from(mut io.i_data[0..total], src.i_data.view_of()[0..total])
+    } else {
+        ensure_len(mut io.f_data, total, 0.0)
+        let _ = std.slice.copy_from(mut io.f_data[0..total], src.f_data.view_of()[0..total])
+    }
+}
+
 /// Resizes `io` to match `map` and `num_features`, zeroing any invalid batch-padding elements.
+/// Other elements keep whatever was in the buffer.
 pub fn NetworkIo.resize_to_map(mut io: NetworkIo, int_mode: bool, map: StrideMap, num_features: u64) {
     io.stride_map = map.clone()
     io.int_mode = int_mode
@@ -93,9 +111,9 @@ pub fn NetworkIo.resize_to_map(mut io: NetworkIo, int_mode: bool, map: StrideMap
     io.num_features = num_features
     let total = io.width * num_features
     if int_mode {
-        resize_i8_vec(mut io.i_data, total)
+        ensure_len(mut io.i_data, total, 0)
     } else {
-        resize_f32_vec(mut io.f_data, total)
+        ensure_len(mut io.f_data, total, 0.0)
     }
     io.zero_invalid_elements()
 }
@@ -118,9 +136,9 @@ pub fn NetworkIo.resize_2d(mut io: NetworkIo, int_mode: bool, width: u64, num_fe
     io.num_features = num_features
     let total = width * num_features
     if int_mode {
-        resize_i8_vec(mut io.i_data, total)
+        ensure_len(mut io.i_data, total, 0)
     } else {
-        resize_f32_vec(mut io.f_data, total)
+        ensure_len(mut io.f_data, total, 0.0)
     }
 }
 
@@ -382,19 +400,22 @@ pub fn NetworkIo.randomize(mut io: NetworkIo, t: u64, offset: u64, num_features:
 
 /// Reads timestep `t` into `out` as floats in `[-1, 1]`, dequantizing by `1 / 127` in `int_mode`.
 pub fn NetworkIo.read_timestep(io: NetworkIo, t: u64, mut out: [f32]) {
-    let base = t * io.num_features
     if io.int_mode {
-        for i in 0..io.num_features {
-            out[i] = io.i_data[base + i].to_f32() / 127.0f32
-        }
+        dequantize(io.i_row(t), mut out[0..io.num_features])
     } else {
-        for i in 0..io.num_features {
-            out[i] = io.f_data[base + i]
-        }
+        let _ = std.slice.copy_from(mut out[0..io.num_features], io.f_row(t))
     }
 }
 
-/// Writes `src` into timestep `t`, quantizing to `[-127, 127]` when in `int_mode`.
+/// Converts `i8` activations to floats, matching `NetworkIO::ReadTimeStep`.
+priv fn dequantize(src: [i8], mut dst: [f32]) {
+    for i in 0..dst.len() {
+        dst[i] = src[i].to_f32() / 127.0f32
+    }
+}
+
+/// Writes `src` into timestep `t`, quantizing to `[-127, 127]` when in `int_mode`. `src` may go on
+/// with the timesteps after it.
 pub fn NetworkIo.write_timestep(mut io: NetworkIo, t: u64, src: [f32]) {
     io.write_timestep_part(t, 0, src)
 }
@@ -402,14 +423,11 @@ pub fn NetworkIo.write_timestep(mut io: NetworkIo, t: u64, src: [f32]) {
 /// Writes `src` into timestep `t` starting at feature `offset`.
 pub fn NetworkIo.write_timestep_part(mut io: NetworkIo, t: u64, offset: u64, src: [f32]) {
     let base = t * io.num_features + offset
-    let n = src.len()
+    let end = base + src.len()
     if io.int_mode {
-        let dst = io.i_data.slice_mut(base, base + n)
-        float_to_i8_vec(src, mut dst)
+        float_to_i8_vec(src, mut io.i_data[base..end])
     } else {
-        for i in 0..n {
-            io.f_data[base + i] = src[i]
-        }
+        let _ = std.slice.copy_from(mut io.f_data[base..end], src)
     }
 }
 
@@ -428,24 +446,57 @@ pub fn NetworkIo.copy_timestep_general(
     src_t: u64,
     src_offset: u64,
 ) {
-    let dst_base = dest_t * io.num_features + dest_offset
-    let src_base = src_t * src.num_features + src_offset
-    if io.int_mode && src.int_mode {
-        for i in 0..count {
-            io.i_data[dst_base + i] = src.i_data[src_base + i]
+    let to = dest_t * io.num_features + dest_offset
+    let from = src_t * src.num_features + src_offset
+    match (io.int_mode, src.int_mode) {
+        (true, true) => {
+            let _ = std.slice.copy_from(mut io.i_data[to..to + count], src.i_data.view_of()[from..from + count])
         }
-    } else if !io.int_mode && !src.int_mode {
-        for i in 0..count {
-            io.f_data[dst_base + i] = src.f_data[src_base + i]
+        (false, false) => {
+            let _ = std.slice.copy_from(mut io.f_data[to..to + count], src.f_data.view_of()[from..from + count])
         }
-    } else if io.int_mode {
-        let src_slice = src.f_data.view_of()[src_base..src_base + count]
-        let dst_slice = io.i_data.slice_mut(dst_base, dst_base + count)
-        float_to_i8_vec(src_slice, mut dst_slice)
+        (true, false) => {
+            float_to_i8_vec(src.f_data.view_of()[from..from + count], mut io.i_data[to..to + count])
+        }
+        (false, true) => {
+            dequantize(src.i_data.view_of()[from..from + count], mut io.f_data[to..to + count])
+        }
+    }
+}
+
+/// Copies all features of `count` timesteps from `src[src_t..]` into `io[dest_t..]`, starting at
+/// feature `dest_offset`. Both must be in the same mode.
+priv fn copy_columns(
+    mut io: NetworkIo,
+    dest_t: u64,
+    dest_offset: u64,
+    count: u64,
+    src: NetworkIo,
+    src_t: u64,
+)
+    requires count > 0 && io.int_mode == src.int_mode {
+    let width = src.num_features
+    let stride = io.num_features
+    let to = dest_t * stride + dest_offset
+    let end = to + (count - 1) * stride + width
+    let from = src_t * width
+    if io.int_mode {
+        copy_strided(mut io.i_data[to..end], stride, src.i_data.view_of()[from..from + count * width], width)
     } else {
-        for i in 0..count {
-            io.f_data[dst_base + i] = src.i_data[src_base + i].to_f32() / 127.0f32
+        copy_strided(mut io.f_data[to..end], stride, src.f_data.view_of()[from..from + count * width], width)
+    }
+}
+
+/// Spreads runs of `width` values so that they start `stride` apart.
+priv fn copy_strided<T: std.Copy>(mut dst: [T], stride: u64, src: [T], width: u64) {
+    if width == 1 {
+        for i in 0..src.len() {
+            dst[i * stride] = src[i].clone()
         }
+        return
+    }
+    for i in 0..src.len() / width {
+        let _ = std.slice.copy_from(mut dst[i * stride..i * stride + width], src[i * width..(i + 1) * width])
     }
 }
 
@@ -573,23 +624,20 @@ pub fn NetworkIo.copy_packing(mut io: NetworkIo, src: NetworkIo, feature_offset:
 
 /// Element-wise max-pools `src[src_t]` into `io[dest_t]`.
 pub fn NetworkIo.maxpool_timestep(mut io: NetworkIo, dest_t: u64, src: NetworkIo, src_t: u64) {
-    let dst_base = dest_t * io.num_features
-    let src_base = src_t * src.num_features
-    let nf = io.num_features
+    let to = dest_t * io.num_features
+    let end = to + io.num_features
     if io.int_mode {
-        for i in 0..nf {
-            let v = src.i_data[src_base + i]
-            if io.i_data[dst_base + i] < v {
-                io.i_data[dst_base + i] = v
-            }
-        }
+        raise_to(mut io.i_data[to..end], src.i_row(src_t))
     } else {
-        for i in 0..nf {
-            let v = src.f_data[src_base + i]
-            if io.f_data[dst_base + i] < v {
-                io.f_data[dst_base + i] = v
-            }
-        }
+        raise_to(mut io.f_data[to..end], src.f_row(src_t))
+    }
+}
+
+/// Raises each element of `dst` to that of `src` if that is greater.
+priv fn raise_to<T: std.Ord + std.Copy>(mut dst: [T], src: [T]) {
+    let values = src[0..dst.len()]
+    for i in 0..dst.len() {
+        dst[i] = if dst[i] < values[i] { values[i].clone() } else { dst[i].clone() }
     }
 }
 
@@ -700,38 +748,17 @@ priv fn stats_ile_256(buckets: [i32; 256], total_count: i32, frac: f64) -> f64 {
     0.0f64
 }
 
-priv fn resize_f32_vec(mut v: Vec<f32>, len: u64) {
-    let cur = v.len()
-    if len <= cur {
-        v.truncate(len)
-    } else {
-        v.reserve(len - cur)
-        for _ in cur..len {
-            v.push(0.0f32)
-        }
-    }
-}
-
-priv fn resize_i8_vec(mut v: Vec<i8>, len: u64) {
-    let cur = v.len()
-    if len <= cur {
-        v.truncate(len)
-    } else {
-        v.reserve(len - cur)
-        for _ in cur..len {
-            v.push(0i8)
-        }
+/// Makes room for `len` elements. A buffer that is long enough stays as it is.
+priv fn ensure_len<T: std.Copy>(mut v: Vec<T>, len: u64, zero: T) {
+    if v.len() < len {
+        v = Vec.filled(len, zero.clone())
     }
 }
 
 priv fn zero_f32_range(mut v: Vec<f32>, start: u64, count: u64) {
-    for i in start..start + count {
-        v[i] = 0.0f32
-    }
+    std.slice.fill(mut v[start..start + count], 0.0)
 }
 
 priv fn zero_i8_range(mut v: Vec<i8>, start: u64, count: u64) {
-    for i in start..start + count {
-        v[i] = 0i8
-    }
+    std.slice.fill(mut v[start..start + count], 0)
 }

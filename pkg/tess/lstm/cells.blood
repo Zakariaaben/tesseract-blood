@@ -1,0 +1,145 @@
+// Kernel: update_cells and the functions it uses evaluate gates, states, and outputs of eight LSTM cells at a time.
+// Reference: pkg/tess/lstm/cells.blood#update_cells_scalar
+// Test: pkg/tess/lstm/core_tests.blood#vector activations, quantization, and cell updates match scalar references bit for bit
+namespace tess.lstm
+
+/// Maximum absolute cell state magnitude inside `Lstm.forward` (`kStateClip`).
+priv const LSTM_STATE_CLIP: f32 = 100.0f32
+
+/// Computes new states and outputs of LSTM cells. All slices are padded to whole vectors.
+///
+/// `gates` holds the weighted inputs of the gates one after another: CI, GI, GF1, GO, and for a 2D
+/// layer GFS. If `states_above` is not empty, it holds the states of the row above, and each cell
+/// keeps whichever of its two old states has the larger forget gate.
+priv fn update_cells(
+    lut: LutTables,
+    gates: [f32],
+    states_above: [f32],
+    mut states: [f32],
+    mut outputs: [f32],
+)
+    requires states.len() % LANES == 0 && outputs.len() == states.len()
+        && (states_above.is_empty() || states_above.len() == states.len()) {
+    let n = states.len()
+    let has_above = !states_above.is_empty()
+    let tanh = lut.tanh_table.view_of()
+    let logistic = lut.logistic_table.view_of()
+    let ci = gates[0..n]
+    let gi = gates[n..2 * n]
+    let gf1 = gates[2 * n..3 * n]
+    let go = gates[3 * n..4 * n]
+    let gfs = if has_above { gates[4 * n..5 * n] } else { gates[0..0] }
+    let highest = std.simd.f32x8.splat(LSTM_STATE_CLIP)
+    let lowest = std.simd.f32x8.splat(-LSTM_STATE_CLIP)
+    let i: u64 = 0
+    while i < n {
+        let forget = logistic_lanes(logistic, std.simd.f32x8.load_slice(gf1, i))
+        let kept = std.simd.f32x8.load_slice(states, i) * forget
+        if has_above {
+            let forget_above = logistic_lanes(logistic, std.simd.f32x8.load_slice(gfs, i))
+            let kept_above = forget_above * std.simd.f32x8.load_slice(states_above, i)
+            kept = std.simd.f32x8.select(forget < forget_above, kept_above, kept)
+        }
+        let added = tanh_lanes(tanh, std.simd.f32x8.load_slice(ci, i))
+            * logistic_lanes(logistic, std.simd.f32x8.load_slice(gi, i))
+        let state = kept + added
+        state = std.simd.f32x8.select(state < lowest, lowest, state)
+        state = std.simd.f32x8.select(state > highest, highest, state)
+        std.simd.f32x8.store_slice(state, mut states, i)
+        let output = tanh_lanes(tanh, state)
+            * logistic_lanes(logistic, std.simd.f32x8.load_slice(go, i))
+        std.simd.f32x8.store_slice(output, mut outputs, i)
+        i += LANES
+    }
+}
+
+/// Scalar reference for `update_cells`.
+priv fn update_cells_scalar(
+    lut: LutTables,
+    gates: [f32],
+    states_above: [f32],
+    mut states: [f32],
+    mut outputs: [f32],
+) {
+    let n = states.len()
+    for i in 0..n {
+        let forget = lut.logistic(gates[2 * n + i])
+        let state = states[i] * forget
+        if !states_above.is_empty() {
+            let forget_above = lut.logistic(gates[4 * n + i])
+            if forget < forget_above {
+                state = forget_above * states_above[i]
+            }
+        }
+        state += lut.tanh(gates[i]) * lut.logistic(gates[n + i])
+        if state < -LSTM_STATE_CLIP {
+            state = -LSTM_STATE_CLIP
+        } else if state > LSTM_STATE_CLIP {
+            state = LSTM_STATE_CLIP
+        }
+        states[i] = state
+        outputs[i] = lut.tanh(state) * lut.logistic(gates[3 * n + i])
+    }
+}
+
+/// `LutTables.tanh` of eight values.
+@inline
+priv fn tanh_lanes(table: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let y = lookup_lanes(table, x.abs())
+    std.simd.f32x8.select(x < zero, zero - y, y)
+}
+
+/// `LutTables.logistic` of eight values.
+@inline
+priv fn logistic_lanes(table: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
+    let y = lookup_lanes(table, x.abs())
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0) - y, y)
+}
+
+/// Interpolates in one of the tables of `LutTables`. `x` must not be negative.
+@inline
+priv fn lookup_lanes(table: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
+    let last = std.simd.f32x8.splat((LUT_SIZE - 1).to_f32())
+    let scaled = x * std.simd.f32x8.splat(LUT_SCALE)
+    let position = std.simd.f32x8.select(scaled >= last, last, scaled)
+    let cell = position.to_i32() & std.simd.i32x8.splat((LUT_SIZE - 1).to_i32())
+    let past = position - cell.to_f32()
+    let at = cell.to_array()
+    let entries = table[0..2 * LUT_SIZE]
+    let start = std.simd.f32x8.from_array([
+        entries[2 * at[0].to_u64()],
+        entries[2 * at[1].to_u64()],
+        entries[2 * at[2].to_u64()],
+        entries[2 * at[3].to_u64()],
+        entries[2 * at[4].to_u64()],
+        entries[2 * at[5].to_u64()],
+        entries[2 * at[6].to_u64()],
+        entries[2 * at[7].to_u64()],
+    ])
+    let slope = std.simd.f32x8.from_array([
+        entries[2 * at[0].to_u64() + 1],
+        entries[2 * at[1].to_u64() + 1],
+        entries[2 * at[2].to_u64() + 1],
+        entries[2 * at[3].to_u64() + 1],
+        entries[2 * at[4].to_u64() + 1],
+        entries[2 * at[5].to_u64() + 1],
+        entries[2 * at[6].to_u64() + 1],
+        entries[2 * at[7].to_u64() + 1],
+    ])
+    start + slope * past
+}
+
+/// `quantize` of eight values.
+@inline
+priv fn quantize_lanes(x: simd<f32, 8>) -> simd<i32, 8> {
+    let highest = std.simd.f32x8.splat(127.0)
+    let lowest = std.simd.f32x8.splat(-127.0)
+    let scaled = x * highest
+    let clipped = std.simd.f32x8.select(scaled <= lowest, lowest, scaled)
+    clipped = std.simd.f32x8.select(clipped >= highest, highest, clipped)
+    // Halves are rounded away from zero, and the conversion turns NaN into 0.
+    let half = std.simd.f32x8.splat(0.5)
+    let is_negative = clipped < std.simd.f32x8.splat(0.0)
+    (clipped + std.simd.f32x8.select(is_negative, half.neg(), half)).to_i32()
+}

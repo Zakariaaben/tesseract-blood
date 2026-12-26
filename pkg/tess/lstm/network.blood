@@ -12,8 +12,8 @@ priv const MAX_PLUMBING_STACK: u64 = 10_000
 /// Maximum graph nesting depth accepted during deserialization.
 priv const MAX_NETWORK_DEPTH: u32 = 64
 
-/// Maximum absolute cell state magnitude inside `Lstm.forward` (`kStateClip`).
-priv const LSTM_STATE_CLIP: f32 = 100.0f32
+/// Outputs that a fully connected layer computes before activating them. They fit the L1 cache.
+priv const LINE_BATCH: u64 = 4096
 
 /// Runtime layer type tag matching `tesseract::NetworkType` and `kTypeNames`.
 @derive(Copy, Eq, Show)
@@ -470,9 +470,55 @@ pub fn Layer.dropout(name: str, ni: i32, dropout_rate: f32, dropout_dim: u32) ->
 }
 
 /// Flat-arena neural network graph matching Tesseract's `Network` hierarchy.
+///
+/// Keeps the buffers of its layers, so reuse one network for all lines.
 pub struct Network {
     priv nodes: Vec<Layer>
     priv root: u32
+    /// By arena index.
+    priv scratch: Vec<LayerScratch>
+}
+
+/// Buffers that a layer keeps from one line to the next.
+priv struct LayerScratch {
+    /// Tensors passed between the children of the layer.
+    priv first: NetworkIo
+    priv second: NetworkIo
+    /// Outputs of a fully connected layer for some timesteps, or of the softmax in an LSTM layer
+    /// for one, then padded to whole vectors.
+    priv line: Vec<f32>
+    /// Input of one timestep in either mode.
+    priv source_f: Vec<f32>
+    priv source_i: Vec<i8>
+    priv paired: PairedInput
+    /// Weighted inputs of the gates of an LSTM layer, as `update_cells` expects them.
+    priv gates: Vec<f32>
+    /// Cells of an LSTM layer, padded to whole vectors.
+    priv states: Vec<f32>
+    priv outputs: Vec<f32>
+    /// States and outputs of the row above in a 2D LSTM layer, for each position in the row.
+    priv states_above: Vec<f32>
+    priv outputs_above: Vec<f32>
+}
+
+priv fn LayerScratch.new() -> LayerScratch {
+    LayerScratch {
+        first: NetworkIo.new()
+        second: NetworkIo.new()
+        line: []
+        source_f: []
+        source_i: []
+        paired: PairedInput.new()
+        gates: []
+        states: []
+        outputs: []
+        states_above: []
+        outputs_above: []
+    }
+}
+
+priv fn new_network(move nodes: Vec<Layer>, root: u32) -> Network {
+    Network { scratch: [LayerScratch.new() for _ in 0..nodes.len()], nodes, root }
 }
 
 /// Wraps a validated arena `nodes` vector and `root` index into a `Network`.
@@ -493,14 +539,14 @@ pub fn Network.from_nodes(move nodes: Vec<Layer>, root: u32) -> Network fails { 
             }
         }
     }
-    Network { nodes, root }
+    new_network(move nodes, root)
 }
 
 /// Deserializes a complete `Network` graph from `r`, matching `Network::CreateFromFile`.
 pub fn Network.parse(mut r: tess.data.Reader) -> Network fails { Error } {
     let nodes: Vec<Layer> = []
     let root = parse_node(mut nodes, mut r, 0)?
-    Network { nodes, root }
+    new_network(move nodes, root)
 }
 
 /// Returns the arena index of the root layer.
@@ -1221,51 +1267,49 @@ priv fn forward_node(
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
-    let u_idx = idx.to_u64()
-    let kind = net.nodes[u_idx].kind
-    let ni = net.nodes[u_idx].ni
-    let no = net.nodes[u_idx].no
-    let detail = net.nodes[u_idx].detail
-
-    match detail {
-        .Input { .. } => {
-            output = input.clone()
-        }
+    let at = idx.to_u64()
+    // An error leaves the layer with new, empty buffers.
+    let scratch = std.mem.replace(mut net.scratch[at], LayerScratch.new())
+    let layer = net.nodes[at]
+    match layer.detail {
+        .Input { .. } => output.copy_from(input)
         .Convolve { half_x, half_y } => {
-            forward_convolve(input, ni, no, half_x, half_y, mut rand, mut output)
+            forward_convolve(input, layer.ni, layer.no, half_x, half_y, mut rand, mut output)
         }
         .Maxpool { x_scale, y_scale } => {
-            forward_maxpool(input, no, x_scale, y_scale, mut output)
+            forward_maxpool(input, layer.no, x_scale, y_scale, mut output)
         }
         .Reconfig { x_scale, y_scale } => {
-            forward_reconfig(input, ni, no, x_scale, y_scale, mut output)
+            forward_reconfig(input, layer.ni, layer.no, x_scale, y_scale, mut output)
         }
         .Reversed => {
-            let child = net.nodes[u_idx].children[0]
-            let rev_in = NetworkIo.new()
-            reverse_network_io(kind, input, mut rev_in)
-            let rev_out = NetworkIo.new()
-            forward_node(mut net, child, rev_in, lut, mut rand, mut rev_out)?
-            reverse_network_io(kind, rev_out, mut output)
+            let kind = layer.kind
+            let child = layer.children[0]
+            reverse_network_io(kind, input, mut scratch.first)
+            forward_node(mut net, child, scratch.first, lut, mut rand, mut scratch.second)?
+            reverse_network_io(kind, scratch.second, mut output)
         }
-        .Series => {
-            forward_series(mut net, u_idx, input, lut, mut rand, mut output)?
-        }
-        .Parallel => {
-            forward_parallel(mut net, u_idx, no, input, lut, mut rand, mut output)?
-        }
+        .Series => forward_series(mut net, at, mut scratch, input, lut, mut rand, mut output)?
+        .Parallel => forward_parallel(mut net, at, mut scratch, input, lut, mut rand, mut output)?
         .FullyConnected => {
-            forward_fully_connected(mut net, u_idx, kind, no, input, lut, mut output)
+            forward_fully_connected(mut net.nodes[at], mut scratch, input, lut, mut output)
         }
         .Lstm { na, ns, nf, is_2d, softmax_node } => {
-            forward_lstm(mut net, u_idx, kind, ni, no, na, ns, nf, is_2d, softmax_node, input, lut, mut output)
+            let sizes = LstmSizes {
+                source: na.to_u64()
+                cells: ns.to_u64()
+                feedback: nf.to_u64()
+                is_2d
+            }
+            forward_lstm(mut net, at, softmax_node, sizes, mut scratch, input, lut, mut output)
         }
-        .Dropout { .. } => {
-            forward_dropout(input, no, mut output)
-        }
+        .Dropout { .. } => forward_dropout(input, layer.no, mut output)
     }
+    net.scratch[at] = move scratch
 }
 
+/// Gives each timestep the inputs of its neighbours, column by column. Noise takes the place of
+/// neighbours beyond the edges.
 priv fn forward_convolve(
     input: NetworkIo,
     ni: i32,
@@ -1279,38 +1323,93 @@ priv fn forward_convolve(
     if output.width() == 0 {
         return
     }
-    let out_map = clone_stride_map(output.stride_map())
-    let y_scale = 2 * half_y + 1
-    let ni_u64 = ni.to_u64()
-    let col_stride = (y_scale * ni).to_u64()
-
-    let dest_index = out_map.first_index()
-    if !dest_index.is_valid(out_map) {
+    let map = clone_stride_map(output.stride_map())
+    let row = map.first_index()
+    if !row.is_valid(map) {
         return
     }
+    let kernel = ConvolveKernel { features: ni.to_u64(), half_x, half_y }
     while true {
-        let t = dest_index.t.to_u64()
-        let out_ix: u64 = 0
-        for x in -half_x..=half_x {
-            let x_index = dest_index
-            if !x_index.add_offset(out_map, x, .Width) {
-                output.randomize(t, out_ix, col_stride, mut rand)
-            } else {
-                let out_iy = out_ix
-                for y in -half_y..=half_y {
-                    let y_index = x_index
-                    if !y_index.add_offset(out_map, y, .Height) {
-                        output.randomize(t, out_iy, ni_u64, mut rand)
-                    } else {
-                        output.copy_timestep_general(t, out_iy, ni_u64, input, y_index.t.to_u64(), 0)
-                    }
-                    out_iy += ni_u64
-                }
-            }
-            out_ix += col_stride
+        let max_x = row.max_index_of(map, .Width)
+        let has_rows = row.y >= half_y && row.y + half_y <= row.max_index_of(map, .Height)
+        // Positions from `inner` to `outer` have all their neighbours.
+        let inner = if has_rows { std.num.min(half_x, max_x + 1) } else { max_x + 1 }
+        let outer = std.num.max(inner, max_x + 1 - half_x)
+        for x in 0..inner {
+            convolve_at_edge(kernel, map, row, x, input, mut rand, mut output)
         }
-        if !dest_index.increment(out_map) {
+        if outer > inner {
+            let first = (row.t + inner).to_u64()
+            convolve_inside(kernel, first, (outer - inner).to_u64(), map.size(.Width).to_u64(), input, mut output)
+        }
+        for x in outer..=max_x {
+            convolve_at_edge(kernel, map, row, x, input, mut rand, mut output)
+        }
+        // Go on from the last position of this row.
+        let _ = row.add_offset(map, max_x, .Width)
+        if !row.increment(map) {
             break
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ConvolveKernel {
+    priv features: u64
+    priv half_x: i32
+    priv half_y: i32
+}
+
+/// Fills the timestep at position `x` of `row`, checking for each neighbour whether it exists.
+priv fn convolve_at_edge(
+    kernel: ConvolveKernel,
+    map: StrideMap,
+    row: StrideIndex,
+    x: i32,
+    input: NetworkIo,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) {
+    let features = kernel.features
+    let column = (2 * kernel.half_y + 1).to_u64() * features
+    let t = (row.t + x).to_u64()
+    let at: u64 = 0
+    for dx in -kernel.half_x..=kernel.half_x {
+        let beside = row
+        if !beside.add_offset(map, x + dx, .Width) {
+            output.randomize(t, at, column, mut rand)
+            at += column
+            continue
+        }
+        for dy in -kernel.half_y..=kernel.half_y {
+            let neighbour = beside
+            if neighbour.add_offset(map, dy, .Height) {
+                output.copy_timestep_general(t, at, features, input, neighbour.t.to_u64(), 0)
+            } else {
+                output.randomize(t, at, features, mut rand)
+            }
+            at += features
+        }
+    }
+}
+
+/// Fills `count` timesteps from `first` on that have all their neighbours. Rows of the input are
+/// `stride` timesteps apart.
+priv fn convolve_inside(
+    kernel: ConvolveKernel,
+    first: u64,
+    count: u64,
+    stride: u64,
+    input: NetworkIo,
+    mut output: NetworkIo,
+) {
+    let at: u64 = 0
+    let left = first - kernel.half_x.to_u64()
+    for dx in 0..(2 * kernel.half_x + 1).to_u64() {
+        for dy in 0..(2 * kernel.half_y + 1).to_u64() {
+            let source = left + dx + dy * stride - kernel.half_y.to_u64() * stride
+            copy_columns(mut output, first, at, count, input, source)
+            at += kernel.features
         }
     }
 }
@@ -1399,373 +1498,346 @@ priv fn reverse_network_io(kind: NetworkType, src: NetworkIo, mut dest: NetworkI
 
 priv fn forward_series(
     mut net: Network,
-    u_idx: u64,
+    at: u64,
+    mut scratch: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
-    let stack_size = net.nodes[u_idx].children.len()
-    if stack_size == 0 {
+    let count = net.nodes[at].children.len()
+    if count == 0 {
         return
     }
-    if stack_size == 1 {
-        let c0 = net.nodes[u_idx].children[0]
-        forward_node(mut net, c0, input, lut, mut rand, mut output)?
+    let first = net.nodes[at].children[0]
+    if count == 1 {
+        forward_node(mut net, first, input, lut, mut rand, mut output)?
         return
     }
-    let buf1 = NetworkIo.new()
-    let buf2 = NetworkIo.new()
-    let c0 = net.nodes[u_idx].children[0]
-    forward_node(mut net, c0, input, lut, mut rand, mut buf1)?
-
-    let i: u64 = 1
-    while i < stack_size {
-        let ci = net.nodes[u_idx].children[i]
-        if i + 1 < stack_size {
-            forward_node(mut net, ci, buf1, lut, mut rand, mut buf2)?
-        } else {
-            forward_node(mut net, ci, buf1, lut, mut rand, mut output)?
-            return
-        }
-        let c_next = net.nodes[u_idx].children[i + 1]
-        if i + 2 < stack_size {
-            forward_node(mut net, c_next, buf2, lut, mut rand, mut buf1)?
-        } else {
-            forward_node(mut net, c_next, buf2, lut, mut rand, mut output)?
-            return
-        }
-        i += 2
+    forward_node(mut net, first, input, lut, mut rand, mut scratch.first)?
+    for i in 1..count - 1 {
+        let child = net.nodes[at].children[i]
+        forward_node(mut net, child, scratch.first, lut, mut rand, mut scratch.second)?
+        std.mem.swap(mut scratch.first, mut scratch.second)
     }
+    let last = net.nodes[at].children[count - 1]
+    forward_node(mut net, last, scratch.first, lut, mut rand, mut output)?
 }
 
 priv fn forward_parallel(
     mut net: Network,
-    u_idx: u64,
-    no: i32,
+    at: u64,
+    mut scratch: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
-    let stack_size = net.nodes[u_idx].children.len()
-    let result = NetworkIo.new()
     let out_offset: u64 = 0
-    for i in 0..stack_size {
-        let child = net.nodes[u_idx].children[i]
-        forward_node(mut net, child, input, lut, mut rand, mut result)?
+    for i in 0..net.nodes[at].children.len() {
+        let child = net.nodes[at].children[i]
+        forward_node(mut net, child, input, lut, mut rand, mut scratch.first)?
         if i == 0 {
-            output.resize_like(result, no.to_u64())
-        } else if result.width() != output.width() {
-            fail .DimensionMismatch { expected: output.width(), actual: result.width() }
+            output.resize_like(scratch.first, net.nodes[at].no.to_u64())
+        } else if scratch.first.width() != output.width() {
+            fail .DimensionMismatch { expected: output.width(), actual: scratch.first.width() }
         }
-        out_offset = output.copy_packing(result, out_offset)
+        out_offset = output.copy_packing(scratch.first, out_offset)
     }
 }
 
 priv fn forward_fully_connected(
-    mut net: Network,
-    u_idx: u64,
-    kind: NetworkType,
-    no: i32,
+    mut layer: Layer,
+    mut scratch: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut output: NetworkIo,
 ) {
-    let no_u64 = no.to_u64()
-    let w_is_int = net.nodes[u_idx].weights[0].is_int_mode()
+    let kind = layer.kind
+    let ni = layer.ni.to_u64()
+    let no = layer.no.to_u64()
+    let w_is_int = layer.weights[0].is_int_mode()
     if kind is .Softmax {
-        output.resize_float_like(input, no_u64)
+        output.resize_float_like(input, no)
         if w_is_int && !input.int_mode() {
-            net.nodes[u_idx].weights[0].init_float_from_int()
+            layer.weights[0].init_float_from_int()
         }
     } else if w_is_int && !input.int_mode() {
         // First weighted layer of an int model takes unclipped float input and switches
         // activations to int8 for downstream layers (matching fullyconnected.cpp:137-143).
-        output.resize_to_map(true, input.stride_map(), no_u64)
-        net.nodes[u_idx].weights[0].init_float_from_int()
+        output.resize_to_map(true, input.stride_map(), no)
+        layer.weights[0].init_float_from_int()
     } else {
-        output.resize_like(input, no_u64)
+        output.resize_like(input, no)
     }
 
-    let width = input.width()
-    if width == 0 {
-        return
+    // Take several timesteps at once, so that activation and quantization run over long arrays.
+    let batch = std.num.max(LINE_BATCH / no, 1)
+    clear_to_len(mut scratch.line, batch * no)
+    if input.int_mode() && !w_is_int {
+        clear_to_len(mut scratch.source_f, input.num_features())
     }
-    let temp_line: Vec<f32> = Vec.filled(no_u64, 0.0f32)
-    let curr_in: Vec<f32> = if input.int_mode() && !w_is_int {
-        Vec.filled(net.nodes[u_idx].ni.to_u64(), 0.0f32)
-    } else {
-        []
-    }
-
-    let weights = net.nodes[u_idx].weights[0]
-    for t in 0..width {
-        let temp_slice = temp_line.slice_mut(0, no_u64)
-        if input.int_mode() && w_is_int {
-            weights.matrix_dot_vector_i8(input.i_row(t), mut temp_slice)
-        } else if !input.int_mode() {
-            weights.matrix_dot_vector_f32(input.f_row(t), mut temp_slice)
-        } else {
-            let in_slice = curr_in.slice_mut(0, curr_in.len())
-            input.read_timestep(t, mut in_slice)
-            weights.matrix_dot_vector_f32(curr_in.view_of(), mut temp_slice)
+    let weights = layer.weights[0]
+    let first: u64 = 0
+    while first < input.width() {
+        let count = std.num.min(batch, input.width() - first)
+        for i in 0..count {
+            let t = first + i
+            let from = i * no
+            if input.int_mode() && w_is_int {
+                scratch.paired.set(input.i_row(t)[0..ni])
+                weights.matrix_dot_vector_i8(scratch.paired, false, mut scratch.line[from..from + no])
+            } else if !input.int_mode() {
+                weights.matrix_dot_vector_f32(input.f_row(t)[0..ni], false, mut scratch.line[from..from + no])
+            } else {
+                input.read_timestep(t, mut scratch.source_f[0..scratch.source_f.len()])
+                let source = scratch.source_f.view_of()[0..ni]
+                weights.matrix_dot_vector_f32(source, false, mut scratch.line[from..from + no])
+            }
         }
-        apply_fc_activation(kind, lut, mut temp_slice)
-        output.write_timestep(t, temp_line.view_of())
+        apply_fc_activation(kind, lut, no, mut scratch.line[0..count * no])
+        output.write_timestep(first, scratch.line.view_of()[0..count * no])
+        first += count
     }
     output.zero_invalid_elements()
 }
 
-priv fn apply_fc_activation(kind: NetworkType, lut: LutTables, mut line: [f32]) {
+/// Applies the activation of a fully connected layer with `no` outputs to one or more timesteps.
+priv fn apply_fc_activation(kind: NetworkType, lut: LutTables, no: u64, mut line: [f32]) {
     match kind {
         .Tanh => lut.tanh_in_place(mut line)
         .Logistic => lut.logistic_in_place(mut line)
         .PosClip => clip_f_in_place(mut line)
         .SymClip => clip_g_in_place(mut line)
         .Relu => relu_in_place(mut line)
-        .Softmax | .SoftmaxNoCtc => softmax_in_place(mut line)
+        .Softmax | .SoftmaxNoCtc => {
+            for t in 0..line.len() / no {
+                softmax_in_place(mut line[t * no..(t + 1) * no])
+            }
+        }
         _ => ()
+    }
+}
+
+/// Sizes of an LSTM layer. The source of its gates is the input, then what an embedded softmax
+/// feeds back, then the outputs of the cells, and in a 2D layer those of the row above.
+@derive(Copy)
+priv struct LstmSizes {
+    priv source: u64
+    priv cells: u64
+    priv feedback: u64
+    priv is_2d: bool
+}
+
+/// Makes `v` hold `len` zeros.
+priv fn clear_to_len(mut v: Vec<f32>, len: u64) {
+    if v.len() == len {
+        std.slice.fill(mut v[0..len], 0.0)
+    } else {
+        v = Vec.filled(len, 0.0)
+    }
+}
+
+/// Makes the float weights of a layer available if it is quantized.
+priv fn init_float_weights(mut layer: Layer) {
+    for weights in mut layer.weights {
+        weights.init_float_from_int()
     }
 }
 
 priv fn forward_lstm(
     mut net: Network,
-    u_idx: u64,
-    kind: NetworkType,
-    ni: i32,
-    no: i32,
-    na: i32,
-    ns: i32,
-    nf: i32,
-    is_2d: bool,
+    at: u64,
     softmax_node: Option<u32>,
+    sizes: LstmSizes,
+    mut scratch: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut output: NetworkIo,
 ) {
-    let ni_u64 = ni.to_u64()
-    let no_u64 = no.to_u64()
-    let na_u64 = na.to_u64()
-    let ns_u64 = ns.to_u64()
-    let nf_u64 = nf.to_u64()
-
+    let kind = net.nodes[at].kind
+    let no = net.nodes[at].no.to_u64()
     if softmax_node.is_some() {
-        output.resize_float_like(input, no_u64)
+        output.resize_float_like(input, no)
     } else if kind is .LstmSummary {
-        output.resize_x_to_1(input, no_u64)
+        output.resize_x_to_1(input, no)
     } else {
-        output.resize_like(input, no_u64)
+        output.resize_like(input, no)
     }
-
     if input.width() == 0 {
         return
     }
 
-    let in_int = input.int_mode()
-    // Ensure float weights exist if a quantized LSTM ever receives float inputs.
-    if !in_int {
-        let num_gates = net.nodes[u_idx].weights.len()
-        for g in 0..num_gates {
-            if net.nodes[u_idx].weights[g].is_int_mode() {
-                net.nodes[u_idx].weights[g].init_float_from_int()
-            }
-        }
-        if softmax_node is .Some(sm_idx) {
-            let sm_u = sm_idx.to_u64()
-            if net.nodes[sm_u].weights[0].is_int_mode() {
-                net.nodes[sm_u].weights[0].init_float_from_int()
-            }
+    let is_int = input.int_mode()
+    if !is_int {
+        // A quantized LSTM may receive float inputs.
+        init_float_weights(mut net.nodes[at])
+        if softmax_node is .Some(softmax) {
+            init_float_weights(mut net.nodes[softmax.to_u64()])
         }
     }
 
     let in_map = input.stride_map()
     let out_map = clone_stride_map(output.stride_map())
-
-    let tmp_ci: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
-    let tmp_gi: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
-    let tmp_gf1: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
-    let tmp_go: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
-    let tmp_gfs: Vec<f32> = if is_2d { Vec.filled(ns_u64, 0.0f32) } else { [] }
-
-    let curr_state: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
-    let curr_output: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
-
-    let raw_w = in_map.size(.Width)
-    let buf_width: u64 = if is_2d && raw_w > 0 { raw_w.to_u64() } else { 1u64 }
-    let states_2d: Vec<f32> = if is_2d { Vec.filled(buf_width * ns_u64, 0.0f32) } else { [] }
-    let outputs_2d: Vec<f32> = if is_2d { Vec.filled(buf_width * ns_u64, 0.0f32) } else { [] }
-
-    let softmax_output: Vec<f32> = if softmax_node.is_some() { Vec.filled(no_u64, 0.0f32) } else { [] }
-    let softmax_i: Vec<i8> = if softmax_node.is_some() && in_int { Vec.filled(ns_u64, 0i8) } else { [] }
-
-    let src_i: Vec<i8> = if in_int { Vec.filled(na_u64, 0i8) } else { [] }
-    let src_f: Vec<f32> = if !in_int { Vec.filled(na_u64, 0.0f32) } else { [] }
-
     let src_index = in_map.first_index()
     if !src_index.is_valid(in_map) {
         return
     }
     let dest_index = out_map.first_index()
 
-    let has_softmax = softmax_node.is_some()
-    let sm_u_idx: u64 = match softmax_node {
-        .Some(sm) => sm.to_u64()
-        .None => 0u64
+    let LstmSizes { source: source_len, cells, feedback, is_2d } = sizes
+    let ni = net.nodes[at].ni.to_u64()
+    let stride = padded(cells)
+    let row_width: u64 = if is_2d { std.num.max(in_map.size(.Width), 1).to_u64() } else { 0 }
+    scratch.reset_cells(sizes, stride, row_width)
+    if softmax_node.is_some() {
+        clear_to_len(mut scratch.line, padded(no))
     }
-    let sm_kind = if has_softmax { net.nodes[sm_u_idx].kind } else { NetworkType.Softmax }
+    // Within the source of the gates.
+    let own_outputs = ni + feedback
+    let outputs_above = own_outputs + cells
 
     while true {
         let t = src_index.t.to_u64()
-        let valid_2d = is_2d
-        if valid_2d {
-            let dim_index = src_index
-            if !dim_index.add_offset(in_map, -1, .Height) {
-                valid_2d = false
-            }
+        let is_row_end = src_index.is_last(in_map, .Width)
+        let above = if is_2d { t % row_width * stride } else { 0u64 }
+        let has_above = false
+        if is_2d {
+            let row_above = src_index
+            has_above = row_above.add_offset(in_map, -1, .Height)
         }
-        let mod_t = if is_2d { t % buf_width } else { 0u64 }
-        let base_2d = mod_t * ns_u64
 
-        // Assemble single-timestep source vector: [input, (softmax_fb), curr_output, (outputs_2d[mod_t])].
-        if in_int {
-            let in_row = input.i_row(t)
-            for j in 0..ni_u64 {
-                src_i[j] = in_row[j]
-            }
-            if has_softmax && nf_u64 > 0 {
-                let dst = src_i.slice_mut(ni_u64, ni_u64 + nf_u64)
-                float_to_i8_vec(softmax_output.view_of()[0..nf_u64], mut dst)
-            }
-            let out_off = ni_u64 + nf_u64
-            let dst_out = src_i.slice_mut(out_off, out_off + ns_u64)
-            float_to_i8_vec(curr_output.view_of(), mut dst_out)
+        // The outputs of the previous timestep are in the source already.
+        if is_int {
+            let _ = std.slice.copy_from(mut scratch.source_i[0..ni], input.i_row(t)[0..ni])
             if is_2d {
-                let d2_off = out_off + ns_u64
-                let dst_2d = src_i.slice_mut(d2_off, d2_off + ns_u64)
-                float_to_i8_vec(outputs_2d.view_of()[base_2d..base_2d + ns_u64], mut dst_2d)
+                float_to_i8_vec(
+                    scratch.outputs_above.view_of()[above..above + cells],
+                    mut scratch.source_i[outputs_above..source_len],
+                )
             }
+            scratch.paired.set(scratch.source_i)
         } else {
-            let in_row = input.f_row(t)
-            for j in 0..ni_u64 {
-                src_f[j] = in_row[j]
-            }
-            if has_softmax && nf_u64 > 0 {
-                for j in 0..nf_u64 {
-                    src_f[ni_u64 + j] = softmax_output[j]
-                }
-            }
-            let out_off = ni_u64 + nf_u64
-            for j in 0..ns_u64 {
-                src_f[out_off + j] = curr_output[j]
-            }
+            let _ = std.slice.copy_from(mut scratch.source_f[0..ni], input.f_row(t)[0..ni])
             if is_2d {
-                let d2_off = out_off + ns_u64
-                for j in 0..ns_u64 {
-                    src_f[d2_off + j] = outputs_2d[base_2d + j]
-                }
+                let _ = std.slice.copy_from(
+                    mut scratch.source_f[outputs_above..source_len],
+                    scratch.outputs_above.view_of()[above..above + cells],
+                )
             }
         }
-
-        // Gate matrix-vector products and nonlinearities: CI (tanh), GI/GF1/GFS/GO (logistic).
-        let ci_slice = tmp_ci.slice_mut(0, ns_u64)
-        let gi_slice = tmp_gi.slice_mut(0, ns_u64)
-        let gf1_slice = tmp_gf1.slice_mut(0, ns_u64)
-        let go_slice = tmp_go.slice_mut(0, ns_u64)
-
-        if in_int {
-            let s_view = src_i.view_of()
-            net.nodes[u_idx].weights[0].matrix_dot_vector_i8(s_view, mut ci_slice)
-            net.nodes[u_idx].weights[1].matrix_dot_vector_i8(s_view, mut gi_slice)
-            net.nodes[u_idx].weights[2].matrix_dot_vector_i8(s_view, mut gf1_slice)
-            net.nodes[u_idx].weights[3].matrix_dot_vector_i8(s_view, mut go_slice)
-            if is_2d {
-                let gfs_slice = tmp_gfs.slice_mut(0, ns_u64)
-                net.nodes[u_idx].weights[4].matrix_dot_vector_i8(s_view, mut gfs_slice)
-                lut.logistic_in_place(mut gfs_slice)
+        // Change direction each time, so that the weights still in the cache are used first.
+        let backwards = t % 2 == 1
+        let gates = net.nodes[at].weights.len()
+        for i in 0..gates {
+            let gate = if backwards { gates - 1 - i } else { i }
+            let weights = net.nodes[at].weights[gate]
+            let from = gate * stride
+            if is_int {
+                weights.matrix_dot_vector_i8(scratch.paired, backwards, mut scratch.gates[from..from + stride])
+            } else {
+                weights.matrix_dot_vector_f32(scratch.source_f, backwards, mut scratch.gates[from..from + stride])
             }
+        }
+        let states_above = scratch.states_above.view_of()
+        update_cells(
+            lut,
+            scratch.gates,
+            if has_above { states_above[above..above + stride] } else { states_above[0..0] },
+            mut scratch.states[0..stride],
+            mut scratch.outputs[0..stride],
+        )
+        if is_2d {
+            let _ = std.slice.copy_from(mut scratch.states_above[above..above + stride], scratch.states)
+            let _ = std.slice.copy_from(mut scratch.outputs_above[above..above + stride], scratch.outputs)
+        }
+
+        // Feed the outputs back, quantized as they also go to the next layer.
+        if is_int {
+            float_to_i8_vec(
+                scratch.outputs.view_of()[0..cells],
+                mut scratch.source_i[own_outputs..own_outputs + cells],
+            )
         } else {
-            let s_view = src_f.view_of()
-            net.nodes[u_idx].weights[0].matrix_dot_vector_f32(s_view, mut ci_slice)
-            net.nodes[u_idx].weights[1].matrix_dot_vector_f32(s_view, mut gi_slice)
-            net.nodes[u_idx].weights[2].matrix_dot_vector_f32(s_view, mut gf1_slice)
-            net.nodes[u_idx].weights[3].matrix_dot_vector_f32(s_view, mut go_slice)
-            if is_2d {
-                let gfs_slice = tmp_gfs.slice_mut(0, ns_u64)
-                net.nodes[u_idx].weights[4].matrix_dot_vector_f32(s_view, mut gfs_slice)
-                lut.logistic_in_place(mut gfs_slice)
-            }
+            let _ = std.slice.copy_from(
+                mut scratch.source_f[own_outputs..own_outputs + cells],
+                scratch.outputs.view_of()[0..cells],
+            )
         }
-        lut.tanh_in_place(mut ci_slice)
-        lut.logistic_in_place(mut gi_slice)
-        lut.logistic_in_place(mut gf1_slice)
-        lut.logistic_in_place(mut go_slice)
-
-        // Apply forget gate(s) with 2D maxpool selection, accumulate CI * GI, and clip state.
-        for i in 0..ns_u64 {
-            curr_state[i] = curr_state[i] * tmp_gf1[i]
-        }
-        if is_2d && valid_2d {
-            for i in 0..ns_u64 {
-                if tmp_gf1[i] < tmp_gfs[i] {
-                    curr_state[i] = tmp_gfs[i] * states_2d[base_2d + i]
-                }
-            }
-        }
-        for i in 0..ns_u64 {
-            let next_s = curr_state[i] + tmp_ci[i] * tmp_gi[i]
-            curr_state[i] = if next_s < -LSTM_STATE_CLIP {
-                -LSTM_STATE_CLIP
-            } else if next_s > LSTM_STATE_CLIP {
-                LSTM_STATE_CLIP
+        if softmax_node is .Some(softmax) {
+            let softmax_layer = net.nodes[softmax.to_u64()]
+            if is_int {
+                scratch.paired.set(scratch.source_i.view_of()[own_outputs..own_outputs + cells])
+                softmax_layer.weights[0].matrix_dot_vector_i8(
+                    scratch.paired,
+                    false,
+                    mut scratch.line[0..scratch.line.len()],
+                )
             } else {
-                next_s
+                softmax_layer.weights[0].matrix_dot_vector_f32(
+                    scratch.outputs.view_of()[0..cells],
+                    false,
+                    mut scratch.line[0..scratch.line.len()],
+                )
             }
-        }
-
-        let out_slice = curr_output.slice_mut(0, ns_u64)
-        lut.tanh_multiply(curr_state.view_of(), tmp_go.view_of(), mut out_slice)
-
-        if has_softmax {
-            let sm_slice = softmax_output.slice_mut(0, no_u64)
-            if in_int {
-                let sm_i_slice = softmax_i.slice_mut(0, ns_u64)
-                float_to_i8_vec(curr_output.view_of(), mut sm_i_slice)
-                net.nodes[sm_u_idx].weights[0].matrix_dot_vector_i8(softmax_i.view_of(), mut sm_slice)
-            } else {
-                net.nodes[sm_u_idx].weights[0].matrix_dot_vector_f32(curr_output.view_of(), mut sm_slice)
-            }
-            apply_fc_activation(sm_kind, lut, mut sm_slice)
-            output.write_timestep(t, softmax_output.view_of())
+            apply_fc_activation(softmax_layer.kind, lut, no, mut scratch.line[0..no])
+            output.write_timestep(t, scratch.line.view_of()[0..no])
             if kind is .LstmSoftmaxEncoded {
-                let sm_bin = softmax_output.slice_mut(0, no_u64)
-                code_in_binary(mut sm_bin, nf_u64)
+                code_in_binary(mut scratch.line[0..no], feedback)
             }
-        } else if kind is .LstmSummary {
-            if src_index.is_last(in_map, .Width) {
-                output.write_timestep(dest_index.t.to_u64(), curr_output.view_of())
+            if is_int {
+                float_to_i8_vec(scratch.line.view_of()[0..feedback], mut scratch.source_i[ni..own_outputs])
+            } else {
+                let _ = std.slice.copy_from(
+                    mut scratch.source_f[ni..own_outputs],
+                    scratch.line.view_of()[0..feedback],
+                )
+            }
+        } else if !(kind is .LstmSummary) || is_row_end {
+            // A summary only has a timestep for each row.
+            let to = if kind is .LstmSummary { dest_index.t.to_u64() } else { t }
+            if is_int {
+                let _ = std.slice.copy_from(
+                    mut output.i_row_mut(to),
+                    scratch.source_i.view_of()[own_outputs..own_outputs + cells],
+                )
+            } else {
+                output.write_timestep(to, scratch.outputs.view_of()[0..cells])
+            }
+            if is_row_end {
                 let _ = dest_index.increment(out_map)
             }
-        } else {
-            output.write_timestep(t, curr_output.view_of())
         }
 
-        if is_2d {
-            for i in 0..ns_u64 {
-                states_2d[base_2d + i] = curr_state[i]
-                outputs_2d[base_2d + i] = curr_output[i]
+        if is_row_end {
+            // What the softmax fed back stays, as in the reference.
+            std.slice.fill(mut scratch.states[0..stride], 0.0)
+            std.slice.fill(mut scratch.outputs[0..stride], 0.0)
+            if is_int {
+                std.slice.fill(mut scratch.source_i[own_outputs..own_outputs + cells], 0)
+            } else {
+                std.slice.fill(mut scratch.source_f[own_outputs..own_outputs + cells], 0.0)
             }
         }
-        if src_index.is_last(in_map, .Width) {
-            for i in 0..ns_u64 {
-                curr_state[i] = 0.0f32
-                curr_output[i] = 0.0f32
-            }
-        }
-
         if !src_index.increment(in_map) {
             break
         }
+    }
+}
+
+/// Prepares the buffers of an LSTM layer for a new line.
+priv fn LayerScratch.reset_cells(mut scratch: LayerScratch, sizes: LstmSizes, stride: u64, row_width: u64) {
+    let gates: u64 = if sizes.is_2d { 5 } else { 4 }
+    clear_to_len(mut scratch.gates, gates * stride)
+    clear_to_len(mut scratch.states, stride)
+    clear_to_len(mut scratch.outputs, stride)
+    clear_to_len(mut scratch.states_above, row_width * stride)
+    clear_to_len(mut scratch.outputs_above, row_width * stride)
+    clear_to_len(mut scratch.source_f, sizes.source)
+    if scratch.source_i.len() == sizes.source {
+        std.slice.fill(mut scratch.source_i[0..sizes.source], 0)
+    } else {
+        scratch.source_i = Vec.filled(sizes.source, 0)
     }
 }
 

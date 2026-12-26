@@ -670,6 +670,39 @@ test "an English line matches the reference in text, dictionary use, and confide
     }
 }
 
+/// Certainties of all characters of a line.
+priv fn certainties_of(line: DecodedLine) -> Vec<f32> {
+    let certainties: Vec<f32> = []
+    for word in line.words {
+        for symbol in word.symbols {
+            certainties.push(symbol.certainty)
+        }
+    }
+    certainties
+}
+
+test "a line reads the same after other lines, even ones that are tried inverted" {
+    provide { std.sys.Host } {
+        let rec = load_model("/usr/share/tessdata/eng.traineddata")?
+        let gray = load_line("pkg/tess/lstm/testdata/en_line.png")?
+        let options = RecognizeOptions.default()
+        let first = rec.recognize_line_decoded(gray, full_box(gray), options)?
+        // White on black, which is only read well inverted, and a line this model cannot read.
+        let negative = gray.inverted()
+        let inverted = rec.recognize_line_decoded(negative, full_box(negative), options)?
+        assert inverted.text == first.text
+        assert certainties_of(inverted) == certainties_of(first)
+        let foreign = load_line("pkg/tess/lstm/testdata/ar_line.png")?
+        let unread = rec.recognize_line_decoded(foreign, full_box(foreign), options)?
+        assert unread.mean_confidence < first.mean_confidence
+        for _ in 0..3 {
+            let again = rec.recognize_line_decoded(gray, full_box(gray), options)?
+            assert again.text == first.text
+            assert certainties_of(again) == certainties_of(first)
+        }
+    }
+}
+
 test "a digit whitelist leaves nothing but digits" {
     provide { std.sys.Host } {
         let rec = load_model("/usr/share/tessdata/eng.traineddata")?

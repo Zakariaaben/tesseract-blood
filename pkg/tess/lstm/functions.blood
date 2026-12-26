@@ -14,6 +14,9 @@ priv const MAX_SOFTMAX_ACTIVATION: f32 = 86.0f32
 
 /// Precomputed 4096-entry lookup tables for `tanh` and `logistic` activations,
 /// matching Tesseract's `generate_lut.py` and `functions.h`.
+///
+/// Each table holds pairs of a value and the step to the next value. The last value is 1, with no
+/// step after it.
 pub struct LutTables {
     priv tanh_table: Vec<f32>
     priv logistic_table: Vec<f32>
@@ -21,82 +24,73 @@ pub struct LutTables {
 
 /// Builds the 4096-entry `tanh` and `logistic` tables in `f64`, narrowed to `f32`.
 pub fn LutTables.new() -> LutTables {
-    let tanh_table: Vec<f32> = Vec.with_capacity(LUT_SIZE)
-    let logistic_table: Vec<f32> = Vec.with_capacity(LUT_SIZE)
-    for i in 0..LUT_SIZE {
-        let x = i.to_f64() / 256.0f64
-        tanh_table.push(std.f64.tanh(x).to_f32())
-        logistic_table.push((1.0f64 / (1.0f64 + std.f64.exp(-x))).to_f32())
+    LutTables {
+        tanh_table: with_steps([std.f64.tanh(i.to_f64() / 256.0f64).to_f32() for i in 0..LUT_SIZE])
+        logistic_table: with_steps(
+            [(1.0f64 / (1.0f64 + std.f64.exp(-(i.to_f64() / 256.0f64)))).to_f32() for i in 0..LUT_SIZE],
+        )
     }
-    LutTables { tanh_table, logistic_table }
+}
+
+priv fn with_steps(values: [f32]) -> Vec<f32> {
+    let table: Vec<f32> = Vec.with_capacity(2 * values.len())
+    for i in 0..values.len() - 1 {
+        table.push(values[i])
+        table.push(values[i + 1] - values[i])
+    }
+    table.push(1.0)
+    table.push(0.0)
+    table
 }
 
 /// Evaluates `tanh(x)` using negative reflection, upper clamp, and linear interpolation.
 @inline
 pub fn LutTables.tanh(lut: LutTables, x: f32) -> f32 {
-    if x < 0.0f32 {
-        return -lut.tanh_nonneg(-x)
-    }
-    lut.tanh_nonneg(x)
-}
-
-@inline
-priv fn LutTables.tanh_nonneg(lut: LutTables, x: f32) -> f32 {
-    if x >= LUT_MAX_INPUT {
-        return 1.0f32
-    }
-    let scaled = x * LUT_SCALE
-    let idx = scaled.to_u64()
-    if idx >= LUT_SIZE - 1 {
-        return 1.0f32
-    }
-    let y0 = lut.tanh_table[idx]
-    let y1 = lut.tanh_table[idx + 1]
-    y0 + (y1 - y0) * (scaled - idx.to_f32())
+    if x < 0.0f32 { -lookup(lut.tanh_table, -x) } else { lookup(lut.tanh_table, x) }
 }
 
 /// Evaluates `1 / (1 + exp(-x))` using negative reflection, upper clamp, and linear interpolation.
 @inline
 pub fn LutTables.logistic(lut: LutTables, x: f32) -> f32 {
-    if x < 0.0f32 {
-        return 1.0f32 - lut.logistic_nonneg(-x)
-    }
-    lut.logistic_nonneg(x)
+    if x < 0.0f32 { 1.0f32 - lookup(lut.logistic_table, -x) } else { lookup(lut.logistic_table, x) }
 }
 
+/// Interpolates in one of the tables. `x` must not be negative.
 @inline
-priv fn LutTables.logistic_nonneg(lut: LutTables, x: f32) -> f32 {
+priv fn lookup(table: [f32], x: f32) -> f32 {
     if x >= LUT_MAX_INPUT {
         return 1.0f32
     }
     let scaled = x * LUT_SCALE
-    let idx = scaled.to_u64()
-    if idx >= LUT_SIZE - 1 {
-        return 1.0f32
-    }
-    let l0 = lut.logistic_table[idx]
-    let l1 = lut.logistic_table[idx + 1]
-    l0 + (l1 - l0) * (scaled - idx.to_f32())
+    let at = scaled.to_u64()
+    table[2 * at] + table[2 * at + 1] * (scaled - at.to_f32())
 }
 
 /// Applies LUT `tanh` in place to every element of `xs`.
 pub fn LutTables.tanh_in_place(lut: LutTables, mut xs: [f32]) {
-    for i in 0..xs.len() {
+    let table = lut.tanh_table.view_of()
+    let i: u64 = 0
+    while i + LANES <= xs.len() {
+        std.simd.f32x8.store_slice(tanh_lanes(table, std.simd.f32x8.load_slice(xs, i)), mut xs, i)
+        i += LANES
+    }
+    while i < xs.len() {
         xs[i] = lut.tanh(xs[i])
+        i += 1
     }
 }
 
 /// Applies LUT `logistic` in place to every element of `xs`.
 pub fn LutTables.logistic_in_place(lut: LutTables, mut xs: [f32]) {
-    for i in 0..xs.len() {
-        xs[i] = lut.logistic(xs[i])
+    let table = lut.logistic_table.view_of()
+    let i: u64 = 0
+    while i + LANES <= xs.len() {
+        std.simd.f32x8.store_slice(logistic_lanes(table, std.simd.f32x8.load_slice(xs, i)), mut xs, i)
+        i += LANES
     }
-}
-
-/// Computes `out[i] = tanh(u[i]) * v[i]` element-wise.
-pub fn LutTables.tanh_multiply(lut: LutTables, u: [f32], v: [f32], mut out: [f32]) {
-    for i in 0..out.len() {
-        out[i] = lut.tanh(u[i]) * v[i]
+    while i < xs.len() {
+        xs[i] = lut.logistic(xs[i])
+        i += 1
     }
 }
 
@@ -212,18 +206,37 @@ pub fn int_cast_rounded_f64(x: f64) -> i32 {
 
 /// Quantizes `src` floats in `[-1, 1]` to `i8` in `[-127, 127]`, matching `FloatToInt8VectorGeneric`.
 pub fn float_to_i8_vec(src: [f32], mut dst: [i8]) {
-    for i in 0..src.len() {
-        let scaled = src[i] * 127.0f32
-        let q = if scaled <= -127.0f32 {
-            -127i32
-        } else if scaled >= 127.0f32 {
-            127i32
-        } else if scaled.is_nan() {
-            0i32
-        } else {
-            int_cast_rounded_f32(scaled)
-        }
-        dst[i] = q.to_i8()
+    let i: u64 = 0
+    while i + LANES <= src.len() {
+        let values = quantize_lanes(std.simd.f32x8.load_slice(src, i)).to_array()
+        store_bytes(values, mut dst[i..i + LANES])
+        i += LANES
+    }
+    while i < src.len() {
+        dst[i] = quantize(src[i])
+        i += 1
+    }
+}
+
+@inline
+priv fn store_bytes(values: [i32; 8], mut dst: [i8]) {
+    for lane in 0..LANES {
+        dst[lane] = values[lane].to_i8()
+    }
+}
+
+/// Scales a value by 127 and rounds it to the nearest `i8`, but not -128. NaN gives 0.
+@inline
+priv fn quantize(x: f32) -> i8 {
+    let scaled = x * 127.0f32
+    if scaled <= -127.0f32 {
+        -127
+    } else if scaled >= 127.0f32 {
+        127
+    } else if scaled.is_nan() {
+        0
+    } else {
+        int_cast_rounded_f32(scaled).to_i8()
     }
 }
 

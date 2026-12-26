@@ -1,6 +1,3 @@
-// Kernel: matrix_dot_vector_i8 and matrix_dot_vector_f32 use std.simd.i8x16.sdot and std.simd.f32x8.fma with 4-row unrolling.
-// Reference: pkg/tess/lstm/weights.blood#matrix_dot_vector_i8_scalar
-// Test: pkg/tess/lstm/core_tests.blood#WeightMatrix SIMD matches scalar reference across aligned, unaligned, and -128 edge cases
 namespace tess.lstm
 
 /// Mode bit indicating quantized 8-bit integer weights (`kInt8Flag`).
@@ -12,28 +9,36 @@ priv const MODE_ADAM_FLAG: u8 = 4u8
 /// Mode bit indicating modern `f64`-serialized scales/weights (`kDoubleFlag`).
 priv const MODE_DOUBLE_FLAG: u8 = 128u8
 
+/// All bits of an `f64` but its sign.
+priv const F64_MAGNITUDE: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
 /// Maximum scale vector length accepted when deserializing quantized weight matrices.
 priv const MAX_SCALE_COUNT: u64 = 100_000_000
 
 /// Neural network weight matrix supporting quantized `i8` (with per-row scales)
 /// and `f32` storage, matching `tesseract::WeightMatrix`.
 /// Row `i` holds `cols - 1` input weights followed by the bias weight at column `cols - 1`.
+/// Both kinds of weights are kept in the order in which matrix products read them.
 pub struct WeightMatrix {
     priv int_mode: bool
     priv use_adam: bool
     priv rows: u64
     priv cols: u64
+    /// Packed as `PackedShape` tells.
     priv wi: Vec<i8>
+    /// One for each row, then zeros up to a multiple of 8.
     priv scales: Vec<f32>
+    /// Packed as `FloatShape` tells.
     priv wf: Vec<f32>
     priv float_from_int: bool
 }
 
-/// Builds a quantized `i8` `WeightMatrix`, validating dimensions and scale count.
+/// Builds a quantized `i8` `WeightMatrix` from weights given row by row, validating dimensions
+/// and scale count.
 pub fn WeightMatrix.from_i8(
     rows: u64,
     cols: u64,
-    move wi: Vec<i8>,
+    wi: [i8],
     move scales: Vec<f32>,
 ) -> WeightMatrix fails { Error } {
     if rows == 0 || cols == 0 {
@@ -46,9 +51,38 @@ pub fn WeightMatrix.from_i8(
     if scales.len() < rows {
         fail .InvalidWeightMatrix { reason: "scale vector shorter than output row count" }
     }
+    let bytes = [weight.to_u8() for weight in wi]
+    int_matrix(false, rows, cols, pack_i8(PackedShape { rows, cols }, bytes), move scales)
+}
+
+/// Builds a floating-point `f32` `WeightMatrix` from weights given row by row, validating
+/// dimensions.
+pub fn WeightMatrix.from_f32(rows: u64, cols: u64, wf: [f32]) -> WeightMatrix fails { Error } {
+    if rows == 0 || cols == 0 {
+        fail .InvalidWeightMatrix { reason: "weight matrix dimensions must be at least 1" }
+    }
+    let expected = rows * cols
+    if wf.len() != expected {
+        fail .DimensionMismatch { expected, actual: wf.len() }
+    }
+    float_matrix(false, rows, cols, pack_f32(FloatShape { rows, cols }, wf))
+}
+
+/// Wraps weights already packed as `PackedShape` tells. There is at least one scale for each row.
+priv fn int_matrix(
+    use_adam: bool,
+    rows: u64,
+    cols: u64,
+    move wi: Vec<i8>,
+    move scales: Vec<f32>,
+) -> WeightMatrix {
+    scales.truncate(rows)
+    for _ in rows..padded(rows) {
+        scales.push(0.0)
+    }
     WeightMatrix {
         int_mode: true
-        use_adam: false
+        use_adam
         rows
         cols
         wi
@@ -58,18 +92,11 @@ pub fn WeightMatrix.from_i8(
     }
 }
 
-/// Builds a floating-point `f32` `WeightMatrix`, validating dimensions.
-pub fn WeightMatrix.from_f32(rows: u64, cols: u64, move wf: Vec<f32>) -> WeightMatrix fails { Error } {
-    if rows == 0 || cols == 0 {
-        fail .InvalidWeightMatrix { reason: "weight matrix dimensions must be at least 1" }
-    }
-    let expected = rows * cols
-    if wf.len() != expected {
-        fail .DimensionMismatch { expected, actual: wf.len() }
-    }
+/// Wraps weights already packed as `FloatShape` tells.
+priv fn float_matrix(use_adam: bool, rows: u64, cols: u64, move wf: Vec<f32>) -> WeightMatrix {
     WeightMatrix {
         int_mode: false
-        use_adam: false
+        use_adam
         rows
         cols
         wi: []
@@ -115,22 +142,24 @@ pub fn WeightMatrix.num_inputs(w: WeightMatrix) -> u64 {
     if w.cols > 0 { w.cols - 1 } else { 0u64 }
 }
 
-/// Borrows the quantized weight buffer `[rows * cols]`.
+/// Quantized weight at `row` and `col`.
 @inline
-pub fn WeightMatrix.wi(w: WeightMatrix) -> [i8] {
-    w.wi.view_of()
+pub fn WeightMatrix.weight_i8(w: WeightMatrix, row: u64, col: u64) -> i8
+    requires row < w.rows && col < w.cols {
+    w.wi[position_i8(PackedShape { rows: w.rows, cols: w.cols }, row, col)]
+}
+
+/// Float weight at `row` and `col`.
+@inline
+pub fn WeightMatrix.weight_f32(w: WeightMatrix, row: u64, col: u64) -> f32
+    requires row < w.rows && col < w.cols {
+    w.wf[position_f32(FloatShape { rows: w.rows, cols: w.cols }, row, col)]
 }
 
 /// Borrows the per-row dequantization scales.
 @inline
 pub fn WeightMatrix.scales(w: WeightMatrix) -> [f32] {
-    w.scales.view_of()
-}
-
-/// Borrows the float weight buffer `[rows * cols]`.
-@inline
-pub fn WeightMatrix.wf(w: WeightMatrix) -> [f32] {
-    w.wf.view_of()
+    w.scales.view_of()[0..std.num.min(w.rows, w.scales.len())]
 }
 
 /// Deserializes a `WeightMatrix` in either modern (`kDoubleFlag`) or legacy (`!kDoubleFlag`)
@@ -153,7 +182,7 @@ pub fn WeightMatrix.parse(training: bool, mut r: tess.data.Reader) -> WeightMatr
         let _ = wm_read_i8(mut r)?
         let rows = d1.to_u64()
         let cols = d2.to_u64()
-        let wi = wm_read_i8_array(mut r, rows * cols)?
+        let wi = pack_i8(PackedShape { rows, cols }, wm_read_bytes(mut r, rows * cols)?)
 
         let num_scales = wm_read_u32(mut r)?.to_u64()
         if num_scales > MAX_SCALE_COUNT {
@@ -173,16 +202,7 @@ pub fn WeightMatrix.parse(training: bool, mut r: tess.data.Reader) -> WeightMatr
             }
             scales.push((val / 127.0f64).to_f32())
         }
-        return WeightMatrix {
-            int_mode: true
-            use_adam
-            rows
-            cols
-            wi
-            scales
-            wf: []
-            float_from_int: false
-        }
+        return int_matrix(use_adam, rows, cols, move wi, move scales)
     }
 
     let (rows, cols, wf) = read_f64_matrix_as_f32(mut r)?
@@ -192,16 +212,7 @@ pub fn WeightMatrix.parse(training: bool, mut r: tess.data.Reader) -> WeightMatr
             skip_matrix(mut r, 8)?
         }
     }
-    WeightMatrix {
-        int_mode: false
-        use_adam
-        rows
-        cols
-        wi: []
-        scales: []
-        wf
-        float_from_int: false
-    }
+    float_matrix(use_adam, rows, cols, move wf)
 }
 
 /// Materializes an `f32` copy of quantized `i8` weights so float inputs can be multiplied
@@ -211,199 +222,15 @@ pub fn WeightMatrix.init_float_from_int(mut w: WeightMatrix) {
         return
     }
     w.float_from_int = true
-    let total = w.rows * w.cols
-    w.wf.clear()
-    w.wf.reserve(total)
-    for i in 0..w.rows {
-        let scale = w.scales[i] * 127.0f32
-        let row_off = i * w.cols
-        for j in 0..w.cols {
-            w.wf.push(w.wi[row_off + j].to_f32() * scale)
+    let shape = FloatShape { rows: w.rows, cols: w.cols }
+    let wf: Vec<f32> = Vec.filled(packed_len_f32(shape), 0.0)
+    for row in 0..w.rows {
+        let scale = w.scales[row] * 127.0f32
+        for col in 0..w.cols {
+            wf[position_f32(shape, row, col)] = w.weight_i8(row, col).to_f32() * scale
         }
     }
-}
-
-/// Computes `out = W * u` for a quantized `i8` weight matrix and `i8` input vector `u`
-/// of length `cols - 1`, adding the implicit bias input `127` and multiplying by `scales[i]`.
-pub fn WeightMatrix.matrix_dot_vector_i8(w: WeightMatrix, u: [i8], mut out: [f32]) {
-    if w.rows == 0 || w.cols == 0 {
-        return
-    }
-    let cols = w.cols
-    let num_in = cols - 1
-    let wi = w.wi.view_of()
-    let scales = w.scales.view_of()
-    let i: u64 = 0
-
-    while i + 4 <= w.rows {
-        let off0 = i * cols
-        let off1 = off0 + cols
-        let off2 = off1 + cols
-        let off3 = off2 + cols
-        let row0 = wi[off0..off0 + cols]
-        let row1 = wi[off1..off1 + cols]
-        let row2 = wi[off2..off2 + cols]
-        let row3 = wi[off3..off3 + cols]
-
-        let acc0 = std.simd.i32x4.splat(0i32)
-        let acc1 = std.simd.i32x4.splat(0i32)
-        let acc2 = std.simd.i32x4.splat(0i32)
-        let acc3 = std.simd.i32x4.splat(0i32)
-        let j: u64 = 0
-        while j + 16 <= num_in {
-            let uv = std.simd.i8x16.load_slice(u, j)
-            acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load_slice(row0, j), uv)
-            acc1 = std.simd.i8x16.sdot(acc1, std.simd.i8x16.load_slice(row1, j), uv)
-            acc2 = std.simd.i8x16.sdot(acc2, std.simd.i8x16.load_slice(row2, j), uv)
-            acc3 = std.simd.i8x16.sdot(acc3, std.simd.i8x16.load_slice(row3, j), uv)
-            j += 16
-        }
-        let t0 = std.simd.i32x4.reduce_add(acc0)
-        let t1 = std.simd.i32x4.reduce_add(acc1)
-        let t2 = std.simd.i32x4.reduce_add(acc2)
-        let t3 = std.simd.i32x4.reduce_add(acc3)
-        while j < num_in {
-            let uj = u[j].to_i32()
-            t0 += row0[j].to_i32() * uj
-            t1 += row1[j].to_i32() * uj
-            t2 += row2[j].to_i32() * uj
-            t3 += row3[j].to_i32() * uj
-            j += 1
-        }
-        out[i] = (t0 + row0[num_in].to_i32() * 127i32).to_f32() * scales[i]
-        out[i + 1] = (t1 + row1[num_in].to_i32() * 127i32).to_f32() * scales[i + 1]
-        out[i + 2] = (t2 + row2[num_in].to_i32() * 127i32).to_f32() * scales[i + 2]
-        out[i + 3] = (t3 + row3[num_in].to_i32() * 127i32).to_f32() * scales[i + 3]
-        i += 4
-    }
-
-    while i < w.rows {
-        let off = i * cols
-        let row = wi[off..off + cols]
-        let acc = std.simd.i32x4.splat(0i32)
-        let j: u64 = 0
-        while j + 16 <= num_in {
-            let wv = std.simd.i8x16.load_slice(row, j)
-            let uv = std.simd.i8x16.load_slice(u, j)
-            acc = std.simd.i8x16.sdot(acc, wv, uv)
-            j += 16
-        }
-        let total = std.simd.i32x4.reduce_add(acc)
-        while j < num_in {
-            total += row[j].to_i32() * u[j].to_i32()
-            j += 1
-        }
-        out[i] = (total + row[num_in].to_i32() * 127i32).to_f32() * scales[i]
-        i += 1
-    }
-}
-
-/// Scalar reference for `WeightMatrix.matrix_dot_vector_i8`.
-priv fn matrix_dot_vector_i8_scalar(w: WeightMatrix, u: [i8], mut out: [f32]) {
-    if w.rows == 0 || w.cols == 0 {
-        return
-    }
-    let cols = w.cols
-    let num_in = cols - 1
-    for i in 0..w.rows {
-        let off = i * cols
-        let total = 0i32
-        for j in 0..num_in {
-            total += w.wi[off + j].to_i32() * u[j].to_i32()
-        }
-        out[i] = (total + w.wi[off + num_in].to_i32() * 127i32).to_f32() * w.scales[i]
-    }
-}
-
-/// Computes `out = W * u` for a float weight matrix (or int matrix after `init_float_from_int`)
-/// and `f32` input vector `u` of length `cols - 1`, adding the bias weight at `wf[i, cols - 1]`.
-pub fn WeightMatrix.matrix_dot_vector_f32(w: WeightMatrix, u: [f32], mut out: [f32]) {
-    if w.rows == 0 || w.cols == 0 {
-        return
-    }
-    let cols = w.cols
-    let num_in = cols - 1
-    let wf = w.wf.view_of()
-    let i: u64 = 0
-
-    while i + 4 <= w.rows {
-        let off0 = i * cols
-        let off1 = off0 + cols
-        let off2 = off1 + cols
-        let off3 = off2 + cols
-        let row0 = wf[off0..off0 + cols]
-        let row1 = wf[off1..off1 + cols]
-        let row2 = wf[off2..off2 + cols]
-        let row3 = wf[off3..off3 + cols]
-
-        let acc0 = std.simd.f32x8.splat(0.0f32)
-        let acc1 = std.simd.f32x8.splat(0.0f32)
-        let acc2 = std.simd.f32x8.splat(0.0f32)
-        let acc3 = std.simd.f32x8.splat(0.0f32)
-        let j: u64 = 0
-        while j + 8 <= num_in {
-            let uv = std.simd.f32x8.load_slice(u, j)
-            acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row0, j), uv, acc0)
-            acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row1, j), uv, acc1)
-            acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row2, j), uv, acc2)
-            acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row3, j), uv, acc3)
-            j += 8
-        }
-        let s0 = std.simd.f32x8.reduce_add(acc0)
-        let s1 = std.simd.f32x8.reduce_add(acc1)
-        let s2 = std.simd.f32x8.reduce_add(acc2)
-        let s3 = std.simd.f32x8.reduce_add(acc3)
-        while j < num_in {
-            let uj = u[j]
-            s0 += row0[j] * uj
-            s1 += row1[j] * uj
-            s2 += row2[j] * uj
-            s3 += row3[j] * uj
-            j += 1
-        }
-        out[i] = s0 + row0[num_in]
-        out[i + 1] = s1 + row1[num_in]
-        out[i + 2] = s2 + row2[num_in]
-        out[i + 3] = s3 + row3[num_in]
-        i += 4
-    }
-
-    while i < w.rows {
-        let off = i * cols
-        let row = wf[off..off + cols]
-        let acc = std.simd.f32x8.splat(0.0f32)
-        let j: u64 = 0
-        while j + 8 <= num_in {
-            let wv = std.simd.f32x8.load_slice(row, j)
-            let uv = std.simd.f32x8.load_slice(u, j)
-            acc = std.simd.f32x8.fma(wv, uv, acc)
-            j += 8
-        }
-        let sum = std.simd.f32x8.reduce_add(acc)
-        while j < num_in {
-            sum += row[j] * u[j]
-            j += 1
-        }
-        out[i] = sum + row[num_in]
-        i += 1
-    }
-}
-
-/// Scalar reference for `WeightMatrix.matrix_dot_vector_f32`.
-priv fn matrix_dot_vector_f32_scalar(w: WeightMatrix, u: [f32], mut out: [f32]) {
-    if w.rows == 0 || w.cols == 0 {
-        return
-    }
-    let cols = w.cols
-    let num_in = cols - 1
-    for i in 0..w.rows {
-        let off = i * cols
-        let sum = 0.0f32
-        for j in 0..num_in {
-            sum += w.wf[off + j] * u[j]
-        }
-        out[i] = sum + w.wf[off + num_in]
-    }
+    w.wf = move wf
 }
 
 priv fn parse_weight_matrix_old(
@@ -412,21 +239,15 @@ priv fn parse_weight_matrix_old(
     training: bool,
     mut r: tess.data.Reader,
 ) -> WeightMatrix fails { Error } {
-    let rows: u64 = 0
-    let cols: u64 = 0
-    let wi: Vec<i8> = []
-    let scales: Vec<f32> = []
-    let wf: Vec<f32> = []
-
-    if int_mode {
+    let matrix = if int_mode {
         let (d1, d2) = wm_read_matrix_dims(mut r, 1)?
         if d1 < 1 || d2 < 1 {
             fail .InvalidWeightMatrix { reason: "legacy int8 weight matrix dimensions must be at least 1" }
         }
         let _ = wm_read_i8(mut r)?
-        rows = d1.to_u64()
-        cols = d2.to_u64()
-        wi = wm_read_i8_array(mut r, rows * cols)?
+        let rows = d1.to_u64()
+        let cols = d2.to_u64()
+        let wi = pack_i8(PackedShape { rows, cols }, wm_read_bytes(mut r, rows * cols)?)
 
         let num_scales = wm_read_u32(mut r)?.to_u64()
         if num_scales > MAX_SCALE_COUNT {
@@ -438,7 +259,7 @@ priv fn parse_weight_matrix_old(
         if num_scales < rows {
             fail .InvalidWeightMatrix { reason: "legacy scale vector shorter than output row count" }
         }
-        scales = Vec.with_capacity(num_scales)
+        let scales: Vec<f32> = Vec.with_capacity(num_scales)
         for _ in 0..num_scales {
             let val = wm_read_f32(mut r)?
             if !val.is_finite() {
@@ -447,23 +268,25 @@ priv fn parse_weight_matrix_old(
             // Note: matching WeightMatrix::DeSerializeOld, legacy scales are NOT divided by 127.
             scales.push(val)
         }
+        int_matrix(use_adam, rows, cols, move wi, move scales)
     } else {
         let (d1, d2) = wm_read_matrix_dims(mut r, 4)?
         if d1 < 1 || d2 < 1 {
             fail .InvalidWeightMatrix { reason: "legacy float weight matrix dimensions must be at least 1" }
         }
         let _ = wm_read_f32(mut r)?
-        rows = d1.to_u64()
-        cols = d2.to_u64()
+        let rows = d1.to_u64()
+        let cols = d2.to_u64()
         let count = rows * cols
-        wf = Vec.with_capacity(count)
+        let weights: Vec<f32> = Vec.with_capacity(count)
         for _ in 0..count {
             let val = wm_read_f32(mut r)?
             if !val.is_finite() {
                 fail .InvalidWeightMatrix { reason: "legacy weight value is not finite" }
             }
-            wf.push(val)
+            weights.push(val)
         }
+        float_matrix(use_adam, rows, cols, pack_f32(FloatShape { rows, cols }, weights))
     }
 
     if training {
@@ -471,19 +294,10 @@ priv fn parse_weight_matrix_old(
         skip_matrix(mut r, 4)?
         skip_matrix(mut r, 4)?
     }
-
-    WeightMatrix {
-        int_mode
-        use_adam
-        rows
-        cols
-        wi
-        scales
-        wf
-        float_from_int: false
-    }
+    matrix
 }
 
+/// Reads `f64` weights given row by row and packs them as `f32`.
 priv fn read_f64_matrix_as_f32(mut r: tess.data.Reader) -> (u64, u64, Vec<f32>) fails { Error } {
     let (d1, d2) = wm_read_matrix_dims(mut r, 8)?
     if d1 < 1 || d2 < 1 {
@@ -492,16 +306,43 @@ priv fn read_f64_matrix_as_f32(mut r: tess.data.Reader) -> (u64, u64, Vec<f32>) 
     let _ = wm_read_f64(mut r)?
     let rows = d1.to_u64()
     let cols = d2.to_u64()
-    let count = rows * cols
-    let wf: Vec<f32> = Vec.with_capacity(count)
-    for _ in 0..count {
-        let val = wm_read_f64(mut r)?
-        if !fits_f32(val) {
+    let is_big_endian = r.is_big_endian()
+    let bytes = wm_read_bytes(mut r, rows * cols * 8)?
+    let shape = FloatShape { rows, cols }
+    let packed: Vec<f32> = Vec.filled(packed_len_f32(shape), 0.0)
+    let line: Vec<f32> = Vec.filled(cols, 0.0)
+    for row in 0..rows {
+        let source = bytes[row * cols * 8..(row + 1) * cols * 8]
+        if !narrow_f64_line(source, is_big_endian, mut line[0..cols]) {
             fail .InvalidWeightMatrix { reason: "weight value is not finite or overflows f32" }
         }
-        wf.push(val.to_f32())
+        put_f32_row(shape, row, line, mut packed[0..packed.len()])
     }
-    (rows, cols, move wf)
+    (rows, cols, move packed)
+}
+
+/// Converts a row of serialized `f64` values. Returns false if one of them does not fit an `f32`.
+priv fn narrow_f64_line(source: [u8], is_big_endian: bool, mut line: [f32]) -> bool
+    requires source.len() == line.len() * 8 {
+    if is_big_endian {
+        for col in 0..line.len() {
+            let value = std.f64.from_bits(std.bytes.load_u64_be(source, col * 8))
+            if !fits_f32(value) {
+                return false
+            }
+            line[col] = value.to_f32()
+        }
+        return true
+    }
+    // Looking at the greatest magnitude once per row, rather than at each value, lets the loop run
+    // on vectors. As bits, magnitudes order like the values, with infinity and NaN at the top.
+    let greatest: u64 = 0
+    for col in 0..line.len() {
+        let bits = std.bytes.load_u64_le(source, col * 8)
+        greatest = std.num.max(greatest, bits & F64_MAGNITUDE)
+        line[col] = std.f64.from_bits(bits).to_f32()
+    }
+    fits_f32(std.f64.from_bits(greatest))
 }
 
 priv fn skip_matrix(mut r: tess.data.Reader, elem_size: u64) fails { Error } {
@@ -518,7 +359,7 @@ priv fn skip_matrix(mut r: tess.data.Reader, elem_size: u64) fails { Error } {
 @inline
 priv fn fits_f32(value: f64) -> bool {
     let bits = std.f64.to_bits(value)
-    let mag_bits = bits & 0x7FFF_FFFF_FFFF_FFFFu64
+    let mag_bits = bits & F64_MAGNITUDE
     let max_bits = std.f64.to_bits(std.f32.MAX.to_f64())
     mag_bits <= max_bits
 }
@@ -543,8 +384,8 @@ priv fn wm_read_f64(mut r: tess.data.Reader) -> f64 fails { Error } {
     try { r.next_f64()? } catch { e => fail .Data(e) }
 }
 
-priv fn wm_read_i8_array(mut r: tess.data.Reader, count: u64) -> Vec<i8> fails { Error } {
-    try { r.next_i8_array(count)? } catch { e => fail .Data(e) }
+priv fn wm_read_bytes(mut r: tess.data.Reader, count: u64) -> [u8] fails { Error } {
+    try { r.next_bytes(count)? } catch { e => fail .Data(e) }
 }
 
 priv fn wm_read_matrix_dims(mut r: tess.data.Reader, elem_size: u64) -> (u32, u32) fails { Error } {

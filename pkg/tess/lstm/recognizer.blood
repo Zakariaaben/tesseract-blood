@@ -76,6 +76,8 @@ pub fn DictOptions.none() -> DictOptions {
 }
 
 /// Top-level single-line LSTM recognizer matching `tesseract::LSTMRecognizer`.
+///
+/// Keeps its buffers, so reuse one recognizer for all lines.
 pub struct Recognizer {
     priv network: Network
     priv unicharset: tess.data.Unicharset
@@ -84,6 +86,8 @@ pub struct Recognizer {
     priv dict: tess.dict.Dict
     priv search: BeamSearch
     priv lut: LutTables
+    /// Tensors of earlier lines, to use their buffers again.
+    priv spare: Vec<NetworkIo>
     priv network_str: str
     priv training_flags: i32
     priv training_iteration: i32
@@ -174,6 +178,7 @@ pub fn Recognizer.from_tessdata_with_dict(
         dict
         search: BeamSearch.new()
         lut: LutTables.new()
+        spare: []
         network_str
         training_flags
         training_iteration
@@ -415,7 +420,11 @@ priv fn recognize_words(
     let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
     let scale_factor = rec.network.x_scale_factor().to_f32() / im_factor
     let line = run_network(mut rec, prescaled, options.invert_threshold, false)?
-    decode_words(mut rec, line.outputs, scale_factor, line_box, options)?
+    let words = decode_words(mut rec, line.outputs, scale_factor, line_box, options)?
+    let LineOutputs { inputs, outputs, .. } = move line
+    rec.spare.push(move inputs)
+    rec.spare.push(move outputs)
+    words
 }
 
 /// Searches network outputs for words, from left to right.
@@ -505,8 +514,8 @@ priv fn run_network(
     let use_int_input = rec.int_input()
     let null_char = rec.null_char.to_u32()
 
-    let inputs = NetworkIo.new()
-    let outputs = NetworkIo.new()
+    let inputs = take_tensor(mut rec.spare)
+    let outputs = take_tensor(mut rec.spare)
     let rand = rec.seeded_rand()
     prepare_pix_input(input_shape, prescaled, use_int_input, mut rand, mut inputs)?
     rec.network.forward(inputs, rec.lut, mut rand, mut outputs)?
@@ -518,20 +527,29 @@ priv fn run_network(
         return LineOutputs { inputs, outputs, inverted: false }
     }
 
-    let inv_inputs = NetworkIo.new()
-    let inv_outputs = NetworkIo.new()
+    let inv_inputs = take_tensor(mut rec.spare)
+    let inv_outputs = take_tensor(mut rec.spare)
     let inv_rand = rec.seeded_rand()
     prepare_pix_input(input_shape, prescaled.inverted(), use_int_input, mut inv_rand, mut inv_inputs)?
     rec.network.forward(inv_inputs, rec.lut, mut inv_rand, mut inv_outputs)?
     let (_, inv_mean, _) = inv_outputs.output_stats(null_char)
     if inv_mean > pos_mean {
+        rec.spare.push(move inputs)
+        rec.spare.push(move outputs)
         return LineOutputs { inputs: inv_inputs, outputs: inv_outputs, inverted: true }
     }
+    rec.spare.push(move inv_inputs)
+    rec.spare.push(move inv_outputs)
     if re_invert {
         let re_rand = rec.seeded_rand()
         rec.network.forward(inputs, rec.lut, mut re_rand, mut outputs)?
     }
     LineOutputs { inputs, outputs, inverted: false }
+}
+
+/// Takes a tensor whose buffers can be used again, or makes a new one.
+priv fn take_tensor(mut spare: Vec<NetworkIo>) -> NetworkIo {
+    spare.pop() catch { std.NotFound { .. } => NetworkIo.new() }
 }
 
 /// Random source for one pass over the network, always starting from the model's own seed.

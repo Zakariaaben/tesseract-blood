@@ -84,14 +84,79 @@ test "LutTables tanh and logistic match C++ LUT interpolation and clamping" {
     lut.logistic_in_place(mut y_slice)
     assert y_slice[0] == 0.5f32 && y_slice[3] == 1.0f32 && y_slice[4] == 0.0f32
 
-    let u: Vec<f32> = [0.5f32, -1.25f32, 16.0f32]
-    let v: Vec<f32> = [2.0f32, -4.0f32, 3.5f32]
-    let prod: Vec<f32> = [0.0f32, 0.0f32, 0.0f32]
-    let p_slice = prod.slice_mut(0, prod.len())
-    lut.tanh_multiply(u.view_of(), v.view_of(), mut p_slice)
-    assert_f32_near(prod[0], 0.462117165f32 * 2.0f32, 1e-6f32)
-    assert_f32_near(prod[1], -0.848283648f32 * -4.0f32, 1e-6f32)
-    assert_f32_near(prod[2], 3.5f32, 1e-6f32)
+}
+
+/// Values around the edges of table cells, around rounding steps, and beyond all limits.
+priv fn tricky_values() -> Vec<f32> {
+    let values: Vec<f32> = [
+        0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 15.99609375, -15.99609375, 15.996093, 16.0, -16.0, 1e-30, -1e-30,
+        300.0, -300.0, std.f32.MAX, -std.f32.MAX, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN,
+    ]
+    for step in -130i32..=130 {
+        values.push((step.to_f32() + 0.5) / 127.0)
+        values.push(step.to_f32() / 256.0)
+    }
+    let rng = TessRand.from_seed(7)
+    for _ in 0..1000 {
+        values.push(rng.signed_rand(20.0).to_f32())
+        values.push(rng.signed_rand(1.0).to_f32())
+    }
+    values
+}
+
+/// Fails unless both are equal, or both are NaN.
+priv fn assert_same_floats(actual: [f32], expected: [f32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i] || (actual[i].is_nan() && expected[i].is_nan())
+    }
+}
+
+test "vector activations, quantization, and cell updates match scalar references bit for bit" {
+    let lut = LutTables.new()
+    let values = tricky_values()
+    let count = values.len()
+    // Leave some values for the scalar rest.
+    assert count % LANES != 0
+
+    let tanh = values.clone()
+    lut.tanh_in_place(mut tanh[0..count])
+    assert_same_floats(tanh, [lut.tanh(x) for x in values])
+    let logistic = values.clone()
+    lut.logistic_in_place(mut logistic[0..count])
+    assert_same_floats(logistic, [lut.logistic(x) for x in values])
+    let bytes: Vec<i8> = Vec.filled(count, 99)
+    float_to_i8_vec(values, mut bytes[0..count])
+    assert bytes == [quantize(x) for x in values]
+
+    // Each gate sees the values in another order, over many timesteps, so that states reach the
+    // clipping limits too.
+    let cells: u64 = 48
+    let gates: Vec<f32> = Vec.filled(5 * cells, 0.0)
+    let rng = TessRand.from_seed(99)
+    for has_above in [false, true] {
+        let states: Vec<f32> = [rng.signed_rand(120.0).to_f32() for _ in 0..cells]
+        let outputs: Vec<f32> = Vec.filled(cells, 0.0)
+        let expected_states = states.clone()
+        let expected_outputs = outputs.clone()
+        let clipped: u64 = 0
+        for _ in 0..200 {
+            for i in 0..gates.len() {
+                gates[i] = rng.signed_rand(9.0).to_f32() + (if i < 3 * cells { 6.0f32 } else { 0.0f32 })
+            }
+            let above: Vec<f32> = if has_above { [rng.signed_rand(90.0).to_f32() for _ in 0..cells] } else { [] }
+            update_cells(lut, gates, above, mut states[0..cells], mut outputs[0..cells])
+            update_cells_scalar(lut, gates, above, mut expected_states[0..cells], mut expected_outputs[0..cells])
+            assert_same_floats(states, expected_states)
+            assert_same_floats(outputs, expected_outputs)
+            for state in states {
+                if std.f32.abs(state) == LSTM_STATE_CLIP {
+                    clipped += 1
+                }
+            }
+        }
+        assert clipped > 0
+    }
 }
 
 test "activation helpers, softmax_in_place, float_to_i8_vec, and code_in_binary" {
@@ -404,14 +469,16 @@ test "WeightMatrix parse modern int8, modern float with training skip, legacy fo
     let wm_i8 = WeightMatrix.parse(false, mut r1)?
     assert r1.is_empty()
     assert wm_i8.is_int_mode() && wm_i8.rows() == 2 && wm_i8.cols() == 3 && wm_i8.num_inputs() == 2
+    assert [wm_i8.weight_i8(0, col) for col in 0u64..3] == [10i8, -20, 5]
+    assert [wm_i8.weight_i8(1, col) for col in 0u64..3] == [-128i8, 127, -1]
     assert_f32_near(wm_i8.scales()[0], 0.1f32, 1e-6f32)
     assert_f32_near(wm_i8.scales()[1], 0.2f32, 1e-6f32)
 
     // init_float_from_int reproduces scales * 127 * wi.
     wm_i8.init_float_from_int()
     assert wm_i8.is_float_from_int()
-    assert_f32_near(wm_i8.wf()[0], 10.0f32 * 12.7f32, 1e-4f32)
-    assert_f32_near(wm_i8.wf()[3], -128.0f32 * 25.4f32, 1e-3f32)
+    assert_f32_near(wm_i8.weight_f32(0, 0), 10.0f32 * 12.7f32, 1e-4f32)
+    assert_f32_near(wm_i8.weight_f32(1, 0), -128.0f32 * 25.4f32, 1e-3f32)
 
     // 2. Modern float with training=true and use_adam=true (mode = 4 | 128 = 132).
     let w2 = std.bytes.Bytes.new()
@@ -439,7 +506,7 @@ test "WeightMatrix parse modern int8, modern float with training skip, legacy fo
     let wm_f = WeightMatrix.parse(true, mut r2)?
     assert r2.is_empty()
     assert !wm_f.is_int_mode() && wm_f.use_adam()
-    assert wm_f.wf()[0] == 1.5f32 && wm_f.wf()[1] == -0.25f32
+    assert wm_f.weight_f32(0, 0) == 1.5f32 && wm_f.weight_f32(0, 1) == -0.25f32
 
     // 3. Legacy int8 (mode = 1, !kDoubleFlag): f32 scales NOT divided by 127.
     let w3 = std.bytes.Bytes.new()
@@ -481,7 +548,7 @@ test "WeightMatrix parse modern int8, modern float with training skip, legacy fo
     let r3b = tess.data.Reader.new(b3b)
     let wm_old_f = WeightMatrix.parse(true, mut r3b)?
     assert r3b.is_empty()
-    assert !wm_old_f.is_int_mode() && wm_old_f.wf()[0] == 2.25f32 && wm_old_f.wf()[1] == -0.75f32
+    assert !wm_old_f.is_int_mode() && wm_old_f.weight_f32(0, 0) == 2.25f32 && wm_old_f.weight_f32(0, 1) == -0.75f32
 
     // 3c. Big-endian modern float weight matrix.
     let w_be = std.bytes.Bytes.new()
@@ -494,7 +561,7 @@ test "WeightMatrix parse modern int8, modern float with training skip, legacy fo
     let b_be = std.bytes.Bytes.into_vec(move w_be)
     let r_be = tess.data.Reader.with_endian(b_be, true)
     let wm_be = WeightMatrix.parse(false, mut r_be)?
-    assert wm_be.wf()[0] == -3.5f32 && wm_be.wf()[1] == 0.125f32
+    assert wm_be.weight_f32(0, 0) == -3.5f32 && wm_be.weight_f32(0, 1) == 0.125f32
 
     // 4. Reject NaN, overflowing f64 (> f32::MAX), 0-dim, insufficient scales, and truncated streams.
     let bad_nan = std.bytes.Bytes.new()
@@ -555,80 +622,74 @@ test "WeightMatrix parse modern int8, modern float with training skip, legacy fo
     let u_f: Vec<f32> = [50.0f32 / 127.0f32, -80.0f32 / 127.0f32]
     let out_i: Vec<f32> = [0.0f32, 0.0f32]
     let out_f: Vec<f32> = [0.0f32, 0.0f32]
-    let oi_s = out_i.slice_mut(0, 2)
-    let of_s = out_f.slice_mut(0, 2)
-    wm_i8.matrix_dot_vector_i8(u_i.view_of(), mut oi_s)
-    wm_i8.matrix_dot_vector_f32(u_f.view_of(), mut of_s)
+    let paired = PairedInput.new()
+    paired.set(u_i)
+    wm_i8.matrix_dot_vector_i8(paired, false, mut out_i[0..2])
+    wm_i8.matrix_dot_vector_f32(u_f, false, mut out_f[0..2])
     assert_f32_near(out_f[0], out_i[0], 1e-3f32)
     assert_f32_near(out_f[1], out_i[1], 1e-3f32)
 }
 
+/// Checks the `i8` product of `w` and `u` against the scalar reference.
+priv fn assert_same_i8_products(w: WeightMatrix, mut paired: PairedInput, u: [i8]) {
+    paired.set(u)
+    let expected: Vec<f32> = Vec.filled(w.rows(), 0.0)
+    matrix_dot_vector_i8_scalar(w, u, mut expected[0..expected.len()])
+    let exact: Vec<f32> = Vec.filled(w.rows(), 9.0)
+    w.matrix_dot_vector_i8(paired, false, mut exact[0..exact.len()])
+    assert exact == expected
+    let roomy: Vec<f32> = Vec.filled(padded(w.rows()), 9.0)
+    w.matrix_dot_vector_i8(paired, true, mut roomy[0..roomy.len()])
+    assert roomy.view_of()[0..expected.len()] == expected.view_of()
+}
+
 test "WeightMatrix SIMD matches scalar reference across aligned, unaligned, and -128 edge cases" {
-    let lengths: [u64; 12] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 96, 129, 512]
-    let row_counts: [u64; 4] = [1, 3, 4, 7]
+    let lengths: [u64; 13] = [0, 1, 7, 8, 9, 15, 16, 17, 31, 33, 96, 129, 512]
+    let row_counts: [u64; 10] = [1, 3, 4, 7, 8, 16, 31, 32, 40, 111]
     let rng = TessRand.from_seed(12_345u64)
+    // One input for all, so that nothing may be left over from longer ones.
+    let paired = PairedInput.new()
 
     for num_in in lengths {
         let cols = num_in + 1
-        // Build mixed inputs and extreme -128 inputs.
-        let u_i8: Vec<i8> = Vec.with_capacity(num_in)
-        let u_neg128: Vec<i8> = Vec.with_capacity(num_in)
-        let u_f32: Vec<f32> = Vec.with_capacity(num_in)
-        for j in 0..num_in {
-            let rv = (rng.next_i32() % 256) - 128
-            u_i8.push(rv.to_i8())
-            u_neg128.push(-128i8)
-            u_f32.push(rng.signed_rand(1.0f64).to_f32())
-            let _ = j
-        }
+        let u_i8 = [random_i8(mut rng) for _ in 0..num_in]
+        let u_sparse = [if rng.next_i32() % 3 == 0 { random_i8(mut rng) } else { 0i8 } for _ in 0..num_in]
+        let u_neg128: Vec<i8> = Vec.filled(num_in, -128)
+        let u_f32 = [rng.signed_rand(1.0f64).to_f32() for _ in 0..num_in]
 
         for rows in row_counts {
-            let wi_mix: Vec<i8> = Vec.with_capacity(rows * cols)
-            let wi_neg128: Vec<i8> = Vec.with_capacity(rows * cols)
-            let scales: Vec<f32> = Vec.with_capacity(rows)
-            let wf: Vec<f32> = Vec.with_capacity(rows * cols)
+            let scales = [(0.001f64 * (i + 1).to_f64()).to_f32() for i in 0..rows]
+            let wi_mix = [random_i8(mut rng) for _ in 0..rows * cols]
+            let wi_neg128: Vec<i8> = Vec.filled(rows * cols, -128)
+            let wf = [rng.signed_rand(0.5f64).to_f32() for _ in 0..rows * cols]
 
-            for i in 0..rows {
-                scales.push((0.001f64 * (i + 1).to_f64()).to_f32())
-                for j in 0..cols {
-                    let rv = (rng.next_i32() % 256) - 128
-                    wi_mix.push(rv.to_i8())
-                    wi_neg128.push(-128i8)
-                    wf.push(rng.signed_rand(0.5f64).to_f32())
-                    let _ = j
+            let wm_mix = WeightMatrix.from_i8(rows, cols, wi_mix, scales.clone())?
+            let wm_f32 = WeightMatrix.from_f32(rows, cols, wf)?
+            for row in 0..rows {
+                for col in 0..cols {
+                    assert wm_mix.weight_i8(row, col) == wi_mix[row * cols + col]
+                    assert wm_f32.weight_f32(row, col) == wf[row * cols + col]
                 }
             }
-
-            let wm_mix = WeightMatrix.from_i8(rows, cols, move wi_mix, scales.clone())?
-            let out_simd: Vec<f32> = Vec.filled(rows, 0.0f32)
-            let out_ref: Vec<f32> = Vec.filled(rows, 0.0f32)
-            let s_slice = out_simd.slice_mut(0, rows)
-            let r_slice = out_ref.slice_mut(0, rows)
-            wm_mix.matrix_dot_vector_i8(u_i8.view_of(), mut s_slice)
-            matrix_dot_vector_i8_scalar(wm_mix, u_i8.view_of(), mut r_slice)
-            for i in 0..rows {
-                assert out_simd[i] == out_ref[i]
-            }
-
+            assert_same_i8_products(wm_mix, mut paired, u_i8)
+            assert_same_i8_products(wm_mix, mut paired, u_sparse)
+            assert_same_i8_products(wm_mix, mut paired, Vec.filled(num_in, 0i8))
             // Extreme -128 * -128 saturation guard test.
-            let wm_edge = WeightMatrix.from_i8(rows, cols, move wi_neg128, move scales)?
-            let e_simd = out_simd.slice_mut(0, rows)
-            let e_ref = out_ref.slice_mut(0, rows)
-            wm_edge.matrix_dot_vector_i8(u_neg128.view_of(), mut e_simd)
-            matrix_dot_vector_i8_scalar(wm_edge, u_neg128.view_of(), mut e_ref)
-            for i in 0..rows {
-                assert out_simd[i] == out_ref[i]
-            }
+            let wm_edge = WeightMatrix.from_i8(rows, cols, wi_neg128, move scales)?
+            assert_same_i8_products(wm_edge, mut paired, u_neg128)
 
-            // f32 SIMD (f32x8.fma) vs scalar reference.
-            let wm_f32 = WeightMatrix.from_f32(rows, cols, move wf)?
-            let f_simd = out_simd.slice_mut(0, rows)
-            let f_ref = out_ref.slice_mut(0, rows)
-            wm_f32.matrix_dot_vector_f32(u_f32.view_of(), mut f_simd)
-            matrix_dot_vector_f32_scalar(wm_f32, u_f32.view_of(), mut f_ref)
-            for i in 0..rows {
-                assert_f32_near(out_simd[i], out_ref[i], 1e-4f32)
+            // The order of additions is part of the contract, so the results are equal, not near.
+            let expected: Vec<f32> = Vec.filled(rows, 0.0f32)
+            matrix_dot_vector_f32_scalar(wm_f32, u_f32, mut expected[0..rows])
+            for backwards in [false, true] {
+                let actual: Vec<f32> = Vec.filled(rows, 9.0f32)
+                wm_f32.matrix_dot_vector_f32(u_f32, backwards, mut actual[0..rows])
+                assert actual == expected
             }
         }
     }
+}
+
+priv fn random_i8(mut rng: TessRand) -> i8 {
+    ((rng.next_i32() % 256) - 128).to_i8()
 }
