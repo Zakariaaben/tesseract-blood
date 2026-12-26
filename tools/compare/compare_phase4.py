@@ -396,7 +396,10 @@ def load_pages(manifest_path: Path, use_source_tif: bool) -> list[dict[str, Any]
         chosen = entry["source_tif"] if (use_source_tif and entry.get("source_tif")) else entry["image"]
         img_path = Path(chosen)
         if not img_path.is_absolute():
-            img_path = ROOT / img_path
+            # A worktree has no downloads of its own, so `--manifest` may name another checkout.
+            # Its paths are relative to that checkout's root, which holds `testdata/`.
+            roots = [ROOT, *manifest_path.resolve().parents]
+            img_path = next((r / img_path for r in roots if (r / img_path).is_file()), ROOT / img_path)
         pages.append(
             {
                 "id": entry["id"],
