@@ -105,14 +105,21 @@ pub fn Model.detect_blobs(model: Model, blobs: [Blob]) -> Detection fails { Erro
     }
     let scores = Scores.new(model.scripts.names.len())
     let scratch = MatchScratch.new()
+    let polygon = BlobPolygon.new()
+    let runs: Vec<EdgeRun> = Vec.with_capacity(128)
     let upright = BlobPolygon.new()
     let features = BlobFeatures.new()
-    let choices: [Vec<CharChoice>; 4] = [[], [], [], []]
+    let choices: [Vec<CharChoice>; 4] = [
+        Vec.with_capacity(MAX_CHOICES),
+        Vec.with_capacity(MAX_CHOICES),
+        Vec.with_capacity(MAX_CHOICES),
+        Vec.with_capacity(MAX_CHOICES),
+    ]
     let sequence = QrSequence.new(blobs.len())
     // Tesseract tests for an early stop after each component, but its test never succeeds.
     for _ in 0..num_samples {
         let .Some(index) = sequence.next() else { break }
-        let polygon = BlobPolygon.from_blob(blobs[index])
+        approximate_blob_into(blobs[index], mut polygon, mut runs)
         for turns in 0..4u32 {
             let slot = turns.to_u64()
             choices[slot].clear()
@@ -315,23 +322,39 @@ pub fn Scores.add_orientation(mut s: Scores, choices: [Vec<CharChoice>; 4]) {
 /// Adds one component's vote for a script in one orientation, unless its best matches come from
 /// different scripts (`ScriptDetector::detect_blob`).
 pub fn Scores.add_script(mut s: Scores, orientation: u64, choices: Vec<CharChoice>, table: ScriptTable) {
-    let seen: Vec<u64> = []
+    // `s.num_scripts <= MAX_SCRIPTS (120) < 128`, so a 128-bit bitset tracks every seen script.
+    let seen_lo: u64 = 0
+    let seen_hi: u64 = 0
+    let has_seen = false
     let num_close: u64 = 0
     let best = CharChoice { unichar_id: 0, certainty: 0.0, is_fraktur: false }
     let best_script: u64 = 0
     for choice in choices {
         let script = table.of_unichar[choice.unichar_id.to_u64()].to_u64()
-        if script >= s.num_scripts || seen.contains(script) {
+        if script >= s.num_scripts {
             continue
         }
-        if seen.is_empty() {
+        if script < 64 {
+            let bit = 1u64 << script
+            if (seen_lo & bit) != 0 {
+                continue
+            }
+            seen_lo |= bit
+        } else {
+            let bit = 1u64 << (script - 64)
+            if (seen_hi & bit) != 0 {
+                continue
+            }
+            seen_hi |= bit
+        }
+        if !has_seen {
+            has_seen = true
             best = choice
             best_script = script
             num_close = 1
         } else if -choice.certainty < -best.certainty + AMBIGUITY_MARGIN {
             num_close += 1
         }
-        seen.push(script)
         // Digits look like single Latin letters, so they end the search.
         if table.is_single_byte[best.unichar_id.to_u64()] && table.starts_with_digit[choice.unichar_id.to_u64()] {
             break

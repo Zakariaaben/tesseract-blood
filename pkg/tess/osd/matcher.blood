@@ -1,3 +1,6 @@
+// Kernel: count_pruner_weights_simd uses std.simd.u32x8 two-level SWAR accumulation to sum 128 two-bit class weights per vector load.
+// Reference: pkg/tess/osd/matcher.blood#count_pruner_weights_scalar
+// Test: pkg/tess/osd/osd_tests.blood#SIMD pruner weight counting matches scalar reference across feature counts and alignments
 namespace tess.osd
 
 /// Weight of the normalization penalty in the class pruner (`classify_class_pruner_multiplier`).
@@ -45,6 +48,13 @@ priv const MAX_DISTANCE: i32 = 16_383
 /// Evidence slots per proto (`MAX_PROTO_INDEX`).
 priv const PROTO_EVIDENCE_SLOTS: u64 = 24
 
+/// `u64` words per proto pruner: 3 axes of 64 buckets holding 64 proto bits each.
+priv const PROTO_PRUNER_U64S: u64 = 192
+
+/// Slice length of `proto_evidence` for single-proto-set fast paths (`64 * 24 + 256`),
+/// large enough for LLVM to prove `(index & 63) * 24 + (k: u8) < 1792` without runtime checks.
+priv const SINGLE_SET_PE_LEN: u64 = 1792
+
 /// Unichar id of the space, which stands for noise (`UNICHAR_SPACE`).
 priv const SPACE_ID: u32 = 0
 
@@ -70,15 +80,61 @@ priv enum ClassKind {
     Digit
 }
 
+/// Feature coordinates pre-indexed for the integer matcher inner loop.
+@derive(Copy)
+priv struct PreFeature {
+    x_bucket: u8
+    y_bucket: u8
+    theta_bucket: u8
+    theta: u8
+    fx2: i16
+    fy: i16
+}
+
+/// Compact matcher-ready prototype packing geometry, clamped slot count, and config mask
+/// into a single cache-friendly record.
+@derive(Copy)
+priv struct MatchProto {
+    a: i16
+    b: i16
+    c512: i32
+    configs: u32
+    angle: u8
+    slots: u8
+}
+
+/// Candidate class that passed the running pruner threshold.
+@derive(Copy)
+priv struct PruneCandidate {
+    id: u64
+    count: i32
+}
+
 /// Pre-trained data for the static classifier: templates, expected feature counts,
 /// normalization prototypes, and the character properties that restrict matches.
 pub struct StaticClassifier {
     priv templates: IntTemplates
     priv cutoffs: Vec<u16>
     priv norm_protos: Vec<NormProto>
+    /// Normalization prototypes grouped by class id for O(1) lazy lookup.
+    priv norm_by_class: Vec<NormProto>
+    priv norm_start: Vec<u32>
+    priv norm_count: Vec<u32>
+    /// 64-bit packed proto pruners (`192` `u64` words per proto set) for single-load lookup.
+    priv proto_pruners_u64: Vec<u64>
+    /// Matcher-ready packed prototypes aligned 1:1 with `templates.protos`.
+    priv match_protos: Vec<MatchProto>
+    /// Exact upper bound on proto evidence (`255 * sum(slots)`) over configurations of a
+    /// single-set class, and shortest config length, for sound early abort in `match_class`.
+    priv max_proto_sum: Vec<i32>
+    priv min_config_len: Vec<u16>
     priv kinds: Vec<ClassKind>
     priv fragments: Vec<bool>
-    priv similarity: Vec<u8>
+    /// `-1` for non-fragment classes and `0` for fragments, for branchless SIMD masking.
+    priv non_frag_mask: Vec<i32>
+    priv similarity: [u8; 513]
+    /// Precomputed `min(magnitude((d as i8) * 256), 16383)^2` for each byte delta `0..255`.
+    priv angle_sq: [u32; 256]
 }
 
 /// Combines parsed template tables, checking that they describe the same classes.
@@ -95,13 +151,48 @@ pub fn StaticClassifier.new(
     if cutoffs.len() != unicharset.len() {
         fail .MalformedCutoffs { reason: "cutoff table does not cover the unicharset" }
     }
+    let norm_count: Vec<u32> = Vec.filled(num_classes, 0u32)
     for proto in norm_protos {
-        if proto.class_id.to_u64() >= unicharset.len() {
+        let cid = proto.class_id.to_u64()
+        if cid >= unicharset.len() {
             fail .MalformedNormProto { reason: "prototype for an unknown character" }
         }
+        if cid < num_classes {
+            norm_count[cid] += 1
+        }
     }
+    let norm_start: Vec<u32> = Vec.with_capacity(num_classes)
+    let total_indexed: u64 = 0
+    for id in 0..num_classes {
+        norm_start.push(total_indexed.to_u32())
+        total_indexed += norm_count[id].to_u64()
+    }
+    let empty_norm = NormProto { class_id: 0, mean: [0.0f32; 4], weight: [0.0f32; 4] }
+    let norm_by_class: Vec<NormProto> = Vec.filled(total_indexed, empty_norm)
+    let norm_write: Vec<u32> = Vec.with_capacity(num_classes)
+    for id in 0..num_classes {
+        norm_write.push(norm_start[id])
+    }
+    for proto in norm_protos {
+        let cid = proto.class_id.to_u64()
+        if cid < num_classes {
+            let at = norm_write[cid].to_u64()
+            norm_by_class[at] = proto
+            norm_write[cid] = (at + 1).to_u32()
+        }
+    }
+
+    let proto_pruners_u64 = pack_proto_pruners(templates.proto_pruners.view_of())
+    let match_protos = pack_match_protos(templates.protos.view_of(), templates.proto_lengths.view_of())
+    let (max_proto_sum, min_config_len) = compute_class_bounds(
+        templates.classes.view_of(),
+        templates.config_lengths.view_of(),
+        match_protos.view_of(),
+    )
+
     let kinds: Vec<ClassKind> = Vec.with_capacity(num_classes)
     let fragments: Vec<bool> = Vec.with_capacity(num_classes)
+    let non_frag_mask: Vec<i32> = Vec.with_capacity(num_classes)
     for id in 0..num_classes {
         let text = unicharset.text_of(id.to_u32()) ?? ""
         kinds.push(if PUNCTUATION_LIST.contains(text) {
@@ -111,9 +202,110 @@ pub fn StaticClassifier.new(
         } else {
             .Letter
         })
-        fragments.push(is_fragment(text))
+        let frag = is_fragment(text)
+        fragments.push(frag)
+        non_frag_mask.push(if frag { 0i32 } else { -1i32 })
     }
-    StaticClassifier { templates, cutoffs, norm_protos, kinds, fragments, similarity: similarity_table() }
+    StaticClassifier {
+        templates
+        cutoffs
+        norm_protos
+        norm_by_class
+        norm_start
+        norm_count
+        proto_pruners_u64
+        match_protos
+        max_proto_sum
+        min_config_len
+        kinds
+        fragments
+        non_frag_mask
+        similarity: similarity_array()
+        angle_sq: angle_sq_table()
+    }
+}
+
+@overflow(wrap)
+priv fn compute_class_bounds(
+    classes: [IntClass],
+    config_lengths: [u16],
+    protos: [MatchProto],
+) -> (Vec<i32>, Vec<u16>) {
+    let max_sums: Vec<i32> = Vec.with_capacity(classes.len())
+    let min_lens: Vec<u16> = Vec.with_capacity(classes.len())
+    for class in classes {
+        let max_sum: i32 = 0
+        let min_len: u16 = 0u16
+        if class.num_proto_sets == 1 && class.num_configs > 0 && class.num_configs <= 32 {
+            let base = class.first_set * PROTOS_PER_SET
+            if class.num_configs == 1 {
+                min_len = config_lengths[class.first_config]
+                for i in 0..class.num_protos {
+                    let mp = protos[base + i]
+                    if (mp.configs & 1u32) != 0u32 {
+                        max_sum += mp.slots.to_i32() * 255
+                    }
+                }
+            } else {
+                let c_sums: [i32; 32] = [0i32; 32]
+                for i in 0..class.num_protos {
+                    let mp = protos[base + i]
+                    let add = mp.slots.to_i32() * 255
+                    let configs = mp.configs
+                    while configs != 0u32 {
+                        let ci = (configs.trailing_zeros() & 31u32).to_u64()
+                        configs &= configs - 1u32
+                        c_sums[ci] += add
+                    }
+                }
+                min_len = config_lengths[class.first_config]
+                for ci in 0..class.num_configs {
+                    if c_sums[ci] > max_sum {
+                        max_sum = c_sums[ci]
+                    }
+                    let l = config_lengths[class.first_config + ci]
+                    if l < min_len {
+                        min_len = l
+                    }
+                }
+            }
+        }
+        max_sums.push(max_sum)
+        min_lens.push(min_len)
+    }
+    (max_sums, min_lens)
+}
+
+@overflow(wrap)
+priv fn pack_proto_pruners(pp: [u32]) -> Vec<u64> {
+    let pairs = pp.len() / 2
+    let out: Vec<u64> = Vec.with_capacity(pairs)
+    let i: u64 = 0
+    while i + 1 < pp.len() {
+        out.push(pp[i].to_u64() | (pp[i + 1].to_u64() << 32u64))
+        i += 2
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn pack_match_protos(protos: [IntProto], lengths: [u8]) -> Vec<MatchProto> {
+    let n = protos.len()
+    let out: Vec<MatchProto> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = protos[i]
+        let raw_len = lengths[i]
+        let slots = if raw_len < PROTO_EVIDENCE_SLOTS.to_u8() { raw_len } else { PROTO_EVIDENCE_SLOTS.to_u8() }
+        out.push(MatchProto {
+            a: p.a.to_i16()
+            b: p.b.to_i16()
+            c512: p.c.to_i32() << 9
+            configs: p.configs
+            angle: p.angle
+            slots
+        })
+    }
+    out
 }
 
 /// Borrows the integer templates.
@@ -133,10 +325,12 @@ pub fn StaticClassifier.norm_protos(c: StaticClassifier) -> [NormProto] {
 
 /// Working buffers reused from one component to the next.
 pub struct MatchScratch {
-    priv norm_distances: Vec<f32>
     priv norm_factors: Vec<u8>
     priv class_counts: Vec<i32>
+    priv cell_offsets: Vec<u64>
+    priv prune_candidates: Vec<PruneCandidate>
     priv shortlist: Vec<u64>
+    priv pre_features: Vec<PreFeature>
     priv feature_evidence: Vec<u8>
     priv config_sums: Vec<i32>
     priv proto_evidence: Vec<u8>
@@ -146,14 +340,16 @@ pub struct MatchScratch {
 /// Empty working buffers.
 pub fn MatchScratch.new() -> MatchScratch {
     MatchScratch {
-        norm_distances: []
         norm_factors: []
         class_counts: []
-        shortlist: []
+        cell_offsets: Vec.with_capacity(128)
+        prune_candidates: Vec.with_capacity(64)
+        shortlist: Vec.with_capacity(64)
+        pre_features: Vec.with_capacity(128)
         feature_evidence: Vec.filled(MAX_CONFIGS, 0u8)
         config_sums: Vec.filled(MAX_CONFIGS, 0i32)
         proto_evidence: Vec.filled(MAX_PROTO_SETS * PROTOS_PER_SET * PROTO_EVIDENCE_SLOTS, 0u8)
-        ratings: []
+        ratings: Vec.with_capacity(64)
     }
 }
 
@@ -184,24 +380,31 @@ pub fn StaticClassifier.classify(
     if blob.features.is_empty() {
         return
     }
-    norm_factors(c, blob.norm, mut scratch)
-    prune_classes(c, blob.features, mut scratch)
+    prune_classes(c, blob.features.view_of(), blob.norm, mut scratch)
 
     // The matcher and the final certainty measure the outline length on separate roundings.
     let match_length = ((blob.norm.length.to_f64() * LENGTH_COMPRESSION).to_f32() * 20.0f32 + 0.5f32).to_i32()
     let blob_length = (blob.outline_length.to_f64() / FEATURE_LENGTH + 0.5).to_i32()
 
     scratch.ratings.clear()
-    let best = 0.0f32
-    for i in 0..scratch.shortlist.len() {
-        let id = scratch.shortlist[i]
-        let found = match_class(c, id, blob.features, mut scratch)
-        let rating = corrected_rating(found, match_length, scratch.norm_factors[id])
-        if rating.to_f64() + BAD_MATCH_PAD < best.to_f64() {
-            continue
+    if !scratch.shortlist.is_empty() {
+        prepare_features(blob.features.view_of(), mut scratch.pre_features)
+        let best = 0.0f32
+        for i in 0..scratch.shortlist.len() {
+            let id = scratch.shortlist[i]
+            let nf = scratch.norm_factors[id]
+            let found = match_class(c, id, match_length, nf, best, mut scratch)
+            let rating = corrected_rating(found, match_length, nf)
+            if rating.to_f64() + BAD_MATCH_PAD < best.to_f64() {
+                continue
+            }
+            scratch.ratings.push(ClassRating { id, rating, best_config: found.best_config })
+            best = std.num.max(best, rating)
         }
-        scratch.ratings.push(ClassRating { id, rating, best_config: found.best_config })
-        best = std.num.max(best, rating)
+        if !scratch.ratings.is_empty() {
+            let threshold = (best.to_f64() - BAD_MATCH_PAD).to_f32()
+            scratch.ratings.retain { r => r.rating >= threshold && r.rating.to_f64() + BAD_MATCH_PAD >= best.to_f64() }
+        }
     }
     if scratch.ratings.is_empty() {
         choices.push(CharChoice {
@@ -212,8 +415,6 @@ pub fn StaticClassifier.classify(
         return
     }
 
-    let threshold = (best.to_f64() - BAD_MATCH_PAD).to_f32()
-    scratch.ratings.retain { r => r.rating >= threshold && r.rating.to_f64() + BAD_MATCH_PAD >= best.to_f64() }
     scratch.ratings.sort_by { a, b =>
         if a.rating > b.rating {
             .Less
@@ -253,6 +454,22 @@ pub fn StaticClassifier.classify(
     }
 }
 
+/// Precomputes proto-pruner bucket indices and centered feature coordinates once per blob.
+@overflow(wrap)
+priv fn prepare_features(features: [IntFeature], mut out: Vec<PreFeature>) {
+    out.clear()
+    for feature in features {
+        out.push(PreFeature {
+            x_bucket: feature.x >> 2u8
+            y_bucket: feature.y >> 2u8
+            theta_bucket: feature.theta >> 2u8
+            theta: feature.theta
+            fx2: ((feature.x.to_i32() - 128) * 2).to_i16()
+            fy: (feature.y.to_i32() - 128).to_i16()
+        })
+    }
+}
+
 /// Rating of a component that matches nothing, better the smaller it is (`ClassifyAsNoise`).
 priv fn noise_rating(blob_length: i32) -> f32 {
     let size = blob_length.to_f32() / AVERAGE_NOISE_LENGTH
@@ -278,30 +495,31 @@ priv fn corrected_rating(found: ClassMatch, blob_length: i32, norm_factor: u8) -
     std.num.max(rating, 0.0).to_f32()
 }
 
-/// Computes how far the component's size and position are from what each class expects, in
-/// 256ths (`ComputeIntCharNormArray`).
-priv fn norm_factors(c: StaticClassifier, norm: NormFeature, mut scratch: MatchScratch) {
-    let num_classes = c.cutoffs.len()
-    scratch.norm_distances.clear()
-    for _ in 0..num_classes {
-        scratch.norm_distances.push(std.f32.MAX)
+/// Computes the normalization penalty (in 256ths) for a single class `id` on demand,
+/// matching `ComputeIntCharNormArray`.
+@inline
+priv fn norm_factor_of(c: StaticClassifier, id: u64, norm: NormFeature) -> u8 {
+    let count = c.norm_count[id].to_u64()
+    if count == 0 {
+        return 255u8
     }
-    for proto in c.norm_protos {
-        let id = proto.class_id.to_u64()
-        let distance = norm_distance(norm, proto)
-        if distance < scratch.norm_distances[id] {
-            scratch.norm_distances[id] = distance
+    let start = c.norm_start[id].to_u64()
+    let protos = c.norm_by_class.view_of()
+    let distance = norm_distance(norm, protos[start])
+    if count > 1 {
+        for i in start + 1..start + count {
+            let d = norm_distance(norm, protos[i])
+            if d < distance {
+                distance = d
+            }
         }
     }
-    scratch.norm_factors.clear()
-    for distance in scratch.norm_distances {
-        // A class without prototypes never fits.
-        let mismatch = if distance == std.f32.MAX { 1.0f32 } else { 1.0f32 - norm_evidence(distance) }
-        scratch.norm_factors.push(std.num.clamp((256.0f32 * mismatch).to_i32(), 0, 255).to_u8())
-    }
+    let mismatch = if distance == std.f32.MAX { 1.0f32 } else { 1.0f32 - norm_evidence(distance) }
+    std.num.clamp((256.0f32 * mismatch).to_i32(), 0, 255).to_u8()
 }
 
 /// Weighted squared distance from one prototype (`ComputeNormMatch`); the outline length is unused.
+@inline
 priv fn norm_distance(norm: NormFeature, proto: NormProto) -> f32 {
     let dy = norm.y - proto.mean[0]
     let dx_axis = norm.rx - proto.mean[2]
@@ -312,44 +530,341 @@ priv fn norm_distance(norm: NormFeature, proto: NormProto) -> f32 {
     distance
 }
 
+@inline
 priv fn norm_evidence(distance: f32) -> f32 {
     let scaled = distance / NORM_MIDPOINT
     1.0f32 / (1.0f32 + scaled * scaled)
 }
 
 /// Shortlists the classes whose pruner weights agree best with the features
-/// (`Classify::PruneClasses`).
-priv fn prune_classes(c: StaticClassifier, features: Vec<IntFeature>, mut scratch: MatchScratch) {
-    count_pruner_weights(c.templates, features, mut scratch.class_counts)
+/// (`Classify::PruneClasses`). Uses an exact running lower bound on the final pruning threshold
+/// so cutoff divisions and normalization penalties are evaluated only for plausible classes.
+@inline(never)
+priv fn prune_classes(c: StaticClassifier, features: [IntFeature], norm: NormFeature, mut scratch: MatchScratch) {
+    let num_classes = c.templates.num_classes()
+    if scratch.norm_factors.len() != num_classes {
+        scratch.norm_factors = Vec.filled(num_classes, 255u8)
+    }
+    count_pruner_weights_simd(c.templates, features, mut scratch.class_counts, mut scratch.cell_offsets)
+
     let num_features = features.len().to_i32()
+    let damping_base = (num_features * CUTOFF_STRENGTH).to_i64()
+    let counts = scratch.class_counts.view_of()[0..num_classes]
+    let fragments = c.fragments.view_of()[0..num_classes]
+    let nf_mask = c.non_frag_mask.view_of()[0..num_classes]
+    let cutoffs = c.cutoffs.view_of()[0..num_classes]
+
+    // Seed `max_count` from a non-fragment class with the highest raw pruner score using SIMD.
+    let (peak_raw, peak_id) = find_peak_non_fragment(counts, nf_mask)
+
     let max_count: i32 = 0
-    for id in 0..c.templates.num_classes() {
-        if c.fragments[id] {
-            scratch.class_counts[id] = 0
-            continue
-        }
-        let count = scratch.class_counts[id]
-        let expected = c.cutoffs[id].to_i32()
+    if peak_raw > 0 {
+        let count = peak_raw
+        let expected = cutoffs[peak_id].to_i32()
         if num_features < expected {
             let deficit = (expected - num_features).to_i64()
-            let damping = (num_features * CUTOFF_STRENGTH).to_i64() + deficit
-            count -= (count.to_i64() * deficit / damping).to_i32()
+            count -= (count.to_i64() * deficit / (damping_base + deficit)).to_i32()
         }
-        count -= (PRUNER_NORM_WEIGHT * scratch.norm_factors[id].to_i32()) >> 8
-        scratch.class_counts[id] = count
-        max_count = std.num.max(max_count, count)
+        let nf = norm_factor_of(c, peak_id, norm)
+        count -= (PRUNER_NORM_WEIGHT * nf.to_i32()) >> 8
+        if count > 0 {
+            max_count = count
+        }
     }
+    let running_thresh = std.num.max((max_count * PRUNER_THRESHOLD) >> 8, 1)
+
+    scratch.prune_candidates.clear()
+    let thresh_vec = std.simd.i32x8.splat(running_thresh)
+    let id: u64 = 0
+    while id + 8 <= num_classes {
+        let v = std.simd.i32x8.load_slice(counts, id) & std.simd.i32x8.load_slice(nf_mask, id)
+        let mask = std.simd.boolx8.bitmask(v >= thresh_vec)
+        if mask != 0u32 {
+            let m = mask
+            while m != 0u32 {
+                let lane = m.trailing_zeros().to_u64()
+                m &= m - 1u32
+                let cid = id + lane
+                let count = counts[cid]
+                if count < running_thresh {
+                    continue
+                }
+                let expected = cutoffs[cid].to_i32()
+                if num_features < expected {
+                    let deficit = (expected - num_features).to_i64()
+                    count -= (count.to_i64() * deficit / (damping_base + deficit)).to_i32()
+                    if count < running_thresh {
+                        continue
+                    }
+                }
+                let nf = norm_factor_of(c, cid, norm)
+                scratch.norm_factors[cid] = nf
+                count -= (PRUNER_NORM_WEIGHT * nf.to_i32()) >> 8
+                if count > max_count {
+                    max_count = count
+                    running_thresh = std.num.max((max_count * PRUNER_THRESHOLD) >> 8, 1)
+                    thresh_vec = std.simd.i32x8.splat(running_thresh)
+                }
+                if count >= running_thresh {
+                    scratch.prune_candidates.push(PruneCandidate { id: cid, count })
+                }
+            }
+        }
+        id += 8
+    }
+    while id < num_classes {
+        let raw = counts[id]
+        if raw >= running_thresh && !fragments[id] {
+            let count = raw
+            let expected = cutoffs[id].to_i32()
+            let skip = false
+            if num_features < expected {
+                let deficit = (expected - num_features).to_i64()
+                count -= (count.to_i64() * deficit / (damping_base + deficit)).to_i32()
+                if count < running_thresh {
+                    skip = true
+                }
+            }
+            if !skip {
+                let nf = norm_factor_of(c, id, norm)
+                scratch.norm_factors[id] = nf
+                count -= (PRUNER_NORM_WEIGHT * nf.to_i32()) >> 8
+                if count > max_count {
+                    max_count = count
+                    running_thresh = std.num.max((max_count * PRUNER_THRESHOLD) >> 8, 1)
+                }
+                if count >= running_thresh {
+                    scratch.prune_candidates.push(PruneCandidate { id, count })
+                }
+            }
+        }
+        id += 1
+    }
+
     let threshold = std.num.max((max_count * PRUNER_THRESHOLD) >> 8, 1)
+    // Retain passing candidates and sort descending by pruner score so the best-matching class
+    // runs first, establishing a tight `best` bound for exact early abort in `match_class`.
+    scratch.prune_candidates.retain { cand => cand.count >= threshold }
+    let n_cand = scratch.prune_candidates.len()
+    for i in 1..n_cand {
+        let key = scratch.prune_candidates[i]
+        let j = i
+        while j > 0 && scratch.prune_candidates[j - 1].count < key.count {
+            scratch.prune_candidates[j] = scratch.prune_candidates[j - 1]
+            j -= 1
+        }
+        scratch.prune_candidates[j] = key
+    }
     scratch.shortlist.clear()
-    for id in 0..c.templates.num_classes() {
-        if scratch.class_counts[id] >= threshold {
-            scratch.shortlist.push(id)
+    for cand in scratch.prune_candidates {
+        scratch.shortlist.push(cand.id)
+    }
+}
+
+/// Finds the highest non-fragment pruner score and its first class id using `i32x8` SIMD.
+@inline
+@overflow(wrap)
+priv fn find_peak_non_fragment(counts: [i32], nf_mask: [i32]) -> (i32, u64) {
+    let n = counts.len()
+    let max_v = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.i32x8.load_slice(counts, i) & std.simd.i32x8.load_slice(nf_mask, i)
+        max_v = std.simd.i32x8.max(max_v, v)
+        i += 8
+    }
+    let lanes = std.simd.i32x8.to_array(max_v)
+    let peak: i32 = 0
+    for k in 0..8u64 {
+        if lanes[k] > peak {
+            peak = lanes[k]
+        }
+    }
+    while i < n {
+        let v = counts[i] & nf_mask[i]
+        if v > peak {
+            peak = v
+        }
+        i += 1
+    }
+    if peak == 0 {
+        return (0, 0)
+    }
+    let peak_v = std.simd.i32x8.splat(peak)
+    let j: u64 = 0
+    while j + 8 <= n {
+        let v = std.simd.i32x8.load_slice(counts, j) & std.simd.i32x8.load_slice(nf_mask, j)
+        let m = std.simd.boolx8.bitmask(v == peak_v)
+        if m != 0u32 {
+            return (peak, j + m.trailing_zeros().to_u64())
+        }
+        j += 8
+    }
+    while j < n {
+        if (counts[j] & nf_mask[j]) == peak {
+            return (peak, j)
+        }
+        j += 1
+    }
+    (peak, 0)
+}
+
+/// Sums each class's two-bit pruner weights over all features (`ClassPruner::ComputeScores`)
+/// using two-level `std.simd.u32x8` SWAR accumulation: 5 features into 4-bit nibbles
+/// (max 15 <= 15), 17 nibble groups (85 features) into 8-bit bytes (max 255 <= 255), then
+/// unpacked into `counts`.
+@inline(never)
+@overflow(wrap)
+priv fn count_pruner_weights_simd(
+    t: IntTemplates,
+    features: [IntFeature],
+    mut counts: Vec<i32>,
+    mut cell_offsets: Vec<u64>,
+) {
+    let num_words = t.num_pruners * WORDS_PER_PRUNER
+    let total_slots = num_words * 16
+    if counts.len() != total_slots {
+        counts = Vec.filled(total_slots, 0i32)
+    }
+    let n_feat = features.len()
+    if n_feat == 0 {
+        let out_all = counts.items.slice_mut(0, total_slots)
+        for i in 0..total_slots {
+            out_all[i] = 0i32
+        }
+        return
+    }
+
+    cell_offsets.clear()
+    for feature in features {
+        cell_offsets.push(pruner_cell(feature) * num_words)
+    }
+
+    let words = t.pruner_words.view_of()
+    let offsets = cell_offsets.view_of()
+    let mask_nib = std.simd.u32x8.splat(0x3333_3333u32)
+    let mask_byte = std.simd.u32x8.splat(0x0F0F_0F0Fu32)
+    let zero = std.simd.u32x8.splat(0u32)
+
+    let block: u64 = 0
+    while block + 8 <= num_words {
+        let dst = counts.items.slice_mut(block * 16, (block + 8) * 16)
+        let f_chunk: u64 = 0
+        while f_chunk < n_feat {
+            let chunk_end = if f_chunk + 85 < n_feat { f_chunk + 85 } else { n_feat }
+            let b0 = zero
+            let b1 = zero
+            let b2 = zero
+            let b3 = zero
+            let f = f_chunk
+            while f + 5 <= chunk_end {
+                let w0 = std.simd.u32x8.load_slice(words, offsets[f] + block)
+                let w1 = std.simd.u32x8.load_slice(words, offsets[f + 1] + block)
+                let w2 = std.simd.u32x8.load_slice(words, offsets[f + 2] + block)
+                let w3 = std.simd.u32x8.load_slice(words, offsets[f + 3] + block)
+                let w4 = std.simd.u32x8.load_slice(words, offsets[f + 4] + block)
+                let n0 = (w0 & mask_nib) + (w1 & mask_nib) + (w2 & mask_nib) + (w3 & mask_nib) + (w4 & mask_nib)
+                let n1 = ((w0 >> 2u32) & mask_nib) + ((w1 >> 2u32) & mask_nib) + ((w2 >> 2u32) & mask_nib)
+                    + ((w3 >> 2u32) & mask_nib) + ((w4 >> 2u32) & mask_nib)
+                b0 = b0 + (n0 & mask_byte)
+                b2 = b2 + ((n0 >> 4u32) & mask_byte)
+                b1 = b1 + (n1 & mask_byte)
+                b3 = b3 + ((n1 >> 4u32) & mask_byte)
+                f += 5
+            }
+            if f < chunk_end {
+                let n0 = zero
+                let n1 = zero
+                while f < chunk_end {
+                    let w = std.simd.u32x8.load_slice(words, offsets[f] + block)
+                    n0 = n0 + (w & mask_nib)
+                    n1 = n1 + ((w >> 2u32) & mask_nib)
+                    f += 1
+                }
+                b0 = b0 + (n0 & mask_byte)
+                b2 = b2 + ((n0 >> 4u32) & mask_byte)
+                b1 = b1 + (n1 & mask_byte)
+                b3 = b3 + ((n1 >> 4u32) & mask_byte)
+            }
+            let a0 = std.simd.u32x8.to_array(b0)
+            let a1 = std.simd.u32x8.to_array(b1)
+            let a2 = std.simd.u32x8.to_array(b2)
+            let a3 = std.simd.u32x8.to_array(b3)
+            if f_chunk == 0 {
+                for k in 0..8u64 {
+                    let base = k * 16
+                    let v0 = a0[k]
+                    let v1 = a1[k]
+                    let v2 = a2[k]
+                    let v3 = a3[k]
+                    dst[base] = (v0 & 255u32).to_i32()
+                    dst[base + 1] = (v1 & 255u32).to_i32()
+                    dst[base + 2] = (v2 & 255u32).to_i32()
+                    dst[base + 3] = (v3 & 255u32).to_i32()
+                    dst[base + 4] = ((v0 >> 8u32) & 255u32).to_i32()
+                    dst[base + 5] = ((v1 >> 8u32) & 255u32).to_i32()
+                    dst[base + 6] = ((v2 >> 8u32) & 255u32).to_i32()
+                    dst[base + 7] = ((v3 >> 8u32) & 255u32).to_i32()
+                    dst[base + 8] = ((v0 >> 16u32) & 255u32).to_i32()
+                    dst[base + 9] = ((v1 >> 16u32) & 255u32).to_i32()
+                    dst[base + 10] = ((v2 >> 16u32) & 255u32).to_i32()
+                    dst[base + 11] = ((v3 >> 16u32) & 255u32).to_i32()
+                    dst[base + 12] = (v0 >> 24u32).to_i32()
+                    dst[base + 13] = (v1 >> 24u32).to_i32()
+                    dst[base + 14] = (v2 >> 24u32).to_i32()
+                    dst[base + 15] = (v3 >> 24u32).to_i32()
+                }
+            } else {
+                for k in 0..8u64 {
+                    let base = k * 16
+                    let v0 = a0[k]
+                    let v1 = a1[k]
+                    let v2 = a2[k]
+                    let v3 = a3[k]
+                    dst[base] += (v0 & 255u32).to_i32()
+                    dst[base + 1] += (v1 & 255u32).to_i32()
+                    dst[base + 2] += (v2 & 255u32).to_i32()
+                    dst[base + 3] += (v3 & 255u32).to_i32()
+                    dst[base + 4] += ((v0 >> 8u32) & 255u32).to_i32()
+                    dst[base + 5] += ((v1 >> 8u32) & 255u32).to_i32()
+                    dst[base + 6] += ((v2 >> 8u32) & 255u32).to_i32()
+                    dst[base + 7] += ((v3 >> 8u32) & 255u32).to_i32()
+                    dst[base + 8] += ((v0 >> 16u32) & 255u32).to_i32()
+                    dst[base + 9] += ((v1 >> 16u32) & 255u32).to_i32()
+                    dst[base + 10] += ((v2 >> 16u32) & 255u32).to_i32()
+                    dst[base + 11] += ((v3 >> 16u32) & 255u32).to_i32()
+                    dst[base + 12] += (v0 >> 24u32).to_i32()
+                    dst[base + 13] += (v1 >> 24u32).to_i32()
+                    dst[base + 14] += (v2 >> 24u32).to_i32()
+                    dst[base + 15] += (v3 >> 24u32).to_i32()
+                }
+            }
+            f_chunk = chunk_end
+        }
+        block += 8
+    }
+
+    // Scalar tail when `num_words` is not a multiple of 8.
+    if block < num_words {
+        for s in block * 16..total_slots {
+            counts[s] = 0i32
+        }
+        for f in 0..n_feat {
+            let row_off = offsets[f]
+            for i in block..num_words {
+                let word = words[row_off + i]
+                let base = i * 16
+                for slot in 0..16u64 {
+                    counts[base + slot] += (word & 3u32).to_i32()
+                    word >>= 2u32
+                }
+            }
         }
     }
 }
 
-/// Sums each class's two-bit pruner weights over all features (`ClassPruner::ComputeScores`).
-priv fn count_pruner_weights(t: IntTemplates, features: Vec<IntFeature>, mut counts: Vec<i32>) {
+/// Scalar reference for `count_pruner_weights_simd`.
+priv fn count_pruner_weights_scalar(t: IntTemplates, features: [IntFeature], mut counts: Vec<i32>) {
     let num_words = t.num_pruners * WORDS_PER_PRUNER
     counts.clear()
     for _ in 0..num_words * 16 {
@@ -369,6 +884,8 @@ priv fn count_pruner_weights(t: IntTemplates, features: Vec<IntFeature>, mut cou
 }
 
 /// Index of the pruner cell holding a feature.
+@inline
+@overflow(wrap)
 priv fn pruner_cell(feature: IntFeature) -> u64 {
     let x = (feature.x.to_u64() * PRUNER_BUCKETS) >> 8
     let y = (feature.y.to_u64() * PRUNER_BUCKETS) >> 8
@@ -378,33 +895,320 @@ priv fn pruner_cell(feature: IntFeature) -> u64 {
 
 /// Matches every feature against every proto of one class and rates its best configuration
 /// (`IntegerMatcher::Match`).
+@inline
 priv fn match_class(
     c: StaticClassifier,
     id: u64,
-    features: Vec<IntFeature>,
+    match_length: i32,
+    norm_factor: u8,
+    best_so_far: f32,
     mut scratch: MatchScratch,
 ) -> ClassMatch {
     let class = c.templates.classes[id]
-    for i in 0..class.num_configs {
-        scratch.config_sums[i] = 0
-    }
-    for i in 0..class.num_protos * PROTO_EVIDENCE_SLOTS {
-        scratch.proto_evidence[i] = 0
-    }
-
-    let feature_misses: i32 = 0
-    for feature in features {
-        if add_feature_evidence(c, class, feature, mut scratch) == 0 {
-            feature_misses += 1
+    if class.num_proto_sets == 1 {
+        if class.num_configs == 1 {
+            return match_class_single(c, id, class, match_length, norm_factor, best_so_far, mut scratch)
+        }
+        if class.num_configs <= 32 {
+            return match_class_single_set_multi_config(c, id, class, match_length, norm_factor, best_so_far, mut scratch)
         }
     }
-    add_proto_evidence(c.templates, class, mut scratch)
+    match_class_general(c, class, mut scratch)
+}
+
+/// Computes a conservative `(loss_budget, miss_cost)` pair for early abort in `match_class`.
+@inline
+@overflow(trap)
+priv fn abort_budget(
+    n_feat: u64,
+    min_config_len: i64,
+    max_proto_sum: i64,
+    match_length: i32,
+    norm_factor: u8,
+    best_so_far: f32,
+) -> (i64, i64) {
+    if best_so_far <= 0.1501f32 || match_length <= 0 {
+        return (1_000_000_000i64, 0i64)
+    }
+    let abort_limit = best_so_far.to_f64() - BAD_MATCH_PAD - 1.0e-4
+    let divisor = (match_length + MATCHER_NORM_WEIGHT).to_f64()
+    let penalty = (MATCHER_NORM_WEIGHT * norm_factor.to_i32()).to_f64() / 256.0
+    let ml = match_length.to_f64()
+    let min_r = 1.0 - ((1.0 - abort_limit) * divisor - penalty) / ml
+    if min_r <= 0.0 {
+        return (1_000_000_000i64, 0i64)
+    }
+    let denom = n_feat.to_i64() + min_config_len
+    let min_sum = (min_r * denom.to_f64() * 256.0).floor().to_i64() - 256
+    let max_possible = n_feat.to_i64() * 255 + max_proto_sum
+    let miss_cost = (MISS_PENALTY * divisor / ml * denom.to_f64() * 256.0).floor().to_i64()
+    (max_possible - min_sum, miss_cost)
+}
+
+/// Fast path for classes with a single configuration and single 64-proto set (the overwhelming
+/// majority of classes in `osd.traineddata`).
+/// Uses a zero-division integer budget to abort classes that cannot beat
+/// `best_so_far - BAD_MATCH_PAD`, plus branchless distance clamping.
+/// Arithmetic bounds: `|offset| <= 130_944`, `clamped <= 16_383`,
+/// `clamped^2 + a_sq <= 536_805_378 < u32.MAX`, so unsigned 32-bit arithmetic never overflows.
+@inline(never)
+@overflow(wrap)
+priv fn match_class_single(
+    c: StaticClassifier,
+    id: u64,
+    class: IntClass,
+    match_length: i32,
+    norm_factor: u8,
+    best_so_far: f32,
+    mut scratch: MatchScratch,
+) -> ClassMatch {
+    let pre = scratch.pre_features.view_of()
+    let n_feat = pre.len()
+    let length = c.min_config_len[id].to_i64()
+    let denom = n_feat.to_i64() + length
+    let (budget, miss_cost) = abort_budget(
+        n_feat,
+        length,
+        c.max_proto_sum[id].to_i64(),
+        match_length,
+        norm_factor,
+        best_so_far,
+    )
+    if budget < 0 {
+        return ClassMatch { rating: 0.0f32, feature_misses: n_feat.to_i32(), best_config: .None }
+    }
+
+    let pp_base = class.first_set * PROTO_PRUNER_U64S
+    let pp = c.proto_pruners_u64.view_of()[pp_base..pp_base + 192]
+    let proto_base = class.first_set * PROTOS_PER_SET
+    let protos = c.match_protos.view_of()[proto_base..proto_base + 64]
+    let pe = scratch.proto_evidence.items.slice_mut(0, SINGLE_SET_PE_LEN)
+
+    let config_sum: i32 = 0
+    let feature_misses: i32 = 0
+    let touched: u64 = 0u64
+
+    for fi in 0..n_feat {
+        let pf = pre[fi]
+        let cands = pp[(pf.x_bucket & 63u8).to_u64()]
+            & pp[64u64 + (pf.y_bucket & 63u8).to_u64()]
+            & pp[128u64 + (pf.theta_bucket & 63u8).to_u64()]
+        if cands == 0u64 {
+            feature_misses += 1
+            budget -= 255i64 + miss_cost
+            if budget < 0 {
+                return ClassMatch { rating: 0.0f32, feature_misses, best_config: .None }
+            }
+            continue
+        }
+        let fx2 = pf.fx2.to_i32()
+        let fy = pf.fy.to_i32()
+        let f_theta = pf.theta.to_i32()
+        let best_ev: u8 = 0u8
+        while cands != 0u64 {
+            let index = cands.trailing_zeros() & 63u64
+            cands &= cands - 1u64
+            let mp = protos[index]
+            let offset = mp.a.to_i32() * fx2 - mp.b.to_i32() * fy + mp.c512
+            let raw_across = offset ^ (offset >> 31)
+            let across = (if raw_across > MAX_DISTANCE { MAX_DISTANCE } else { raw_across }).to_u32()
+            let a_sq = c.angle_sq[((f_theta - mp.angle.to_i32()) & 255).to_u64()]
+            let sq_idx = (across * across + a_sq) >> 18u32
+            let table_idx = if sq_idx > 512u32 { 512u32 } else { sq_idx }
+            let evidence = c.similarity[table_idx.to_u64()]
+            if evidence == 0u8 {
+                continue
+            }
+            let ev_c0 = if (mp.configs & 1u32) != 0u32 { evidence } else { 0u8 }
+            if ev_c0 > best_ev {
+                best_ev = ev_c0
+            }
+            let slots = mp.slots.to_u64()
+            if slots > 0 {
+                let bit_mask = 1u64 << index
+                let is_first = (touched & bit_mask) == 0u64
+                if is_first {
+                    touched |= bit_mask
+                }
+                insert_proto_evidence_slice(mut pe, index * PROTO_EVIDENCE_SLOTS, slots, is_first, evidence)
+            }
+        }
+        if best_ev == 0u8 {
+            feature_misses += 1
+            budget -= 255i64 + miss_cost
+            if budget < 0 {
+                return ClassMatch { rating: 0.0f32, feature_misses, best_config: .None }
+            }
+        } else {
+            config_sum += best_ev.to_i32()
+            budget -= (255 - best_ev.to_i32()).to_i64()
+            if budget < 0 {
+                return ClassMatch { rating: 0.0f32, feature_misses, best_config: .None }
+            }
+        }
+    }
+
+    if class.num_protos < 64 {
+        touched &= (1u64 << class.num_protos) - 1u64
+    }
+    while touched != 0u64 {
+        let index = touched.trailing_zeros() & 63u64
+        touched &= touched - 1u64
+        let mp = protos[index]
+        if (mp.configs & 1u32) == 0u32 {
+            continue
+        }
+        config_sum += sum_proto_evidence_slice(pe, index * PROTO_EVIDENCE_SLOTS, mp.slots.to_u64())
+    }
+
+    let best = (config_sum.to_i64() * 256 / denom).to_i32()
+    let best_config: Option<u64> = if best > 0 { .Some(0u64) } else { .None }
+    ClassMatch { rating: best.to_f32() / 65_536.0f32, feature_misses, best_config }
+}
+
+/// Fast path for single-proto-set classes with 2..32 configurations (multi-font Latin letters).
+/// Keeps per-feature and per-config accumulators on the stack with statically bounded slices
+/// and uses a sound cross-config loss budget for early abort.
+@inline(never)
+@overflow(wrap)
+priv fn match_class_single_set_multi_config(
+    c: StaticClassifier,
+    id: u64,
+    class: IntClass,
+    match_length: i32,
+    norm_factor: u8,
+    best_so_far: f32,
+    mut scratch: MatchScratch,
+) -> ClassMatch {
+    let pre = scratch.pre_features.view_of()
+    let n_feat = pre.len()
+    let (budget, miss_cost) = abort_budget(
+        n_feat,
+        c.min_config_len[id].to_i64(),
+        c.max_proto_sum[id].to_i64(),
+        match_length,
+        norm_factor,
+        best_so_far,
+    )
+    if budget < 0 {
+        return ClassMatch { rating: 0.0f32, feature_misses: n_feat.to_i32(), best_config: .None }
+    }
+
+    let pp_base = class.first_set * PROTO_PRUNER_U64S
+    let pp = c.proto_pruners_u64.view_of()[pp_base..pp_base + 192]
+    let proto_base = class.first_set * PROTOS_PER_SET
+    let protos = c.match_protos.view_of()[proto_base..proto_base + 64]
+    let pe = scratch.proto_evidence.items.slice_mut(0, SINGLE_SET_PE_LEN)
+    let num_configs = class.num_configs
+
+    let config_sums: [i32; 32] = [0i32; 32]
+    let feature_ev: [u8; 32] = [0u8; 32]
+    let feature_misses: i32 = 0
+    let touched: u64 = 0u64
+
+    for fi in 0..n_feat {
+        let pf = pre[fi]
+        let cands = pp[(pf.x_bucket & 63u8).to_u64()]
+            & pp[64u64 + (pf.y_bucket & 63u8).to_u64()]
+            & pp[128u64 + (pf.theta_bucket & 63u8).to_u64()]
+        if cands == 0u64 {
+            feature_misses += 1
+            budget -= 255i64 + miss_cost
+            if budget < 0 {
+                return ClassMatch { rating: 0.0f32, feature_misses, best_config: .None }
+            }
+            continue
+        }
+        let fx2 = pf.fx2.to_i32()
+        let fy = pf.fy.to_i32()
+        let f_theta = pf.theta.to_i32()
+        let hit_configs: u32 = 0u32
+        let best_any_ev: u8 = 0u8
+        while cands != 0u64 {
+            let index = cands.trailing_zeros() & 63u64
+            cands &= cands - 1u64
+            let mp = protos[index]
+            let offset = mp.a.to_i32() * fx2 - mp.b.to_i32() * fy + mp.c512
+            let raw_across = offset ^ (offset >> 31)
+            let across = (if raw_across > MAX_DISTANCE { MAX_DISTANCE } else { raw_across }).to_u32()
+            let a_sq = c.angle_sq[((f_theta - mp.angle.to_i32()) & 255).to_u64()]
+            let sq_idx = (across * across + a_sq) >> 18u32
+            let table_idx = if sq_idx > 512u32 { 512u32 } else { sq_idx }
+            let evidence = c.similarity[table_idx.to_u64()]
+            if evidence == 0u8 {
+                continue
+            }
+            let configs = mp.configs
+            if configs != 0u32 && evidence > best_any_ev {
+                best_any_ev = evidence
+            }
+            while configs != 0u32 {
+                let bit = configs.trailing_zeros()
+                let mask = 1u32 << bit
+                configs &= configs - 1u32
+                let ci = (bit & 31u32).to_u64()
+                if (hit_configs & mask) == 0u32 {
+                    hit_configs |= mask
+                    feature_ev[ci] = evidence
+                } else if evidence > feature_ev[ci] {
+                    feature_ev[ci] = evidence
+                }
+            }
+            let slots = mp.slots.to_u64()
+            if slots > 0 {
+                let bit_mask = 1u64 << index
+                let is_first = (touched & bit_mask) == 0u64
+                if is_first {
+                    touched |= bit_mask
+                }
+                insert_proto_evidence_slice(mut pe, index * PROTO_EVIDENCE_SLOTS, slots, is_first, evidence)
+            }
+        }
+        if hit_configs == 0u32 {
+            feature_misses += 1
+            budget -= 255i64 + miss_cost
+            if budget < 0 {
+                return ClassMatch { rating: 0.0f32, feature_misses, best_config: .None }
+            }
+        } else {
+            let active = hit_configs
+            while active != 0u32 {
+                let ci = (active.trailing_zeros() & 31u32).to_u64()
+                active &= active - 1u32
+                config_sums[ci] += feature_ev[ci].to_i32()
+            }
+            budget -= (255 - best_any_ev.to_i32()).to_i64()
+            if budget < 0 {
+                return ClassMatch { rating: 0.0f32, feature_misses, best_config: .None }
+            }
+        }
+    }
+
+    if class.num_protos < 64 {
+        touched &= (1u64 << class.num_protos) - 1u64
+    }
+    while touched != 0u64 {
+        let index = touched.trailing_zeros() & 63u64
+        touched &= touched - 1u64
+        let mp = protos[index]
+        let configs = mp.configs
+        if configs == 0u32 {
+            continue
+        }
+        let total = sum_proto_evidence_slice(pe, index * PROTO_EVIDENCE_SLOTS, mp.slots.to_u64())
+        while configs != 0u32 {
+            let ci = (configs.trailing_zeros() & 31u32).to_u64()
+            configs &= configs - 1u32
+            config_sums[ci] += total
+        }
+    }
 
     let best: i32 = 0
     let best_config: Option<u64> = .None
-    for i in 0..class.num_configs {
-        let length = c.templates.config_lengths[class.first_config + i].to_i64()
-        let rating = (scratch.config_sums[i].to_i64() * 256 / (features.len().to_i64() + length)).to_i32()
+    let clens = c.templates.config_lengths.view_of()
+    for i in 0..num_configs {
+        let length = clens[class.first_config + i].to_i64()
+        let rating = (config_sums[i].to_i64() * 256 / (n_feat.to_i64() + length)).to_i32()
         if rating > best {
             best = rating
             best_config = .Some(i)
@@ -413,60 +1217,196 @@ priv fn match_class(
     ClassMatch { rating: best.to_f32() / 65_536.0f32, feature_misses, best_config }
 }
 
-/// Adds one feature's evidence to the configurations and protos it supports and returns its
-/// evidence summed over configurations (`UpdateTablesForFeature`).
-priv fn add_feature_evidence(c: StaticClassifier, class: IntClass, feature: IntFeature, mut scratch: MatchScratch) -> i32 {
-    for i in 0..class.num_configs {
-        scratch.feature_evidence[i] = 0
+/// General integer matcher for classes with multiple proto sets or >32 configurations.
+@inline(never)
+@overflow(wrap)
+priv fn match_class_general(
+    c: StaticClassifier,
+    class: IntClass,
+    mut scratch: MatchScratch,
+) -> ClassMatch {
+    let pp_all = c.proto_pruners_u64.view_of()
+    let protos = c.match_protos.view_of()
+    let pre = scratch.pre_features.view_of()
+    let n_feat = pre.len()
+    let num_configs = class.num_configs
+    let num_sets = class.num_proto_sets
+    let proto_base = class.first_set * PROTOS_PER_SET
+    let pe = scratch.proto_evidence.items.slice_mut(0, MAX_PROTO_SETS * PROTOS_PER_SET * PROTO_EVIDENCE_SLOTS)
+
+    for i in 0..num_configs {
+        scratch.config_sums[i] = 0i32
     }
-    let t = c.templates
-    let x_word = (feature.x.to_u64() >> 2) * 2
-    let y_word = 128 + (feature.y.to_u64() >> 2) * 2
-    let theta_word = 256 + (feature.theta.to_u64() >> 2) * 2
-    for half_set in 0..class.num_proto_sets * 2 {
-        let set = class.first_set + half_set / 2
-        let base = set * PROTO_PRUNER_WORDS + half_set % 2
-        let candidates = t.proto_pruners[base + x_word]
-            & t.proto_pruners[base + y_word]
-            & t.proto_pruners[base + theta_word]
-        while candidates != 0 {
-            let bit = candidates.trailing_zeros().to_u64()
-            candidates &= candidates - 1
-            let index = half_set * 32 + bit
-            let at = class.first_set * PROTOS_PER_SET + index
-            let proto = t.protos[at]
-            let evidence = c.similarity[proto_distance(proto, feature)]
-            if evidence == 0 {
+    let touched: [u64; 8] = [0u64; 8]
+    let feature_misses: i32 = 0
+
+    for fi in 0..n_feat {
+        let pf = pre[fi]
+        let xb = (pf.x_bucket & 63u8).to_u64()
+        let yb = 64u64 + (pf.y_bucket & 63u8).to_u64()
+        let tb = 128u64 + (pf.theta_bucket & 63u8).to_u64()
+        let fx2 = pf.fx2.to_i32()
+        let fy = pf.fy.to_i32()
+        let f_theta = pf.theta.to_i32()
+        let any_hit = false
+
+        for s in 0..num_sets {
+            let pp_base = (class.first_set + s) * PROTO_PRUNER_U64S
+            let cands = pp_all[pp_base + xb] & pp_all[pp_base + yb] & pp_all[pp_base + tb]
+            if cands == 0u64 {
                 continue
             }
-            let configs = proto.configs
-            while configs != 0 {
-                let config = configs.trailing_zeros().to_u64()
-                configs &= configs - 1
-                if evidence > scratch.feature_evidence[config] {
-                    scratch.feature_evidence[config] = evidence
+            let set_proto_off = s * PROTOS_PER_SET
+            while cands != 0u64 {
+                let bit = cands.trailing_zeros() & 63u64
+                cands &= cands - 1u64
+                let index = set_proto_off + bit
+                let mp = protos[proto_base + index]
+                let offset = mp.a.to_i32() * fx2 - mp.b.to_i32() * fy + mp.c512
+                let raw_across = offset ^ (offset >> 31)
+                let across = (if raw_across > MAX_DISTANCE { MAX_DISTANCE } else { raw_across }).to_u32()
+                let a_sq = c.angle_sq[((f_theta - mp.angle.to_i32()) & 255).to_u64()]
+                let sq_idx = (across * across + a_sq) >> 18u32
+                let table_idx = if sq_idx > 512u32 { 512u32 } else { sq_idx }
+                let evidence = c.similarity[table_idx.to_u64()]
+                if evidence == 0u8 {
+                    continue
                 }
-            }
-            // Keep the proto's strongest evidence, one slot per unit of its length.
-            let slots = std.num.min(t.proto_lengths[at].to_u64(), PROTO_EVIDENCE_SLOTS)
-            let first_slot = index * PROTO_EVIDENCE_SLOTS
-            for slot in first_slot..first_slot + slots {
-                let held = scratch.proto_evidence[slot]
-                if evidence > held {
-                    scratch.proto_evidence[slot] = evidence
-                    evidence = held
+                if !any_hit {
+                    for ci in 0..num_configs {
+                        scratch.feature_evidence[ci] = 0u8
+                    }
+                    any_hit = true
                 }
-                if evidence == 0 {
-                    break
+                let configs = mp.configs
+                while configs != 0u32 {
+                    let config = configs.trailing_zeros().to_u64()
+                    configs &= configs - 1u32
+                    if evidence > scratch.feature_evidence[config] {
+                        scratch.feature_evidence[config] = evidence
+                    }
+                }
+                let slots = mp.slots.to_u64()
+                if slots > 0 {
+                    let bit_mask = 1u64 << bit
+                    let is_first = (touched[s] & bit_mask) == 0u64
+                    if is_first {
+                        touched[s] |= bit_mask
+                    }
+                    insert_proto_evidence_slice(mut pe, index * PROTO_EVIDENCE_SLOTS, slots, is_first, evidence)
                 }
             }
         }
+
+        if !any_hit {
+            feature_misses += 1
+        } else {
+            let total: i32 = 0
+            for ci in 0..num_configs {
+                let ev = scratch.feature_evidence[ci].to_i32()
+                total += ev
+                scratch.config_sums[ci] += ev
+            }
+            if total == 0 {
+                feature_misses += 1
+            }
+        }
     }
+
+    for s in 0..num_sets {
+        let mask = touched[s]
+        if mask == 0u64 {
+            continue
+        }
+        let set_proto_off = s * PROTOS_PER_SET
+        if set_proto_off >= class.num_protos {
+            break
+        }
+        let remain = class.num_protos - set_proto_off
+        if remain < 64 {
+            mask &= (1u64 << remain) - 1u64
+        }
+        while mask != 0u64 {
+            let bit = mask.trailing_zeros() & 63u64
+            mask &= mask - 1u64
+            let index = set_proto_off + bit
+            let mp = protos[proto_base + index]
+            let configs = mp.configs
+            if configs == 0u32 {
+                continue
+            }
+            let total = sum_proto_evidence_slice(pe, index * PROTO_EVIDENCE_SLOTS, mp.slots.to_u64())
+            while configs != 0u32 {
+                let config = configs.trailing_zeros().to_u64()
+                configs &= configs - 1u32
+                scratch.config_sums[config] += total
+            }
+        }
+    }
+
+    let best: i32 = 0
+    let best_config: Option<u64> = .None
+    let clens = c.templates.config_lengths.view_of()
+    for i in 0..num_configs {
+        let length = clens[class.first_config + i].to_i64()
+        let rating = (scratch.config_sums[i].to_i64() * 256 / (n_feat.to_i64() + length)).to_i32()
+        if rating > best {
+            best = rating
+            best_config = .Some(i)
+        }
+    }
+    ClassMatch { rating: best.to_f32() / 65_536.0f32, feature_misses, best_config }
+}
+
+/// Inserts a non-zero `ev` into a descending sentinel-terminated slice of `proto_evidence`.
+@inline(always)
+@overflow(wrap)
+priv fn insert_proto_evidence_slice(
+    mut pe: [u8],
+    first_slot: u64,
+    slots: u64,
+    is_first_touch: bool,
+    ev: u8,
+) {
+    if is_first_touch {
+        pe[first_slot] = ev
+        if slots > 1 {
+            pe[first_slot + 1] = 0u8
+        }
+        return
+    }
+    let e = ev
+    let k: u64 = 0
+    while k < slots {
+        let held = pe[first_slot + k]
+        if held == 0u8 {
+            pe[first_slot + k] = e
+            if k + 1 < slots {
+                pe[first_slot + k + 1] = 0u8
+            }
+            return
+        }
+        let hi = if e > held { e } else { held }
+        let lo = if e > held { held } else { e }
+        pe[first_slot + k] = hi
+        e = lo
+        k += 1
+    }
+}
+
+/// Sums the non-zero entries of one proto's sentinel-terminated evidence slots.
+@inline(always)
+@overflow(wrap)
+priv fn sum_proto_evidence_slice(pe: [u8], first_slot: u64, slots: u64) -> i32 {
     let total: i32 = 0
-    for i in 0..class.num_configs {
-        let evidence = scratch.feature_evidence[i].to_i32()
-        total += evidence
-        scratch.config_sums[i] += evidence
+    let k: u64 = 0
+    while k < slots {
+        let v = pe[first_slot + k]
+        if v == 0u8 {
+            break
+        }
+        total += v.to_i32()
+        k += 1
     }
     total
 }
@@ -499,23 +1439,23 @@ priv fn similarity_table() -> Vec<u8> {
     table
 }
 
-/// Adds each proto's accumulated evidence to its configurations (`UpdateSumOfProtoEvidences`).
-priv fn add_proto_evidence(t: IntTemplates, class: IntClass, mut scratch: MatchScratch) {
-    for index in 0..class.num_protos {
-        let at = class.first_set * PROTOS_PER_SET + index
-        let slots = std.num.min(t.proto_lengths[at].to_u64(), PROTO_EVIDENCE_SLOTS)
-        let first_slot = index * PROTO_EVIDENCE_SLOTS
-        let total: i32 = 0
-        for slot in first_slot..first_slot + slots {
-            total += scratch.proto_evidence[slot].to_i32()
-        }
-        let configs = t.protos[at].configs
-        while configs != 0 {
-            let config = configs.trailing_zeros().to_u64()
-            configs &= configs - 1
-            scratch.config_sums[config] += total
-        }
+priv fn similarity_array() -> [u8; 513] {
+    let table: [u8; 513] = [0u8; 513]
+    for i in 0..SIMILARITY_ENTRIES {
+        let distance = (i << 18).to_f64() / 65_536.0 / 65_536.0 / SIMILARITY_CENTRE.to_f64()
+        table[i] = (255.0 / (distance * distance + 1.0) + 0.5).to_u8()
     }
+    table
+}
+
+priv fn angle_sq_table() -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    for d in 0..256u64 {
+        let turn = d.to_u8().to_i8().to_i32() * 256
+        let around = std.num.min(magnitude(turn), MAX_DISTANCE).to_u32()
+        table[d] = around * around
+    }
+    table
 }
 
 /// True if `text` names a piece of a character, written `|text|position|total`

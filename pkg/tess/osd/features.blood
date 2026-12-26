@@ -97,12 +97,20 @@ pub fn BlobPolygon.new() -> BlobPolygon {
 /// Approximates every outline of a component (`TBLOB::PolygonalCopy`).
 pub fn BlobPolygon.from_blob(blob: Blob) -> BlobPolygon {
     let polygon = BlobPolygon.new()
-    for outline in blob.outlines {
-        approximate_outline(outline, mut polygon.points)
-        polygon.ends.push(polygon.points.len())
-    }
-    polygon.box = bounds_of(polygon.points)
+    let runs: Vec<EdgeRun> = []
+    approximate_blob_into(blob, mut polygon, mut runs)
     polygon
+}
+
+/// Approximates every outline of `blob` into reusable `out` and `runs` buffers (`TBLOB::PolygonalCopy`).
+priv fn approximate_blob_into(blob: Blob, mut out: BlobPolygon, mut runs: Vec<EdgeRun>) {
+    out.points.clear()
+    out.ends.clear()
+    for outline in blob.outlines {
+        approximate_outline_into(outline, mut runs, mut out.points)
+        out.ends.push(out.points.len())
+    }
+    out.box = bounds_of(out.points)
 }
 
 /// Rotates the component by `turns` quarter turns anticlockwise and scales it so its new height
@@ -129,21 +137,73 @@ pub fn BlobPolygon.normalize_into(p: BlobPolygon, turns: u32, mut out: BlobPolyg
     let scale = NORMAL_HEIGHT / extent.to_f32()
     let shift_x = rounded(origin_x)
     let shift_y = rounded(origin_y)
-    for point in p.points {
-        let x = scaled(point.x - shift_x, scale)
-        let y = scaled(point.y - shift_y, scale)
-        let turned = match quarter {
-            0 => Point { x, y }
-            1 => Point { x: -y, y: x }
-            2 => Point { x: -x, y: -y }
-            _ => Point { x: y, y: -x }
+    let pts = p.points.view_of()
+    let n_pts = pts.len()
+    if n_pts == 0 {
+        out.box = BlobBox { left: 0, bottom: 0, right: 0, top: 0 }
+        for end in p.ends {
+            out.ends.push(end)
         }
-        out.points.push(Point { x: turned.x, y: turned.y + NORMAL_BASELINE })
+        return true
+    }
+    let left = std.i32.MAX
+    let bottom = std.i32.MAX
+    let right = std.i32.MIN
+    let top = std.i32.MIN
+    match quarter {
+        0 => {
+            for point in pts {
+                let tx = scaled(point.x - shift_x, scale)
+                let ty = scaled(point.y - shift_y, scale) + NORMAL_BASELINE
+                if tx < left { left = tx }
+                if tx > right { right = tx }
+                if ty < bottom { bottom = ty }
+                if ty > top { top = ty }
+                out.points.push(Point { x: tx, y: ty })
+            }
+        }
+        1 => {
+            for point in pts {
+                let x = scaled(point.x - shift_x, scale)
+                let y = scaled(point.y - shift_y, scale)
+                let tx = -y
+                let ty = x + NORMAL_BASELINE
+                if tx < left { left = tx }
+                if tx > right { right = tx }
+                if ty < bottom { bottom = ty }
+                if ty > top { top = ty }
+                out.points.push(Point { x: tx, y: ty })
+            }
+        }
+        2 => {
+            for point in pts {
+                let tx = -scaled(point.x - shift_x, scale)
+                let ty = -scaled(point.y - shift_y, scale) + NORMAL_BASELINE
+                if tx < left { left = tx }
+                if tx > right { right = tx }
+                if ty < bottom { bottom = ty }
+                if ty > top { top = ty }
+                out.points.push(Point { x: tx, y: ty })
+            }
+        }
+        _ => {
+            for point in pts {
+                let x = scaled(point.x - shift_x, scale)
+                let y = scaled(point.y - shift_y, scale)
+                let tx = y
+                let ty = -x + NORMAL_BASELINE
+                if tx < left { left = tx }
+                if tx > right { right = tx }
+                if ty < bottom { bottom = ty }
+                if ty > top { top = ty }
+                out.points.push(Point { x: tx, y: ty })
+            }
+        }
     }
     for end in p.ends {
         out.ends.push(end)
     }
-    out.box = bounds_of(out.points)
+    out.box = BlobBox { left, bottom, right, top }
     true
 }
 
@@ -257,14 +317,6 @@ priv struct Moments {
     yy: f64
 }
 
-priv fn Moments.add(mut m: Moments, x: f64, y: f64, weight: f64) {
-    m.weight += weight
-    m.x += x * weight
-    m.y += y * weight
-    m.xx += x * x * weight
-    m.yy += y * y * weight
-}
-
 priv fn Moments.mean_x(m: Moments) -> f32 {
     if m.weight > 0.0 { (m.x / m.weight).to_f32() } else { 0.0f32 }
 }
@@ -300,25 +352,57 @@ priv fn outline_moments(p: BlobPolygon) -> Moments {
     moments
 }
 
-/// Samples a side at the middle of every unit step in x and in y (`SegmentLLSQ`).
+/// Samples a side at the middle of every unit step in x and in y (`SegmentLLSQ`),
+/// using closed-form polynomial summation in O(1) time per side.
+@inline
 priv fn add_side_moments(mut m: Moments, from: Point, to: Point) {
     let dx = to.x - from.x
     let dy = to.y - from.y
     if dx == 0 && dy == 0 {
         return
     }
+    let abs_x = dx.abs()
+    let abs_y = dy.abs()
     let step_x = dx.to_f32()
     let step_y = dy.to_f32()
-    let weight = ((step_x * step_x + step_y * step_y).sqrt() / (dx.abs() + dy.abs()).to_f32()).to_f64()
+    let weight = ((step_x * step_x + step_y * step_y).sqrt() / (abs_x + abs_y).to_f32()).to_f64()
     let x0 = from.x.to_f64()
     let y0 = from.y.to_f64()
-    for x in std.num.min(from.x, to.x)..std.num.max(from.x, to.x) {
-        let at = x.to_f64() + 0.5
-        m.add(at, y0 + dy.to_f64() * (at - x0) / dx.to_f64(), weight)
+    if abs_x > 0 {
+        let lo = std.num.min(from.x, to.x)
+        let n = abs_x.to_f64()
+        let a = lo.to_f64() + 0.5
+        let s1 = n * (n - 1.0) * 0.5
+        let s2 = (n - 1.0) * n * (2.0 * n - 1.0) / 6.0
+        let sum_x = n * a + s1
+        let sum_xx = n * a * a + 2.0 * a * s1 + s2
+        let slope = dy.to_f64() / dx.to_f64()
+        let b = y0 + slope * (a - x0)
+        let sum_y = n * b + slope * s1
+        let sum_yy = n * b * b + 2.0 * b * slope * s1 + slope * slope * s2
+        m.weight += n * weight
+        m.x += sum_x * weight
+        m.y += sum_y * weight
+        m.xx += sum_xx * weight
+        m.yy += sum_yy * weight
     }
-    for y in std.num.min(from.y, to.y)..std.num.max(from.y, to.y) {
-        let at = y.to_f64() + 0.5
-        m.add(x0 + dx.to_f64() * (at - y0) / dy.to_f64(), at, weight)
+    if abs_y > 0 {
+        let lo = std.num.min(from.y, to.y)
+        let n = abs_y.to_f64()
+        let a = lo.to_f64() + 0.5
+        let s1 = n * (n - 1.0) * 0.5
+        let s2 = (n - 1.0) * n * (2.0 * n - 1.0) / 6.0
+        let sum_y = n * a + s1
+        let sum_yy = n * a * a + 2.0 * a * s1 + s2
+        let slope = dx.to_f64() / dy.to_f64()
+        let b = x0 + slope * (a - y0)
+        let sum_x = n * b + slope * s1
+        let sum_xx = n * b * b + 2.0 * b * slope * s1 + slope * slope * s2
+        m.weight += n * weight
+        m.x += sum_x * weight
+        m.y += sum_y * weight
+        m.xx += sum_xx * weight
+        m.yy += sum_yy * weight
     }
 }
 
@@ -337,10 +421,10 @@ priv struct EdgeRun {
     next: u64
 }
 
-/// Appends the polygon that approximates `outline` to `points` (`ApproximateOutline`).
+/// Appends the polygon that approximates `outline` to `points`, reusing `runs` (`ApproximateOutline`).
 /// Two diagonally touching pixels traced clockwise give a polygon of two corners, both kept.
-priv fn approximate_outline(outline: BlobOutline, mut points: Vec<Point>) {
-    let runs = edge_runs(outline)
+priv fn approximate_outline_into(outline: BlobOutline, mut runs: Vec<EdgeRun>, mut points: Vec<Point>) {
+    edge_runs_into(outline, mut runs)
     let height = outline.bounds().height().to_i64()
     mark_corners(mut runs, height * height)
     let first = refine_sides(mut runs, height * height)
@@ -358,10 +442,10 @@ priv fn approximate_outline(outline: BlobOutline, mut points: Vec<Point>) {
 
 /// Merges equal steps into runs, turning each clockwise corner into a diagonal step
 /// (`edgesteps_to_edgepts`).
-priv fn edge_runs(outline: BlobOutline) -> Vec<EdgeRun> {
+priv fn edge_runs_into(outline: BlobOutline, mut runs: Vec<EdgeRun>) {
+    runs.clear()
     let steps = outline.steps()
     let n = steps.len()
-    let runs: Vec<EdgeRun> = []
     let at = outline.start()
     // Directions count eighths of a turn while merging: even for steps, odd for diagonals.
     let run_dir: u32 = 0
@@ -390,7 +474,6 @@ priv fn edge_runs(outline: BlobOutline) -> Vec<EdgeRun> {
     let last = runs.len() - 1
     runs[0].prev = last
     runs[last].next = 0
-    runs
 }
 
 priv fn push_run(mut runs: Vec<EdgeRun>, mut at: Point, step: Point, dir: u32, count: i32) {

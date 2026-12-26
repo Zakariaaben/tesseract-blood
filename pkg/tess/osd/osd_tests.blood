@@ -713,3 +713,156 @@ test "refuses traineddata without usable OSD templates" {
     let missing = try Model.from_tessdata(bare)
     assert missing is .Err(.MissingTemplates)
 }
+
+/// Builds synthetic `IntTemplates` with `num_pruners` class pruners populated deterministically.
+priv fn synthetic_pruner_templates(num_pruners: u64, seed: u64) -> IntTemplates {
+    let cell_words = num_pruners * WORDS_PER_PRUNER
+    let total = PRUNER_CELLS * cell_words
+    let words: Vec<u32> = Vec.with_capacity(total)
+    let state = seed.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+    for _ in 0..total {
+        state = state.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1u64)
+        words.push((state >> 32u64).to_u32())
+    }
+    IntTemplates {
+        version: 4
+        num_pruners
+        pruner_words: words
+        classes: []
+        config_lengths: []
+        proto_lengths: []
+        proto_pruners: []
+        protos: []
+        font_properties: []
+        font_sets: []
+    }
+}
+
+test "SIMD pruner weight counting matches scalar reference across feature counts and alignments" {
+    let offsets: Vec<u64> = []
+    let got: Vec<i32> = []
+    let want: Vec<i32> = []
+    // Cover non-multiple-of-8 word counts (1, 3, 5 pruners) and exact multiples (4, 8 pruners).
+    for num_pruners in [1u64, 3, 4, 5, 8] {
+        let templates = synthetic_pruner_templates(num_pruners, num_pruners * 97 + 13)
+        // Cross every 5-feature nibble boundary and 85-feature byte-chunk boundary.
+        for n_feat in [0u64, 1, 4, 5, 6, 10, 84, 85, 86, 170, 171, 260] {
+            let features: Vec<IntFeature> = Vec.with_capacity(n_feat)
+            let st = (n_feat + 1).wrapping_mul(1_315_423_911u64).wrapping_add(num_pruners)
+            for _ in 0..n_feat {
+                st = st.wrapping_mul(2_862_933_555_777_941_757u64).wrapping_add(3_037_000_493u64)
+                let x = ((st >> 24u64) & 255u64).to_u8()
+                let y = ((st >> 32u64) & 255u64).to_u8()
+                let theta = ((st >> 40u64) & 255u64).to_u8()
+                features.push(IntFeature { x, y, theta, cp_misses: 0 })
+            }
+            count_pruner_weights_simd(templates, features.view_of(), mut got, mut offsets)
+            count_pruner_weights_scalar(templates, features.view_of(), mut want)
+            assert got == want
+        }
+    }
+}
+
+test "SIMD row thresholding and word outline tracer match scalar reference" {
+    // Compare SIMD vs scalar thresholding across unaligned, exact, and tail widths for both polarities.
+    for width in [1u64, 7, 31, 32, 33, 63, 64, 65, 97] {
+        let row: Vec<u8> = Vec.with_capacity(width)
+        let st = width.wrapping_mul(2_654_435_761u64).wrapping_add(17u64)
+        for i in 0..width {
+            st = st.wrapping_mul(1_103_515_245u64).wrapping_add(12_345u64)
+            let v = if i % 11 == 0 { 128u8 } else { ((st >> 16u64) & 255u64).to_u8() }
+            row.push(v)
+        }
+        let wpl = (width + 31) / 32
+        let simd_out: Vec<u32> = Vec.filled(wpl, 0u32)
+        let ref_out: Vec<u32> = Vec.filled(wpl, 0u32)
+        for ink_is_dark in [true, false] {
+            for split in [0u8, 128u8, 254u8, 255u8] {
+                threshold_row_simd(row.view_of(), split, ink_is_dark, mut simd_out.items.slice_mut(0, wpl))
+                threshold_row_scalar(row.view_of(), split, ink_is_dark, mut ref_out.items.slice_mut(0, wpl))
+                assert simd_out == ref_out
+            }
+        }
+    }
+
+    // Compare packed-word gray & binary outline tracers against the scalar boolean tracer.
+    let state: u64 = 987_654_321
+    for (width, height, density) in [(1u32, 33u32, 5u64), (31, 19, 4), (32, 24, 5), (33, 21, 6), (65, 29, 3), (97, 17, 7)] {
+        let img = tess.img.GrayImage.filled(width, height, 255u8)?
+        for y in 0..height {
+            for x in 0..width {
+                state = state.wrapping_mul(1_103_515_245u64).wrapping_add(12_345u64) % 2_147_483_648u64
+                if (state >> 16u64) % 10 < density {
+                    img.set_pixel(x, y, 0u8)
+                }
+            }
+        }
+        let .Some((split, ink_is_dark)) = otsu_split(img.pixels.view_of()) else { continue }
+        let scalar_outlines = trace_outlines(binarized(img), width.to_u64(), height.to_u64())
+        let gray_outlines = trace_outlines_gray(img, split, ink_is_dark)
+        assert gray_outlines == scalar_outlines
+
+        let bin = tess.img.binarize_otsu(img)
+        let bin_outlines = trace_outlines_binary(bin)
+        assert bin_outlines == scalar_outlines
+    }
+}
+
+test "detect_binary matches detect_gray on Latin and Arabic pages" {
+    provide { std.sys.Host } {
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
+        let model = Model.from_tessdata(td)?
+        for path in ["pkg/tess/osd/testdata/latin.png", "pkg/tess/osd/testdata/arabic.png"] {
+            let page = tess.img.GrayImage.decode(std.sys.Fs.read(path)?)?
+            let bin = tess.img.binarize_otsu(page)
+            assert extract_blobs_binary(bin) == extract_blobs(page)
+            assert model.detect_binary(bin)? == model.detect_gray(page)?
+        }
+    }
+}
+
+test "closed-form side moments match unit-step sampling" {
+    let cases = [
+        (Point { x: 0, y: 0 }, Point { x: 40, y: 0 }),
+        (Point { x: 10, y: 5 }, Point { x: 10, y: 55 }),
+        (Point { x: 3, y: 7 }, Point { x: 31, y: 29 }),
+        (Point { x: 45, y: 33 }, Point { x: 8, y: 12 }),
+        (Point { x: 5, y: 40 }, Point { x: 19, y: 2 }),
+    ]
+    for (from, to) in cases {
+        let got = Moments { weight: 0.0, x: 0.0, y: 0.0, xx: 0.0, yy: 0.0 }
+        add_side_moments(mut got, from, to)
+
+        let want = Moments { weight: 0.0, x: 0.0, y: 0.0, xx: 0.0, yy: 0.0 }
+        let dx = to.x - from.x
+        let dy = to.y - from.y
+        let step_x = dx.to_f32()
+        let step_y = dy.to_f32()
+        let weight = ((step_x * step_x + step_y * step_y).sqrt() / (dx.abs() + dy.abs()).to_f32()).to_f64()
+        let x0 = from.x.to_f64()
+        let y0 = from.y.to_f64()
+        for x in std.num.min(from.x, to.x)..std.num.max(from.x, to.x) {
+            let at = x.to_f64() + 0.5
+            let yv = y0 + dy.to_f64() * (at - x0) / dx.to_f64()
+            want.weight += weight
+            want.x += at * weight
+            want.y += yv * weight
+            want.xx += at * at * weight
+            want.yy += yv * yv * weight
+        }
+        for y in std.num.min(from.y, to.y)..std.num.max(from.y, to.y) {
+            let at = y.to_f64() + 0.5
+            let xv = x0 + dx.to_f64() * (at - y0) / dy.to_f64()
+            want.weight += weight
+            want.x += xv * weight
+            want.y += at * weight
+            want.xx += xv * xv * weight
+            want.yy += at * at * weight
+        }
+        assert (got.weight - want.weight).abs() < 1.0e-9
+        assert (got.x - want.x).abs() < 1.0e-9
+        assert (got.y - want.y).abs() < 1.0e-9
+        assert (got.xx - want.xx).abs() < 1.0e-7
+        assert (got.yy - want.yy).abs() < 1.0e-7
+    }
+}
