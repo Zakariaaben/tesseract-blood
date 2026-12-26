@@ -1,0 +1,1407 @@
+namespace tess.img
+
+/// Largest image or tile side accepted when reading or writing a TIFF.
+priv const TIFF_MAX_DIMENSION: u64 = 65_535
+
+/// Largest pixel count accepted for one TIFF page or tile.
+priv const TIFF_MAX_PIXELS: u64 = 67_108_864
+
+/// Largest number of pages followed in one TIFF directory chain.
+priv const TIFF_MAX_PAGES: u64 = 65_535
+
+/// Largest number of samples per pixel supported (RGB plus alpha).
+priv const TIFF_MAX_SAMPLES: u64 = 4
+
+/// Largest resolution in dots per inch treated as meaningful (the limit Leptonica uses).
+priv const TIFF_MAX_DPI: u64 = 536_870_912
+
+priv const TAG_WIDTH: u16 = 256
+priv const TAG_LENGTH: u16 = 257
+priv const TAG_BITS_PER_SAMPLE: u16 = 258
+priv const TAG_COMPRESSION: u16 = 259
+priv const TAG_PHOTOMETRIC: u16 = 262
+priv const TAG_FILL_ORDER: u16 = 266
+priv const TAG_STRIP_OFFSETS: u16 = 273
+priv const TAG_ORIENTATION: u16 = 274
+priv const TAG_SAMPLES_PER_PIXEL: u16 = 277
+priv const TAG_ROWS_PER_STRIP: u16 = 278
+priv const TAG_STRIP_BYTE_COUNTS: u16 = 279
+priv const TAG_X_RESOLUTION: u16 = 282
+priv const TAG_Y_RESOLUTION: u16 = 283
+priv const TAG_PLANAR_CONFIG: u16 = 284
+priv const TAG_T4_OPTIONS: u16 = 292
+priv const TAG_RESOLUTION_UNIT: u16 = 296
+priv const TAG_PREDICTOR: u16 = 317
+priv const TAG_COLOR_MAP: u16 = 320
+priv const TAG_TILE_WIDTH: u16 = 322
+priv const TAG_TILE_LENGTH: u16 = 323
+priv const TAG_TILE_OFFSETS: u16 = 324
+priv const TAG_TILE_BYTE_COUNTS: u16 = 325
+priv const TAG_EXTRA_SAMPLES: u16 = 338
+priv const TAG_SAMPLE_FORMAT: u16 = 339
+
+/// One decoded TIFF page, already turned upright according to its Orientation tag.
+pub struct TiffPage {
+    pub width: u32
+    pub height: u32
+    /// Bits per sample as stored in the file (`1`, `2`, `4`, `8`, or `16`).
+    pub bits_per_sample: u16
+    /// Samples per pixel as stored in the file (`1` gray or palette, `3` RGB, plus one with alpha).
+    pub samples_per_pixel: u16
+    /// Horizontal resolution in dots per inch, or `0` when the file does not state a usable one.
+    pub x_dpi: u32
+    /// Vertical resolution in dots per inch, or `0` when the file does not state a usable one.
+    pub y_dpi: u32
+    /// True for 1-bit black-and-white pages, whose `gray` pixels are all `0` or `255`.
+    pub is_bilevel: bool
+    pub gray: GrayImage
+    /// Color pixels for RGB pages and for palette pages that use color; `.None` otherwise.
+    pub rgb: Option<RgbImage>
+}
+
+/// Reports whether `bytes` starts with a classic TIFF header (`II*\0` or `MM\0*`).
+pub fn is_tiff(bytes: [u8]) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    let little = bytes[0] == 'I' && bytes[1] == 'I' && bytes[2] == 42u8 && bytes[3] == 0u8
+    let big = bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0u8 && bytes[3] == 42u8
+    little || big
+}
+
+/// Counts the pages of a TIFF by following its directory chain, without decoding any pixels.
+/// Pair it with `decode_tiff_page` to read a long document one page at a time.
+pub fn count_tiff_pages(bytes: [u8]) -> u64 fails { Error } {
+    let walk = TiffWalk.new(bytes)?
+    let count: u64 = 0
+    while walk.advance()? is .Some(_) {
+        count += 1
+    }
+    count
+}
+
+/// Decodes page `page_index` (from 0). Fails `DecodeFailed` when the file has fewer pages.
+pub fn decode_tiff_page(bytes: [u8], page_index: u64) -> TiffPage fails { Error } {
+    let walk = TiffWalk.new(bytes)?
+    let index: u64 = 0
+    while walk.advance()? is .Some(directory) {
+        if index == page_index {
+            return tiff_page(walk.source, directory)?
+        }
+        index += 1
+    }
+    fail .DecodeFailed
+}
+
+/// Decodes every page in file order. All pages are held in memory at once.
+pub fn decode_tiff_all(bytes: [u8]) -> Vec<TiffPage> fails { Error } {
+    let walk = TiffWalk.new(bytes)?
+    let pages: Vec<TiffPage> = []
+    while walk.advance()? is .Some(directory) {
+        pages.push(tiff_page(walk.source, directory)?)
+    }
+    if pages.is_empty() {
+        fail .DecodeFailed
+    }
+    pages
+}
+
+/// Decodes the first page as an 8-bit `GrayImage`.
+pub fn decode_tiff_gray(bytes: [u8]) -> GrayImage fails { Error } {
+    let TiffPage { gray, .. } = decode_tiff_page(bytes, 0)?
+    gray
+}
+
+/// Encodes `img` as a little-endian, uncompressed, single-strip 8-bit grayscale TIFF.
+/// A DPI of `0` is written as is and means "unknown".
+pub fn encode_tiff_gray(img: GrayImage, x_dpi: u32, y_dpi: u32) -> Vec<u8> fails { Error } {
+    let width = img.width.to_u64()
+    let height = img.height.to_u64()
+    check_tiff_dimensions(width, height)?
+    let total = width * height
+    if img.pixels.len() != total {
+        fail .BufferSizeMismatch { expected: total, actual: img.pixels.len() }
+    }
+    let field_count: u64 = 13
+    let strip_at: u64 = 8
+    // Directories must start on an even offset.
+    let directory_at = strip_at + total + total % 2
+    let x_ratio_at = directory_at + 2 + field_count * 12 + 4
+    let y_ratio_at = x_ratio_at + 8
+
+    let out: Vec<u8> = Vec.with_capacity(y_ratio_at + 8)
+    out.push_str("II")
+    out.push_u16_le(42)
+    out.push_u32_le(directory_at.to_u32())
+    out.push_bytes(img.pixels)
+    if total % 2 == 1 {
+        out.push_byte(0u8)
+    }
+    out.push_u16_le(field_count.to_u16())
+    push_tiff_field(mut out, TAG_WIDTH, .Long, img.width)
+    push_tiff_field(mut out, TAG_LENGTH, .Long, img.height)
+    push_tiff_field(mut out, TAG_BITS_PER_SAMPLE, .Short, 8)
+    push_tiff_field(mut out, TAG_COMPRESSION, .Short, 1)
+    push_tiff_field(mut out, TAG_PHOTOMETRIC, .Short, 1)
+    push_tiff_field(mut out, TAG_STRIP_OFFSETS, .Long, strip_at.to_u32())
+    push_tiff_field(mut out, TAG_SAMPLES_PER_PIXEL, .Short, 1)
+    push_tiff_field(mut out, TAG_ROWS_PER_STRIP, .Long, img.height)
+    push_tiff_field(mut out, TAG_STRIP_BYTE_COUNTS, .Long, total.to_u32())
+    push_tiff_field(mut out, TAG_X_RESOLUTION, .Rational, x_ratio_at.to_u32())
+    push_tiff_field(mut out, TAG_Y_RESOLUTION, .Rational, y_ratio_at.to_u32())
+    push_tiff_field(mut out, TAG_PLANAR_CONFIG, .Short, 1)
+    push_tiff_field(mut out, TAG_RESOLUTION_UNIT, .Short, 2)
+    out.push_u32_le(0)
+    out.push_u32_le(x_dpi)
+    out.push_u32_le(1)
+    out.push_u32_le(y_dpi)
+    out.push_u32_le(1)
+    out
+}
+
+/// Appends one little-endian directory entry holding a single value or, for `.Rational`, its offset.
+priv fn push_tiff_field(mut out: Vec<u8>, tag: u16, kind: TiffKind, value: u32) {
+    out.push_u16_le(tag)
+    out.push_u16_le(kind.code())
+    out.push_u32_le(1)
+    // Little-endian short values fill the low half of the slot, so one 32-bit write fits every kind.
+    out.push_u32_le(value)
+}
+
+priv fn check_tiff_dimensions(width: u64, height: u64) fails { Error } {
+    if width == 0 || height == 0 || width > TIFF_MAX_DIMENSION || height > TIFF_MAX_DIMENSION {
+        fail .InvalidDimensions { width: width.to_u32(), height: height.to_u32() }
+    }
+    if width * height > TIFF_MAX_PIXELS {
+        fail .PixelLimitExceeded { width: width.to_u32(), height: height.to_u32() }
+    }
+}
+
+/// TIFF 6.0 field types. `Unknown` keeps entries this reader cannot interpret, so they only
+/// matter if their value is needed.
+@derive(Copy, Eq)
+priv enum TiffKind {
+    Byte
+    Ascii
+    Short
+    Long
+    Rational
+    SByte
+    Undefined
+    SShort
+    SLong
+    SRational
+    Unknown
+}
+
+priv fn TiffKind.from_code(code: u16) -> TiffKind {
+    match code {
+        1 => .Byte
+        2 => .Ascii
+        3 => .Short
+        4 => .Long
+        5 => .Rational
+        6 => .SByte
+        7 => .Undefined
+        8 => .SShort
+        9 => .SLong
+        10 => .SRational
+        _ => .Unknown
+    }
+}
+
+priv fn TiffKind.code(kind: TiffKind) -> u16 {
+    match kind {
+        .Byte => 1
+        .Ascii => 2
+        .Short => 3
+        .Long => 4
+        .Rational => 5
+        .SByte => 6
+        .Undefined => 7
+        .SShort => 8
+        .SLong => 9
+        .SRational => 10
+        .Unknown => 0
+    }
+}
+
+/// Bytes per value of this field type.
+priv fn TiffKind.width(kind: TiffKind) -> u64 {
+    match kind {
+        .Byte | .Ascii | .SByte | .Undefined => 1
+        .Short | .SShort => 2
+        .Long | .SLong => 4
+        .Rational | .SRational => 8
+        .Unknown => 0
+    }
+}
+
+/// One directory entry. `at` is the file offset of its first value, inline or not.
+@derive(Copy)
+priv struct TiffField {
+    tag: u16
+    kind: TiffKind
+    count: u64
+    at: u64
+}
+
+/// The fields of one page.
+priv struct TiffDirectory {
+    fields: Vec<TiffField>
+}
+
+priv fn TiffDirectory.field(directory: TiffDirectory, tag: u16) -> Option<TiffField> {
+    for field in directory.fields {
+        if field.tag == tag {
+            return .Some(field)
+        }
+    }
+    .None
+}
+
+/// The whole file and its byte order. Every read is bounds-checked.
+@derive(Copy)
+priv struct TiffSource {
+    bytes: [u8]
+    big_endian: bool
+}
+
+priv fn TiffSource.u16_at(source: TiffSource, at: u64) -> u16 fails { Error } {
+    let len = source.bytes.len()
+    if at > len || len - at < 2 {
+        fail .DecodeFailed
+    }
+    if source.big_endian {
+        std.bytes.load_u16_be(source.bytes, at)
+    } else {
+        std.bytes.load_u16_le(source.bytes, at)
+    }
+}
+
+priv fn TiffSource.u32_at(source: TiffSource, at: u64) -> u32 fails { Error } {
+    let len = source.bytes.len()
+    if at > len || len - at < 4 {
+        fail .DecodeFailed
+    }
+    if source.big_endian {
+        std.bytes.load_u32_be(source.bytes, at)
+    } else {
+        std.bytes.load_u32_le(source.bytes, at)
+    }
+}
+
+/// Reads value `index` of an integer field. Negative values and non-integer types fail.
+priv fn TiffSource.integer(source: TiffSource, field: TiffField, index: u64) -> u64 fails { Error } {
+    if index >= field.count {
+        fail .DecodeFailed
+    }
+    let at = field.at + index * field.kind.width()
+    match field.kind {
+        .Byte | .Undefined | .SByte => {
+            if at >= source.bytes.len() {
+                fail .DecodeFailed
+            }
+            let value = source.bytes[at]
+            if field.kind == .SByte && value > 127u8 {
+                fail .DecodeFailed
+            }
+            value.to_u64()
+        }
+        .Short => source.u16_at(at)?.to_u64()
+        .SShort => {
+            let value = source.u16_at(at)?
+            if value > 0x7FFFu16 {
+                fail .DecodeFailed
+            }
+            value.to_u64()
+        }
+        .Long => source.u32_at(at)?.to_u64()
+        .SLong => {
+            let value = source.u32_at(at)?
+            if value > 0x7FFF_FFFFu32 {
+                fail .DecodeFailed
+            }
+            value.to_u64()
+        }
+        .Ascii | .Rational | .SRational | .Unknown => fail .DecodeFailed
+    }
+}
+
+/// First value of `tag`, or `default` when the page does not have it.
+priv fn TiffSource.integer_or(
+    source: TiffSource,
+    directory: TiffDirectory,
+    tag: u16,
+    default: u64,
+) -> u64 fails { Error } {
+    let .Some(field) = directory.field(tag) else {
+        return default
+    }
+    source.integer(field, 0)?
+}
+
+/// Follows the chain of page directories, refusing loops and over-long chains.
+priv struct TiffWalk {
+    source: TiffSource
+    next: u64
+    seen: Set<u64>
+}
+
+priv fn TiffWalk.new(bytes: [u8]) -> TiffWalk fails { Error } {
+    if !is_tiff(bytes) {
+        fail .UnsupportedFormat
+    }
+    let source = TiffSource { bytes, big_endian: bytes[0] == 'M' }
+    let next = source.u32_at(4)?.to_u64()
+    if next == 0 {
+        fail .DecodeFailed
+    }
+    TiffWalk { source, next, seen: Set.new<u64>() }
+}
+
+/// Parses the next directory, or returns `.None` at the end of the chain.
+priv fn TiffWalk.advance(mut walk: TiffWalk) -> Option<TiffDirectory> fails { Error } {
+    if walk.next == 0 {
+        return .None
+    }
+    if walk.seen.len() >= TIFF_MAX_PAGES || !walk.seen.insert(walk.next) {
+        fail .DecodeFailed
+    }
+    let source = walk.source
+    let count = source.u16_at(walk.next)?.to_u64()
+    if count == 0 {
+        fail .DecodeFailed
+    }
+    let first = walk.next + 2
+    let end = first + count * 12
+    // Reading the trailing link first proves that the whole entry table is inside the file.
+    let next = source.u32_at(end)?.to_u64()
+    let fields: Vec<TiffField> = Vec.with_capacity(count)
+    for i in 0..count {
+        let entry = first + i * 12
+        let kind = TiffKind.from_code(source.u16_at(entry + 2)?)
+        let values = source.u32_at(entry + 4)?.to_u64()
+        let is_inline = values * kind.width() <= 4
+        let at = if is_inline { entry + 8 } else { source.u32_at(entry + 8)?.to_u64() }
+        fields.push(TiffField { tag: source.u16_at(entry)?, kind, count: values, at })
+    }
+    walk.next = next
+    .Some(TiffDirectory { fields })
+}
+
+@derive(Copy, Eq)
+priv enum TiffCompression {
+    Plain
+    /// CCITT modified Huffman rows, each starting on a byte boundary.
+    FaxRle
+    /// CCITT Group 3 (T.4) rows introduced by end-of-line codes.
+    FaxGroup3 { two_dimensional: bool }
+    /// CCITT Group 4 (T.6).
+    FaxGroup4
+    Lzw
+    Deflate
+    PackBits
+}
+
+priv fn TiffCompression.is_fax(compression: TiffCompression) -> bool {
+    match compression {
+        .FaxRle | .FaxGroup3 { .. } | .FaxGroup4 => true
+        .Plain | .Lzw | .Deflate | .PackBits => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TiffColor {
+    WhiteIsZero
+    BlackIsZero
+    Rgb
+    Palette
+}
+
+@derive(Copy, Eq)
+priv enum TiffAlpha {
+    Opaque
+    /// Color samples are already multiplied by alpha.
+    Associated
+    Unassociated
+}
+
+/// How the pixels of one page are stored. A chunk is a strip or a tile.
+priv struct TiffLayout {
+    width: u64
+    height: u64
+    bits: u64
+    samples: u64
+    compression: TiffCompression
+    color: TiffColor
+    alpha: TiffAlpha
+    has_predictor: bool
+    /// Least significant bit first within every stored byte (FillOrder 2).
+    is_lsb_first: bool
+    /// Number of separately stored sample planes; `1` when samples are interleaved.
+    planes: u64
+    chunk_width: u64
+    chunk_height: u64
+    chunks_across: u64
+    chunks_down: u64
+    /// Bytes in one uncompressed chunk row.
+    row_bytes: u64
+    offsets: TiffField
+    byte_counts: Option<TiffField>
+}
+
+priv fn tiff_layout(source: TiffSource, directory: TiffDirectory) -> TiffLayout fails { Error } {
+    let .Some(width_field) = directory.field(TAG_WIDTH) else {
+        fail .DecodeFailed
+    }
+    let .Some(height_field) = directory.field(TAG_LENGTH) else {
+        fail .DecodeFailed
+    }
+    let width = source.integer(width_field, 0)?
+    let height = source.integer(height_field, 0)?
+    check_tiff_dimensions(width, height)?
+
+    let samples = source.integer_or(directory, TAG_SAMPLES_PER_PIXEL, 1)?
+    if samples == 0 || samples > TIFF_MAX_SAMPLES {
+        fail .UnsupportedFormat
+    }
+    let bits = tiff_sample_bits(source, directory, samples)?
+    let compression = tiff_compression(source, directory)?
+    if compression.is_fax() && (bits != 1 || samples != 1) {
+        fail .UnsupportedFormat
+    }
+    let color = tiff_color(source, directory, compression)?
+    let color_samples: u64 = if color == .Rgb { 3 } else { 1 }
+    if samples < color_samples {
+        fail .DecodeFailed
+    }
+    if color == .Palette && (samples != 1 || bits > 8) {
+        fail .UnsupportedFormat
+    }
+    let alpha = if samples > color_samples { tiff_alpha(source, directory)? } else { TiffAlpha.Opaque }
+
+    let is_lsb_first = match source.integer_or(directory, TAG_FILL_ORDER, 1)? {
+        1 => false
+        2 => true
+        _ => fail .DecodeFailed
+    }
+    let is_separate = match source.integer_or(directory, TAG_PLANAR_CONFIG, 1)? {
+        1 => false
+        2 => samples > 1
+        _ => fail .DecodeFailed
+    }
+    let planes = if is_separate { samples } else { 1u64 }
+
+    let is_tiled = directory.field(TAG_TILE_WIDTH).is_some()
+    let chunk_width = width
+    let chunk_height = height
+    if is_tiled {
+        chunk_width = source.integer_or(directory, TAG_TILE_WIDTH, 0)?
+        chunk_height = source.integer_or(directory, TAG_TILE_LENGTH, 0)?
+        check_tiff_dimensions(chunk_width, chunk_height)?
+    } else {
+        let rows = source.integer_or(directory, TAG_ROWS_PER_STRIP, height)?
+        if rows == 0 {
+            fail .DecodeFailed
+        }
+        chunk_height = std.num.min(rows, height)
+    }
+    let chunks_across = (width + chunk_width - 1) / chunk_width
+    let chunks_down = (height + chunk_height - 1) / chunk_height
+    let chunk_count = chunks_across * chunks_down * planes
+
+    let .Some(offsets) = directory.field(if is_tiled { TAG_TILE_OFFSETS } else { TAG_STRIP_OFFSETS }) else {
+        fail .DecodeFailed
+    }
+    let byte_counts = directory.field(if is_tiled { TAG_TILE_BYTE_COUNTS } else { TAG_STRIP_BYTE_COUNTS })
+    if offsets.count < chunk_count {
+        fail .DecodeFailed
+    }
+    if byte_counts is .Some(field) && field.count < chunk_count {
+        fail .DecodeFailed
+    }
+    TiffLayout {
+        width
+        height
+        bits
+        samples
+        compression
+        color
+        alpha
+        has_predictor: tiff_has_predictor(source, directory, compression, bits)?
+        is_lsb_first
+        planes
+        chunk_width
+        chunk_height
+        chunks_across
+        chunks_down
+        row_bytes: (chunk_width * (samples / planes) * bits + 7) / 8
+        offsets
+        byte_counts
+    }
+}
+
+/// Reads BitsPerSample, which must be the same supported depth for every sample.
+priv fn tiff_sample_bits(source: TiffSource, directory: TiffDirectory, samples: u64) -> u64 fails { Error } {
+    if directory.field(TAG_SAMPLE_FORMAT) is .Some(field) {
+        // 1 is unsigned integer and 4 is undefined; signed and floating-point samples are not images we read.
+        let format = source.integer(field, 0)?
+        if format != 1 && format != 4 {
+            fail .UnsupportedFormat
+        }
+    }
+    let .Some(field) = directory.field(TAG_BITS_PER_SAMPLE) else {
+        return 1
+    }
+    let bits = source.integer(field, 0)?
+    // Some writers store a single depth for all samples instead of one per sample.
+    if field.count > 1 {
+        for i in 1..samples {
+            if source.integer(field, i)? != bits {
+                fail .UnsupportedFormat
+            }
+        }
+    }
+    match bits {
+        1 | 2 | 4 | 8 | 16 => bits
+        _ => fail .UnsupportedFormat
+    }
+}
+
+priv fn tiff_compression(source: TiffSource, directory: TiffDirectory) -> TiffCompression fails { Error } {
+    match source.integer_or(directory, TAG_COMPRESSION, 1)? {
+        1 => .Plain
+        2 => .FaxRle
+        3 => {
+            let options = source.integer_or(directory, TAG_T4_OPTIONS, 0)?
+            // Bit 0 selects 2-D coding; bit 1 announces uncompressed mode, which T.4 leaves optional.
+            if (options & 2) != 0 {
+                fail .UnsupportedFormat
+            }
+            .FaxGroup3 { two_dimensional: (options & 1) != 0 }
+        }
+        4 => .FaxGroup4
+        5 => .Lzw
+        8 | 32946 => .Deflate
+        32773 => .PackBits
+        _ => fail .UnsupportedFormat
+    }
+}
+
+priv fn tiff_color(
+    source: TiffSource,
+    directory: TiffDirectory,
+    compression: TiffCompression,
+) -> TiffColor fails { Error } {
+    // Like Leptonica, assume the usual polarity of the compression when the tag is missing.
+    let default: u64 = if compression.is_fax() { 0 } else { 1 }
+    match source.integer_or(directory, TAG_PHOTOMETRIC, default)? {
+        0 => .WhiteIsZero
+        1 => .BlackIsZero
+        2 => .Rgb
+        3 => .Palette
+        _ => fail .UnsupportedFormat
+    }
+}
+
+/// Reads the meaning of the first extra sample. Unspecified extra samples are ignored.
+priv fn tiff_alpha(source: TiffSource, directory: TiffDirectory) -> TiffAlpha fails { Error } {
+    match source.integer_or(directory, TAG_EXTRA_SAMPLES, 0)? {
+        0 => .Opaque
+        1 => .Associated
+        2 => .Unassociated
+        _ => fail .DecodeFailed
+    }
+}
+
+/// The predictor only applies to LZW and Deflate, so other compressions ignore the tag.
+priv fn tiff_has_predictor(
+    source: TiffSource,
+    directory: TiffDirectory,
+    compression: TiffCompression,
+    bits: u64,
+) -> bool fails { Error } {
+    if compression != .Lzw && compression != .Deflate {
+        return false
+    }
+    match source.integer_or(directory, TAG_PREDICTOR, 1)? {
+        1 => false
+        2 if bits >= 8 => true
+        _ => fail .UnsupportedFormat
+    }
+}
+
+/// Converts a resolution field to whole dots per inch, or `0` when it is missing or unusable.
+priv fn tiff_dpi(source: TiffSource, directory: TiffDirectory, tag: u16) -> u32 fails { Error } {
+    let .Some(field) = directory.field(tag) else {
+        return 0
+    }
+    let numerator: u64 = 0
+    let denominator: u64 = 1
+    if field.kind == .Rational || field.kind == .SRational {
+        numerator = source.u32_at(field.at)?.to_u64()
+        denominator = source.u32_at(field.at + 4)?.to_u64()
+        if field.kind == .SRational && (numerator > 0x7FFF_FFFF || denominator > 0x7FFF_FFFF) {
+            return 0
+        }
+    } else {
+        numerator = source.integer(field, 0)?
+    }
+    // Unit 3 is centimeters. Leptonica reads both inches (2) and "no unit" (1) as inches.
+    if source.integer_or(directory, TAG_RESOLUTION_UNIT, 2)? == 3 {
+        numerator *= 254
+        denominator *= 100
+    }
+    if denominator == 0 {
+        return 0
+    }
+    let dpi = (numerator * 2 + denominator) / (denominator * 2)
+    if dpi > TIFF_MAX_DPI { 0 } else { dpi.to_u32() }
+}
+
+/// Reads the palette as `[r, g, b, ...]` triples, keeping the high byte of each 16-bit entry.
+/// Empty for pages without a palette.
+priv fn tiff_palette(source: TiffSource, directory: TiffDirectory, layout: TiffLayout) -> Vec<u8> fails { Error } {
+    let palette: Vec<u8> = []
+    if layout.color != .Palette {
+        return palette
+    }
+    let .Some(field) = directory.field(TAG_COLOR_MAP) else {
+        fail .DecodeFailed
+    }
+    let entries = 1u64 << layout.bits
+    for i in 0..entries {
+        for channel in 0u64..3 {
+            palette.push((source.integer(field, channel * entries + i)? >> 8).to_u8())
+        }
+    }
+    palette
+}
+
+/// Decodes all chunks of one page into upright gray and optional color pixels.
+priv fn tiff_page(source: TiffSource, directory: TiffDirectory) -> TiffPage fails { Error } {
+    let layout = tiff_layout(source, directory)?
+    let palette = tiff_palette(source, directory, layout)?
+    let x_dpi = tiff_dpi(source, directory, TAG_X_RESOLUTION)?
+    let y_dpi = tiff_dpi(source, directory, TAG_Y_RESOLUTION)?
+    let orientation = source.integer_or(directory, TAG_ORIENTATION, 1)?
+
+    let has_color = layout.color == .Rgb || is_palette_colored(palette)
+    let total = layout.width * layout.height
+    let gray = Vec.zeroed_u8(total)
+    let rgb = Vec.zeroed_u8(if has_color { total * 3 } else { 0 })
+    let codes = if layout.compression.is_fax() { FaxCodes.new() } else { FaxCodes { white: [], black: [] } }
+    let planes: Vec<Vec<u8>> = [[] for _ in 0..layout.planes]
+    let samples_per_plane = layout.samples / layout.planes
+    let row = Vec.zeroed_u8(layout.chunk_width * layout.samples)
+
+    let chunks = layout.chunks_across * layout.chunks_down
+    for chunk in 0..chunks {
+        let left = (chunk % layout.chunks_across) * layout.chunk_width
+        let top = (chunk / layout.chunks_across) * layout.chunk_height
+        let columns = std.num.min(layout.chunk_width, layout.width - left)
+        let rows = std.num.min(layout.chunk_height, layout.height - top)
+        for plane in 0..layout.planes {
+            planes[plane].clear()
+            tiff_chunk_into(source, layout, plane * chunks + chunk, rows, codes, mut planes[plane])?
+        }
+        for y in 0..rows {
+            let from = y * layout.row_bytes
+            for plane in 0..layout.planes {
+                let stored = planes[plane].view_of()[from..from + layout.row_bytes]
+                unpack_tiff_row(stored, layout, source.big_endian, columns * samples_per_plane, mut row, plane)
+            }
+            paint_tiff_row(row, layout, palette, columns, (top + y) * layout.width + left, mut gray, mut rgb)
+        }
+    }
+
+    let is_turned = orientation >= 5 && orientation <= 8
+    let width = (if is_turned { layout.height } else { layout.width }).to_u32()
+    let height = (if is_turned { layout.width } else { layout.height }).to_u32()
+    let upright = upright_tiff_pixels(move gray, layout.width, layout.height, 1, orientation)
+    let color: Option<RgbImage> = if has_color {
+        let pixels = upright_tiff_pixels(move rgb, layout.width, layout.height, 3, orientation)
+        .Some(RgbImage { width, height, pixels: move pixels })
+    } else {
+        .None
+    }
+    TiffPage {
+        width
+        height
+        bits_per_sample: layout.bits.to_u16()
+        samples_per_pixel: layout.samples.to_u16()
+        x_dpi: if is_turned { y_dpi } else { x_dpi }
+        y_dpi: if is_turned { x_dpi } else { y_dpi }
+        is_bilevel: layout.bits == 1 && layout.samples == 1 && layout.color != .Palette
+        gray: GrayImage { width, height, pixels: move upright }
+        rgb: move color
+    }
+}
+
+priv fn is_palette_colored(palette: [u8]) -> bool {
+    for i in 0..palette.len() / 3 {
+        let red = palette[i * 3]
+        if palette[i * 3 + 1] != red || palette[i * 3 + 2] != red {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends the first `rows` uncompressed rows of chunk `index` to the empty buffer `out`.
+/// Padding rows below the page in edge tiles are not needed, so callers leave them out.
+priv fn tiff_chunk_into(
+    source: TiffSource,
+    layout: TiffLayout,
+    index: u64,
+    rows: u64,
+    codes: FaxCodes,
+    mut out: Vec<u8>,
+) fails { Error } {
+    let file_len = source.bytes.len()
+    let at = source.integer(layout.offsets, index)?
+    if at > file_len {
+        fail .DecodeFailed
+    }
+    // Every decoder stops once the chunk is full, so a missing byte count can run to the end of the file.
+    let len = if layout.byte_counts is .Some(field) { source.integer(field, index)? } else { file_len - at }
+    if len > file_len - at {
+        fail .DecodeFailed
+    }
+    let stored = source.bytes[at..at + len]
+    let flipped: Vec<u8> = []
+    if layout.is_lsb_first {
+        flipped.reserve(len)
+        for b in stored {
+            flipped.push(b.reverse_bits())
+        }
+    }
+    let data: [u8] = if layout.is_lsb_first { flipped.view_of() } else { stored }
+
+    let need = layout.row_bytes * rows
+    match layout.compression {
+        .Plain => {
+            if data.len() < need {
+                fail .DecodeFailed
+            }
+            out.push_bytes(data[0..need])
+        }
+        .FaxRle | .FaxGroup3 { .. } | .FaxGroup4 => {
+            fax_into(data, layout.compression, layout.chunk_width, rows, codes, mut out)?
+        }
+        .Lzw => tiff_lzw_into(data, need, mut out)?
+        .Deflate => tiff_deflate_into(data, need, mut out)?
+        .PackBits => tiff_packbits_into(data, need, mut out)?
+    }
+    if layout.has_predictor {
+        undo_tiff_predictor(mut out, layout, source.big_endian)
+    }
+}
+
+priv fn tiff_packbits_into(data: [u8], need: u64, mut out: Vec<u8>) fails { Error } {
+    let at: u64 = 0
+    while out.len() < need {
+        if at >= data.len() {
+            fail .DecodeFailed
+        }
+        let head = data[at].to_u64()
+        at += 1
+        if head == 128 {
+            continue
+        }
+        let is_literal = head < 128
+        let run = if is_literal { head + 1 } else { 257 - head }
+        let stored = if is_literal { run } else { 1u64 }
+        if data.len() - at < stored {
+            fail .DecodeFailed
+        }
+        let count = std.num.min(run, need - out.len())
+        if is_literal {
+            out.push_bytes(data[at..at + count])
+        } else {
+            let len = out.len() + count
+            out.resize_u8(len, data[at])
+        }
+        at += stored
+    }
+}
+
+priv fn tiff_deflate_into(data: [u8], need: u64, mut out: Vec<u8>) fails { Error } {
+    let options = std.compress.deflate.Options { max_out: need, ..std.compress.deflate.Options.default() }
+    // Writers may leave padding after the last row, so stop at `need` instead of requiring the stream to end.
+    let _ = try {
+        std.compress.deflate.inflate_zlib_prefix_into(data, options, mut out)?
+    } catch {
+        _ => fail .DecodeFailed
+    }
+    if out.len() != need {
+        fail .DecodeFailed
+    }
+}
+
+/// First LZW code that names a table entry; 256 clears the table and 257 ends the data.
+priv const TIFF_LZW_FIRST: u64 = 258
+
+/// Entries available before 12-bit codes run out.
+priv const TIFF_LZW_ENTRIES: u64 = 3838
+
+/// Decodes TIFF LZW: most significant bit first, widening codes one entry early.
+priv fn tiff_lzw_into(data: [u8], need: u64, mut out: Vec<u8>) fails { Error } {
+    if data.len() >= 2 && data[0] == 0u8 && (data[1] & 1u8) == 1u8 {
+        // Pre-6.0 writers packed codes least significant bit first, starting with a clear code like this one.
+        fail .UnsupportedFormat
+    }
+    let bits = TiffBits.new(data)
+    // Each entry is the previous string plus one byte, which is a span already present in `out`.
+    let starts: Vec<u64> = Vec.with_capacity(TIFF_LZW_ENTRIES)
+    let lens: Vec<u64> = Vec.with_capacity(TIFF_LZW_ENTRIES)
+    let width: u64 = 9
+    let previous_start: u64 = 0
+    let previous_len: u64 = 0
+    while out.len() < need {
+        let code = bits.take(width)?
+        if code == 256 {
+            starts.clear()
+            lens.clear()
+            width = 9
+            previous_len = 0
+            continue
+        }
+        if code == 257 {
+            fail .DecodeFailed
+        }
+        let start = out.len()
+        let len: u64 = 1
+        if code < 256 {
+            out.push(code.to_u8())
+        } else {
+            let entry = code - TIFF_LZW_FIRST
+            let from = previous_start
+            if entry < starts.len() {
+                from = starts[entry]
+                len = lens[entry]
+            } else if entry == starts.len() && previous_len > 0 {
+                // The entry this very code is about to define: it ends with its own first byte.
+                len = previous_len + 1
+            } else {
+                fail .DecodeFailed
+            }
+            let count = std.num.min(len, need - start)
+            for i in 0..count {
+                let value = out[from + i]
+                out.push(value)
+            }
+        }
+        if previous_len > 0 && starts.len() < TIFF_LZW_ENTRIES {
+            starts.push(previous_start)
+            lens.push(previous_len + 1)
+        }
+        previous_start = start
+        previous_len = len
+        if width < 12 && TIFF_LZW_FIRST + starts.len() + 1 >= (1u64 << width) {
+            width += 1
+        }
+    }
+}
+
+/// Turns horizontal differences back into sample values, row by row.
+priv fn undo_tiff_predictor(mut data: Vec<u8>, layout: TiffLayout, big_endian: bool) {
+    let stride = (layout.samples / layout.planes) * (layout.bits / 8)
+    let rows = data.len() / layout.row_bytes
+    for y in 0..rows {
+        let start = y * layout.row_bytes
+        let end = start + layout.row_bytes
+        let at = start + stride
+        while at < end {
+            if layout.bits == 8 {
+                data[at] = data[at].wrapping_add(data[at - stride])
+                at += 1
+            } else {
+                let high: u64 = if big_endian { 0 } else { 1 }
+                let low = 1 - high
+                let difference = data[at + high].to_u32() * 256 + data[at + low].to_u32()
+                let before = data[at - stride + high].to_u32() * 256 + data[at - stride + low].to_u32()
+                let value = (difference + before) & 0xFFFFu32
+                data[at + high] = (value >> 8).to_u8()
+                data[at + low] = (value & 0xFFu32).to_u8()
+                at += 2
+            }
+        }
+    }
+}
+
+/// Expands `count` stored samples to one byte each, writing `row[plane]`, `row[plane + planes]`, and so on.
+/// Values are scaled to `0..=255`, except palette indices, which are kept.
+priv fn unpack_tiff_row(
+    stored: [u8],
+    layout: TiffLayout,
+    big_endian: bool,
+    count: u64,
+    mut row: Vec<u8>,
+    plane: u64,
+) {
+    let step = layout.planes
+    if layout.bits == 8 {
+        for i in 0..count {
+            row[plane + i * step] = stored[i]
+        }
+        return
+    }
+    if layout.bits == 16 {
+        // Match Leptonica, which rounds color samples but keeps the most significant byte of gray ones.
+        let high: u64 = if big_endian { 0 } else { 1 }
+        let is_rounded = layout.color == .Rgb
+        for i in 0..count {
+            let value = stored[i * 2 + high]
+            if is_rounded {
+                let wide = value.to_u32() * 256 + stored[i * 2 + 1 - high].to_u32()
+                value = ((wide * 255 + 32_767) / 65_535).to_u8()
+            }
+            row[plane + i * step] = value
+        }
+        return
+    }
+    let mask = ((1u64 << layout.bits) - 1).to_u8()
+    let scale = if layout.color == .Palette { 1u8 } else { 255u8 / mask }
+    for i in 0..count {
+        let bit = i * layout.bits
+        let value = (stored[bit / 8] >> (8 - layout.bits - bit % 8).to_u8()) & mask
+        row[plane + i * step] = value * scale
+    }
+}
+
+/// Converts one row of unpacked samples to gray, and to color when `rgb` is in use, at pixel offset `at`.
+priv fn paint_tiff_row(
+    row: [u8],
+    layout: TiffLayout,
+    palette: [u8],
+    columns: u64,
+    at: u64,
+    mut gray: Vec<u8>,
+    mut rgb: Vec<u8>,
+) {
+    let step = layout.samples
+    match layout.color {
+        .WhiteIsZero | .BlackIsZero => {
+            let is_inverted = layout.color == .WhiteIsZero
+            for x in 0..columns {
+                let stored = row[x * step]
+                let value = if is_inverted { 255u8 - stored } else { stored }
+                gray[at + x] = if layout.alpha == .Opaque {
+                    value
+                } else {
+                    over_white(value, row[x * step + 1], layout.alpha)
+                }
+            }
+        }
+        .Rgb => {
+            for x in 0..columns {
+                let from = x * step
+                let red = row[from]
+                let green = row[from + 1]
+                let blue = row[from + 2]
+                if layout.alpha != .Opaque {
+                    let alpha = row[from + 3]
+                    red = over_white(red, alpha, layout.alpha)
+                    green = over_white(green, alpha, layout.alpha)
+                    blue = over_white(blue, alpha, layout.alpha)
+                }
+                gray[at + x] = rgb_to_luma(red, green, blue)
+                rgb[(at + x) * 3] = red
+                rgb[(at + x) * 3 + 1] = green
+                rgb[(at + x) * 3 + 2] = blue
+            }
+        }
+        .Palette => {
+            let has_color = !rgb.is_empty()
+            for x in 0..columns {
+                let entry = row[x].to_u64() * 3
+                let red = palette[entry]
+                let green = palette[entry + 1]
+                let blue = palette[entry + 2]
+                gray[at + x] = rgb_to_luma(red, green, blue)
+                if has_color {
+                    rgb[(at + x) * 3] = red
+                    rgb[(at + x) * 3 + 1] = green
+                    rgb[(at + x) * 3 + 2] = blue
+                }
+            }
+        }
+    }
+}
+
+/// Composites one sample over a white page, as `GrayImage.decode` does for other formats.
+priv fn over_white(value: u8, alpha: u8, kind: TiffAlpha) -> u8 {
+    let v = value.to_u32()
+    let a = alpha.to_u32()
+    match kind {
+        .Opaque => value
+        .Associated => std.num.min(v + (255 - a), 255u32).to_u8()
+        .Unassociated => ((v * a + 255 * (255 - a) + 127) / 255).to_u8()
+    }
+}
+
+/// Undoes a TIFF Orientation value. Like Leptonica, treats values outside `2..=8` as already upright.
+priv fn upright_tiff_pixels(
+    move pixels: Vec<u8>,
+    width: u64,
+    height: u64,
+    channels: u64,
+    orientation: u64,
+) -> Vec<u8> {
+    if orientation < 2 || orientation > 8 {
+        return pixels
+    }
+    let is_turned = orientation >= 5
+    let out_width = if is_turned { height } else { width }
+    let out_height = if is_turned { width } else { height }
+    let is_x_mirrored = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8
+    let is_y_mirrored = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7
+    let out: Vec<u8> = Vec.with_capacity(pixels.len())
+    for y in 0..out_height {
+        for x in 0..out_width {
+            let along = if is_turned { y } else { x }
+            let down = if is_turned { x } else { y }
+            let from_x = if is_x_mirrored { width - 1 - along } else { along }
+            let from_y = if is_y_mirrored { height - 1 - down } else { down }
+            let from = (from_y * width + from_x) * channels
+            for channel in 0..channels {
+                out.push(pixels[from + channel])
+            }
+        }
+    }
+    out
+}
+
+/// Bit cursor, most significant bit first. `at` never passes the last bit of `data`.
+@derive(Copy)
+priv struct TiffBits {
+    data: [u8]
+    at: u64
+}
+
+priv fn TiffBits.new(data: [u8]) -> TiffBits {
+    TiffBits { data, at: 0 }
+}
+
+/// Returns the next `count` bits (at most 24) without consuming them, padding with zeros past the end.
+@inline
+priv fn TiffBits.peek(bits: TiffBits, count: u64) -> u64 {
+    let first = bits.at / 8
+    let left = bits.data.len() - first
+    let window: u64 = 0
+    if left >= 4 {
+        window = std.bytes.load_u32_be(bits.data, first).to_u64()
+    } else {
+        for i in 0..left {
+            window |= bits.data[first + i].to_u64() << (24 - i * 8)
+        }
+    }
+    (window >> (32 - bits.at % 8 - count)) & ((1u64 << count) - 1)
+}
+
+@inline
+priv fn TiffBits.skip(mut bits: TiffBits, count: u64) fails { Error } {
+    if count > bits.data.len() * 8 - bits.at {
+        fail .DecodeFailed
+    }
+    bits.at += count
+}
+
+@inline
+priv fn TiffBits.take(mut bits: TiffBits, count: u64) -> u64 fails { Error } {
+    let value = bits.peek(count)
+    bits.skip(count)?
+    value
+}
+
+/// Moves to the next byte boundary.
+priv fn TiffBits.align(mut bits: TiffBits) {
+    bits.at = (bits.at + 7) / 8 * 8
+}
+
+/// T.4 white run codes with a leading 1 marking where each code starts. Index `i` below 64 is run `i`;
+/// from 64 on it is the make-up run `(i - 63) * 64`, ending with the extended codes shared by both colors.
+priv const FAX_WHITE_CODES: [u16; 104] = [
+    0b100110101, 0b1000111, 0b10111, 0b11000, 0b11011, 0b11100, 0b11110, 0b11111,
+    0b110011, 0b110100, 0b100111, 0b101000, 0b1001000, 0b1000011, 0b1110100, 0b1110101,
+    0b1101010, 0b1101011, 0b10100111, 0b10001100, 0b10001000, 0b10010111, 0b10000011, 0b10000100,
+    0b10101000, 0b10101011, 0b10010011, 0b10100100, 0b10011000, 0b100000010, 0b100000011, 0b100011010,
+    0b100011011, 0b100010010, 0b100010011, 0b100010100, 0b100010101, 0b100010110, 0b100010111, 0b100101000,
+    0b100101001, 0b100101010, 0b100101011, 0b100101100, 0b100101101, 0b100000100, 0b100000101, 0b100001010,
+    0b100001011, 0b101010010, 0b101010011, 0b101010100, 0b101010101, 0b100100100, 0b100100101, 0b101011000,
+    0b101011001, 0b101011010, 0b101011011, 0b101001010, 0b101001011, 0b100110010, 0b100110011, 0b100110100,
+    0b111011, 0b110010, 0b1010111, 0b10110111, 0b100110110, 0b100110111, 0b101100100, 0b101100101,
+    0b101101000, 0b101100111, 0b1011001100, 0b1011001101, 0b1011010010, 0b1011010011, 0b1011010100, 0b1011010101,
+    0b1011010110, 0b1011010111, 0b1011011000, 0b1011011001, 0b1011011010, 0b1011011011, 0b1010011000, 0b1010011001,
+    0b1010011010, 0b1011000, 0b1010011011, 0b100000001000, 0b100000001100, 0b100000001101, 0b1000000010010, 0b1000000010011,
+    0b1000000010100, 0b1000000010101, 0b1000000010110, 0b1000000010111, 0b1000000011100, 0b1000000011101, 0b1000000011110, 0b1000000011111,
+]
+
+/// T.4 black run codes, laid out like `FAX_WHITE_CODES`.
+priv const FAX_BLACK_CODES: [u16; 104] = [
+    0b10000110111, 0b1010, 0b111, 0b110, 0b1011, 0b10011, 0b10010, 0b100011,
+    0b1000101, 0b1000100, 0b10000100, 0b10000101, 0b10000111, 0b100000100, 0b100000111, 0b1000011000,
+    0b10000010111, 0b10000011000, 0b10000001000, 0b100001100111, 0b100001101000, 0b100001101100, 0b100000110111, 0b100000101000,
+    0b100000010111, 0b100000011000, 0b1000011001010, 0b1000011001011, 0b1000011001100, 0b1000011001101, 0b1000001101000, 0b1000001101001,
+    0b1000001101010, 0b1000001101011, 0b1000011010010, 0b1000011010011, 0b1000011010100, 0b1000011010101, 0b1000011010110, 0b1000011010111,
+    0b1000001101100, 0b1000001101101, 0b1000011011010, 0b1000011011011, 0b1000001010100, 0b1000001010101, 0b1000001010110, 0b1000001010111,
+    0b1000001100100, 0b1000001100101, 0b1000001010010, 0b1000001010011, 0b1000000100100, 0b1000000110111, 0b1000000111000, 0b1000000100111,
+    0b1000000101000, 0b1000001011000, 0b1000001011001, 0b1000000101011, 0b1000000101100, 0b1000001011010, 0b1000001100110, 0b1000001100111,
+    0b10000001111, 0b1000011001000, 0b1000011001001, 0b1000001011011, 0b1000000110011, 0b1000000110100, 0b1000000110101, 0b10000001101100,
+    0b10000001101101, 0b10000001001010, 0b10000001001011, 0b10000001001100, 0b10000001001101, 0b10000001110010, 0b10000001110011, 0b10000001110100,
+    0b10000001110101, 0b10000001110110, 0b10000001110111, 0b10000001010010, 0b10000001010011, 0b10000001010100, 0b10000001010101, 0b10000001011010,
+    0b10000001011011, 0b10000001100100, 0b10000001100101, 0b100000001000, 0b100000001100, 0b100000001101, 0b1000000010010, 0b1000000010011,
+    0b1000000010100, 0b1000000010101, 0b1000000010110, 0b1000000010111, 0b1000000011100, 0b1000000011101, 0b1000000011110, 0b1000000011111,
+]
+
+/// Bits examined per run-length lookup: the longest T.4 code.
+priv const FAX_LOOKUP_BITS: u64 = 13
+
+/// Run-length lookup tables indexed by the next `FAX_LOOKUP_BITS` bits.
+/// Entries are `run << 4 | code length`, or `0` for invalid codes.
+priv struct FaxCodes {
+    white: Vec<u16>
+    black: Vec<u16>
+}
+
+priv fn FaxCodes.new() -> FaxCodes {
+    FaxCodes { white: fax_lookup(FAX_WHITE_CODES), black: fax_lookup(FAX_BLACK_CODES) }
+}
+
+priv fn fax_lookup(codes: [u16]) -> Vec<u16> {
+    let table: Vec<u16> = Vec.filled(1u64 << FAX_LOOKUP_BITS, 0u16)
+    for i in 0..codes.len() {
+        let marked = codes[i].to_u64()
+        let len = 15 - codes[i].leading_zeros().to_u64()
+        let run = if i < 64 { i } else { (i - 63) * 64 }
+        let spare = FAX_LOOKUP_BITS - len
+        let first = (marked - (1u64 << len)) << spare
+        for j in first..first + (1u64 << spare) {
+            table[j] = (run * 16 + len).to_u16()
+        }
+    }
+    table
+}
+
+/// Decodes `rows` fax rows of `width` pixels into packed rows with black pixels as 1 bits.
+priv fn fax_into(
+    data: [u8],
+    compression: TiffCompression,
+    width: u64,
+    rows: u64,
+    codes: FaxCodes,
+    mut out: Vec<u8>,
+) fails { Error } {
+    let bits = TiffBits.new(data)
+    // Rows are lists of the columns where the color changes, starting from white.
+    let reference: Vec<u64> = []
+    let row: Vec<u64> = []
+    for _ in 0..rows {
+        match compression {
+            .FaxRle => {
+                bits.align()
+                fax_row_1d(mut bits, codes, width, mut row)?
+            }
+            .FaxGroup3 { two_dimensional } => {
+                let has_marker = skip_fax_eol(mut bits)?
+                if !two_dimensional {
+                    fax_row_1d(mut bits, codes, width, mut row)?
+                } else if !has_marker {
+                    // The coding of a 2-D row is only known from the bit after its end-of-line code.
+                    fail .DecodeFailed
+                } else if bits.take(1)? == 1 {
+                    fax_row_1d(mut bits, codes, width, mut row)?
+                } else {
+                    fax_row_2d(mut bits, codes, width, reference, mut row)?
+                }
+            }
+            _ => fax_row_2d(mut bits, codes, width, reference, mut row)?
+        }
+        paint_fax_row(row, width, mut out)
+        std.mem.swap(mut reference, mut row)
+    }
+}
+
+/// Skips an end-of-line code (at least 11 zeros, then a one) and reports whether there was one.
+/// No run code starts with 11 zeros, so rows without the marker are unambiguous.
+priv fn skip_fax_eol(mut bits: TiffBits) -> bool fails { Error } {
+    if bits.peek(11) != 0 {
+        return false
+    }
+    bits.skip(11)?
+    while bits.take(1)? == 0 {}
+    true
+}
+
+/// Reads one run length: any number of make-up codes, then a terminating code below 64.
+priv fn fax_run(mut bits: TiffBits, table: [u16]) -> u64 fails { Error } {
+    let total: u64 = 0
+    while total <= TIFF_MAX_DIMENSION {
+        let entry = table[bits.peek(FAX_LOOKUP_BITS)].to_u64()
+        if entry == 0 {
+            fail .DecodeFailed
+        }
+        bits.skip(entry % 16)?
+        let run = entry / 16
+        total += run
+        if run < 64 {
+            return total
+        }
+    }
+    fail .DecodeFailed
+}
+
+/// Records a color change at column `at`. Two changes at the same column cancel out,
+/// so the list stays strictly increasing and even positions always turn black.
+@inline
+priv fn push_fax_edge(mut row: Vec<u64>, at: u64, width: u64) {
+    let len = row.len()
+    if at >= width {
+        return
+    }
+    if len > 0 && row[len - 1] == at {
+        row.truncate(len - 1)
+    } else {
+        row.push(at)
+    }
+}
+
+/// Decodes a one-dimensional (modified Huffman) row: alternating white and black runs.
+priv fn fax_row_1d(mut bits: TiffBits, codes: FaxCodes, width: u64, mut row: Vec<u64>) fails { Error } {
+    row.clear()
+    let at: u64 = 0
+    let is_black = false
+    while at < width {
+        at += fax_run(mut bits, if is_black { codes.black.view_of() } else { codes.white.view_of() })?
+        if at > width {
+            fail .DecodeFailed
+        }
+        push_fax_edge(mut row, at, width)
+        is_black = !is_black
+    }
+}
+
+@derive(Copy)
+priv enum FaxMode {
+    Pass
+    Horizontal
+    /// The next color change is this many columns right of the reference change.
+    Vertical { offset: i64 }
+}
+
+priv fn fax_mode(mut bits: TiffBits) -> FaxMode fails { Error } {
+    let head = bits.peek(7)
+    let (mode, len) = if head >= 0b1000000 {
+        (FaxMode.Vertical { offset: 0 }, 1u64)
+    } else if head >= 0b0110000 {
+        (FaxMode.Vertical { offset: 1 }, 3u64)
+    } else if head >= 0b0100000 {
+        (FaxMode.Vertical { offset: -1 }, 3u64)
+    } else if head >= 0b0010000 {
+        (FaxMode.Horizontal, 3u64)
+    } else if head >= 0b0001000 {
+        (FaxMode.Pass, 4u64)
+    } else if head >= 0b0000110 {
+        (FaxMode.Vertical { offset: 2 }, 6u64)
+    } else if head >= 0b0000100 {
+        (FaxMode.Vertical { offset: -2 }, 6u64)
+    } else if head == 0b0000011 {
+        (FaxMode.Vertical { offset: 3 }, 7u64)
+    } else if head == 0b0000010 {
+        (FaxMode.Vertical { offset: -3 }, 7u64)
+    } else if head == 0b0000001 {
+        // Extension codes switch to uncompressed mode, which T.6 leaves optional.
+        fail .UnsupportedFormat
+    } else {
+        // An end-of-block code or garbage before all rows were decoded.
+        fail .DecodeFailed
+    }
+    bits.skip(len)?
+    mode
+}
+
+/// Decodes a two-dimensional (T.4 2-D or T.6) row against the previous row's color changes.
+priv fn fax_row_2d(
+    mut bits: TiffBits,
+    codes: FaxCodes,
+    width: u64,
+    reference: [u64],
+    mut row: Vec<u64>,
+) fails { Error } {
+    row.clear()
+    let at: u64 = 0
+    // First column where the next change may lie: 0 at the start of the row, then right of `at`.
+    let floor: u64 = 0
+    let is_black = false
+    let i: u64 = 0
+    while at < width {
+        // `i` becomes the first reference change at or after `floor` that turns away from the current color.
+        // A vertical code moves back by at most 3 columns, so stepping back once is enough.
+        if i > 0 {
+            i -= 1
+        }
+        if (i % 2 == 1) != is_black {
+            i += 1
+        }
+        while i < reference.len() && reference[i] < floor {
+            i += 2
+        }
+        let below = if i < reference.len() { reference[i] } else { width }
+        match fax_mode(mut bits)? {
+            .Pass => {
+                at = if i + 1 < reference.len() { reference[i + 1] } else { width }
+            }
+            .Horizontal => {
+                let near = if is_black { codes.black.view_of() } else { codes.white.view_of() }
+                let far = if is_black { codes.white.view_of() } else { codes.black.view_of() }
+                let middle = at + fax_run(mut bits, near)?
+                at = middle + fax_run(mut bits, far)?
+                if at > width {
+                    fail .DecodeFailed
+                }
+                push_fax_edge(mut row, middle, width)
+                push_fax_edge(mut row, at, width)
+            }
+            .Vertical { offset } => {
+                let change = below.to_i64() + offset
+                if change < floor.to_i64() || change > width.to_i64() {
+                    fail .DecodeFailed
+                }
+                at = change.to_u64()
+                push_fax_edge(mut row, at, width)
+                is_black = !is_black
+            }
+        }
+        floor = at + 1
+    }
+}
+
+/// Appends one packed row, setting the bits between each white-to-black change and the next change back.
+priv fn paint_fax_row(row: [u64], width: u64, mut out: Vec<u8>) {
+    let base = out.len()
+    out.resize_u8(base + (width + 7) / 8, 0u8)
+    let i: u64 = 0
+    while i < row.len() {
+        let from = row[i]
+        let to = if i + 1 < row.len() { row[i + 1] } else { width }
+        let first = base + from / 8
+        let last = base + to / 8
+        let head = 0xFFu8 >> (from % 8).to_u8()
+        // Bits of the final byte that lie before `to`; none when `to` is on a byte boundary.
+        let tail = 0xFFu8 ^ (0xFFu8 >> (to % 8).to_u8())
+        if first == last {
+            out[first] = out[first] | (head & tail)
+        } else {
+            out[first] = out[first] | head
+            for at in first + 1..last {
+                out[at] = 0xFFu8
+            }
+            if tail != 0u8 {
+                out[last] = out[last] | tail
+            }
+        }
+        i += 2
+    }
+}

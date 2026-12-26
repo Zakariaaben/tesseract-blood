@@ -1,0 +1,850 @@
+namespace tess.img
+
+// Compressed fixtures below were encoded by libtiff 4.7.2 (`tiffcp`) from images defined by
+// `is_pattern_black`, `is_wide_black`, and `ramp_gray`, so they check this decoder against an
+// independent encoder.
+
+/// One directory entry of a hand-built TIFF. Rationals store numerator and denominator as two values.
+priv struct TiffFixtureField {
+    tag: u16
+    kind: u16
+    values: Vec<u32>
+}
+
+priv fn tiff_short(tag: u16, value: u32) -> TiffFixtureField {
+    TiffFixtureField { tag, kind: 3, values: [value] }
+}
+
+priv fn tiff_shorts(tag: u16, move values: Vec<u32>) -> TiffFixtureField {
+    TiffFixtureField { tag, kind: 3, values }
+}
+
+priv fn tiff_long(tag: u16, value: u32) -> TiffFixtureField {
+    TiffFixtureField { tag, kind: 4, values: [value] }
+}
+
+priv fn tiff_ratio(tag: u16, numerator: u32, denominator: u32) -> TiffFixtureField {
+    TiffFixtureField { tag, kind: 5, values: [numerator, denominator] }
+}
+
+/// One page of a hand-built TIFF: its fields and its strips or tiles in file order.
+priv struct TiffFixturePage {
+    fields: Vec<TiffFixtureField>
+    chunks: Vec<Vec<u8>>
+}
+
+/// A single-strip page. `bits` lists the depth of every sample.
+priv fn tiff_strip_page(
+    width: u32,
+    height: u32,
+    move bits: Vec<u32>,
+    compression: u32,
+    photometric: u32,
+    move strip: Vec<u8>,
+) -> TiffFixturePage {
+    let samples = bits.len().to_u32()
+    TiffFixturePage {
+        fields: [
+            tiff_long(256, width),
+            tiff_long(257, height),
+            tiff_shorts(258, move bits),
+            tiff_short(259, compression),
+            tiff_short(262, photometric),
+            tiff_short(277, samples),
+            tiff_long(278, height),
+        ]
+        chunks: [move strip]
+    }
+}
+
+/// Sets a field, replacing one with the same tag.
+priv fn TiffFixturePage.with(move page: TiffFixturePage, move field: TiffFixtureField) -> TiffFixturePage {
+    page.fields.retain { old => old.tag != field.tag }
+    page.fields.push(move field)
+    page
+}
+
+priv fn push_tiff_u16(mut out: Vec<u8>, value: u32, big_endian: bool) {
+    if big_endian { out.push_u16_be(value.to_u16()) } else { out.push_u16_le(value.to_u16()) }
+}
+
+priv fn push_tiff_u32(mut out: Vec<u8>, value: u32, big_endian: bool) {
+    if big_endian { out.push_u32_be(value) } else { out.push_u32_le(value) }
+}
+
+/// Serializes pages into one TIFF file, adding the offset and byte-count fields of their chunks.
+priv fn tiff_file(big_endian: bool, move pages: Vec<TiffFixturePage>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(if big_endian { "MM" } else { "II" })
+    push_tiff_u16(mut out, 42, big_endian)
+    let link_at = out.len()
+    push_tiff_u32(mut out, 0, big_endian)
+    for page in move pages {
+        let TiffFixturePage { fields, chunks } = move page
+        let is_tiled = fields.any { field => field.tag == 322 }
+        let offsets: Vec<u32> = []
+        let counts: Vec<u32> = []
+        for chunk in chunks {
+            offsets.push(out.len().to_u32())
+            counts.push(chunk.len().to_u32())
+            out.push_bytes(chunk)
+        }
+        fields.push(TiffFixtureField { tag: if is_tiled { 324 } else { 273 }, kind: 4, values: move offsets })
+        fields.push(TiffFixtureField { tag: if is_tiled { 325 } else { 279 }, kind: 4, values: move counts })
+        fields.sort_by { a, b => a.tag.cmp(b.tag) }
+
+        // Values that do not fit in their entry go first, so the directory can point back at them.
+        let values_at: Vec<u32> = []
+        for field in fields {
+            values_at.push(out.len().to_u32())
+            if tiff_fixture_len(field) > 4 {
+                push_tiff_values(mut out, field, big_endian)
+            }
+        }
+        let directory_at = out.len().to_u32()
+        put_tiff_u32(mut out, link_at, directory_at, big_endian)
+        push_tiff_u16(mut out, fields.len().to_u32(), big_endian)
+        for i in 0..fields.len() {
+            let field = fields[i]
+            push_tiff_u16(mut out, field.tag.to_u32(), big_endian)
+            push_tiff_u16(mut out, field.kind.to_u32(), big_endian)
+            let count = if field.kind == 5 { field.values.len() / 2 } else { field.values.len() }
+            push_tiff_u32(mut out, count.to_u32(), big_endian)
+            if tiff_fixture_len(field) > 4 {
+                push_tiff_u32(mut out, values_at[i], big_endian)
+            } else {
+                let end = out.len() + 4
+                push_tiff_values(mut out, field, big_endian)
+                out.resize_u8(end, 0u8)
+            }
+        }
+        link_at = out.len()
+        push_tiff_u32(mut out, 0, big_endian)
+    }
+    out
+}
+
+priv fn put_tiff_u32(mut out: Vec<u8>, at: u64, value: u32, big_endian: bool) {
+    if big_endian { out.put_u32_be(at, value) } else { out.put_u32_le(at, value) }
+}
+
+priv fn tiff_fixture_len(field: TiffFixtureField) -> u64 {
+    field.values.len() * (if field.kind == 3 { 2u64 } else { 4u64 })
+}
+
+priv fn push_tiff_values(mut out: Vec<u8>, field: TiffFixtureField, big_endian: bool) {
+    for value in field.values {
+        if field.kind == 3 {
+            push_tiff_u16(mut out, value, big_endian)
+        } else {
+            push_tiff_u32(mut out, value, big_endian)
+        }
+    }
+}
+
+priv fn tiff_hex(lines: [str]) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    for line in lines {
+        let _ = out.push_hex_decoded(line)?
+    }
+    out
+}
+
+/// Black pixels of the 75x24 fax fixture. Its Group 4 form uses every T.6 mode:
+/// pass, horizontal, and all seven vertical offsets.
+priv fn is_pattern_black(x: u64, y: u64) -> bool {
+    ((x + (y * y) % 23) / 9) % 3 == 0 || (y % 7 == 3 && x % 11 < 2)
+}
+
+/// Black pixels of the 2700x3 fax fixture, whose runs need the extended make-up codes in both colors.
+priv fn is_wide_black(x: u64, y: u64) -> bool {
+    match y {
+        0 => x >= 2600
+        1 => x >= 70 && x < 2690
+        _ => x % 2650 < 3
+    }
+}
+
+/// Pixels of the 28x14 LZW fixture, which mixes hard-to-compress and flat 8x8 blocks.
+priv fn ramp_gray(x: u64, y: u64) -> u8 {
+    if (x / 8 + y / 8) % 2 == 1 { ((x * x * 7 + y * y * 13 + x * y) % 256).to_u8() } else { ((y * 8 + 100) % 256).to_u8() }
+}
+
+/// Checks every pixel of a black-and-white image against the function that defines it.
+priv fn expect_bilevel(label: str, gray: GrayImage, width: u32, height: u32, is_black: (u64, u64) -> bool)
+    needs { std.test.Asserts } {
+    std.test.assert_eq("$label width", gray.width, width)
+    std.test.assert_eq("$label height", gray.height, height)
+    for y in 0..height {
+        for x in 0..width {
+            let want = if is_black(x.to_u64(), y.to_u64()) { 0u8 } else { 255u8 }
+            if gray.pixel(x, y) != want {
+                std.test.assert_eq("$label pixel $x,$y", gray.pixel(x, y), want)
+            }
+        }
+    }
+}
+
+/// Decodes a one-page file and checks its gray pixels.
+priv fn expect_gray(label: str, file: [u8], want: [u8])
+    needs { std.test.Asserts } fails { Error } {
+    let gray = decode_tiff_gray(file)?
+    std.test.assert_eq("$label length", gray.pixels.len(), want.len())
+    for i in 0..want.len() {
+        if gray.pixels[i] != want[i] {
+            std.test.assert_eq("$label pixel $i", gray.pixels[i], want[i])
+        }
+    }
+}
+
+/// Encodes bytes as TIFF LZW without ever using a table entry. The decoder still grows its table,
+/// so long inputs step through every code width and reset the full table.
+priv fn lzw_literals(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pending: u64 = 0
+    let held: u64 = 0
+    // Codes since the last clear; each one after the first adds a table entry on the decoder side.
+    let since_clear: u64 = 0
+    push_lzw_code(mut out, mut pending, mut held, 256, 9)
+    for b in data {
+        if since_clear == 3837 {
+            push_lzw_code(mut out, mut pending, mut held, 256, 12)
+            since_clear = 0
+        }
+        push_lzw_code(mut out, mut pending, mut held, b.to_u64(), lzw_width(since_clear))
+        since_clear += 1
+    }
+    push_lzw_code(mut out, mut pending, mut held, 257, lzw_width(since_clear))
+    if held > 0 {
+        out.push((pending << (8 - held)).to_u8())
+    }
+    out
+}
+
+/// Code width after `since_clear` codes. TIFF switches widths one code early, at 511, 1023, and 2047.
+priv fn lzw_width(since_clear: u64) -> u64 {
+    let entries = if since_clear > 0 { since_clear - 1 } else { 0 }
+    let next = 258 + entries
+    if next < 511 { 9 } else if next < 1023 { 10 } else if next < 2047 { 11 } else { 12 }
+}
+
+priv fn push_lzw_code(mut out: Vec<u8>, mut pending: u64, mut held: u64, code: u64, width: u64) {
+    pending = (pending << width) | code
+    held += width
+    while held >= 8 {
+        held -= 8
+        out.push((pending >> held).to_u8())
+        pending &= (1u64 << held) - 1
+    }
+}
+
+test "tiff header detection" {
+    assert is_tiff(b"II\x2a\x00")
+    assert is_tiff(b"MM\x00\x2a\x00\x00\x00\x08")
+    assert !is_tiff(b"II\x00\x2a")
+    assert !is_tiff(b"MM\x2a\x00")
+    // BigTIFF is a different format.
+    assert !is_tiff(b"II\x2b\x00")
+    assert !is_tiff(b"II\x2a")
+    assert !is_tiff(b"")
+}
+
+test "tiff gray encode and decode round-trip keeps pixels and dpi" {
+    // Odd and even pixel counts take different padding before the directory.
+    for width in 1u32..=6 {
+        let pixels: Vec<u8> = [((i * 37 + 11) % 256).to_u8() for i in 0..width.to_u64() * 5]
+        let img = GrayImage.from_raw(width, 5, move pixels)?
+        let file = encode_tiff_gray(img, 300, 204)?
+        assert is_tiff(file)
+        assert count_tiff_pages(file)? == 1
+        let page = decode_tiff_page(file, 0)?
+        assert page.width == width && page.height == 5
+        assert page.bits_per_sample == 8 && page.samples_per_pixel == 1
+        assert page.x_dpi == 300 && page.y_dpi == 204
+        assert !page.is_bilevel
+        assert page.rgb is .None
+        assert page.gray.width == width && page.gray.height == 5
+        assert page.gray.pixels == img.pixels
+        assert decode_tiff_gray(file)?.pixels == img.pixels
+    }
+    // An unknown resolution stays unknown.
+    let unknown = decode_tiff_page(encode_tiff_gray(GrayImage.filled(2, 2, 9u8)?, 0, 0)?, 0)?
+    assert unknown.x_dpi == 0 && unknown.y_dpi == 0
+}
+
+test "tiff encoder rejects images it could not read back" {
+    let empty = GrayImage { width: 0, height: 3, pixels: [] }
+    assert (try encode_tiff_gray(empty, 300, 300)) is .Err(.InvalidDimensions { .. })
+    let wide = GrayImage { width: 65_536, height: 1, pixels: Vec.zeroed_u8(65_536) }
+    assert (try encode_tiff_gray(wide, 300, 300)) is .Err(.InvalidDimensions { .. })
+    let huge = GrayImage { width: 65_535, height: 65_535, pixels: [] }
+    assert (try encode_tiff_gray(huge, 300, 300)) is .Err(.PixelLimitExceeded { .. })
+    let short = GrayImage { width: 2, height: 2, pixels: [1u8, 2, 3] }
+    assert (try encode_tiff_gray(short, 300, 300)) is .Err(.BufferSizeMismatch { expected: 4, actual: 3 })
+}
+
+test "tiff big-endian and little-endian files decode alike" {
+    for big_endian in [false, true] {
+        let gray = tiff_strip_page(3, 2, [8], 1, 1, [0u8, 50, 100, 150, 200, 255])
+            .with(tiff_ratio(282, 600, 2))
+            .with(tiff_ratio(283, 150, 1))
+        let page = decode_tiff_page(tiff_file(big_endian, [move gray]), 0)?
+        assert page.x_dpi == 300 && page.y_dpi == 150
+        assert page.gray.pixels == [0u8, 50, 100, 150, 200, 255]
+    }
+    // 16-bit samples follow the byte order of the file; gray keeps the high byte.
+    let high_first = tiff_strip_page(3, 1, [16], 1, 1, [0x12u8, 0xFF, 0x00, 0xFF, 0xFF, 0x00])
+    expect_gray("16-bit big-endian", tiff_file(true, [move high_first]), [0x12u8, 0x00, 0xFF])?
+    let low_first = tiff_strip_page(3, 1, [16], 1, 1, [0xFFu8, 0x12, 0xFF, 0x00, 0x00, 0xFF])
+    expect_gray("16-bit little-endian", tiff_file(false, [move low_first]), [0x12u8, 0x00, 0xFF])?
+}
+
+test "tiff bilevel polarity and fill order" {
+    // 10 pixels per row, so each row ends with 6 padding bits that must be ignored.
+    let rows: Vec<u8> = [0b1010_0000u8, 0b0111_1111, 0b0000_1111, 0b1000_0000]
+    let ones_white = [255u8, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 0]
+    let ones_black: Vec<u8> = [255u8 - v for v in ones_white]
+
+    let black_is_zero = decode_tiff_page(tiff_file(false, [tiff_strip_page(10, 2, [1], 1, 1, rows.clone())]), 0)?
+    assert black_is_zero.is_bilevel
+    assert black_is_zero.bits_per_sample == 1
+    assert black_is_zero.gray.pixels == ones_white
+
+    let white_is_zero = decode_tiff_page(tiff_file(true, [tiff_strip_page(10, 2, [1], 1, 0, rows.clone())]), 0)?
+    assert white_is_zero.is_bilevel
+    assert white_is_zero.gray.pixels == ones_black
+
+    let reversed: Vec<u8> = [0b0000_0101u8, 0b1111_1110, 0b1111_0000, 0b0000_0001]
+    let lsb_first = tiff_strip_page(10, 2, [1], 1, 1, move reversed).with(tiff_short(266, 2))
+    expect_gray("lsb-first", tiff_file(false, [move lsb_first]), ones_white)?
+}
+
+test "tiff 2-bit, 4-bit, and inverted gray depths scale to 8 bits" {
+    let two = tiff_strip_page(5, 1, [2], 1, 1, [0b00_01_10_11u8, 0b10_00_00_00])
+    expect_gray("2-bit", tiff_file(false, [move two]), [0u8, 85, 170, 255, 170])?
+    let four = tiff_strip_page(3, 1, [4], 1, 1, [0x0Fu8, 0x30])
+    expect_gray("4-bit", tiff_file(false, [move four]), [0u8, 255, 51])?
+    let inverted = tiff_strip_page(3, 1, [8], 1, 0, [0u8, 100, 255])
+    expect_gray("8-bit white-is-zero", tiff_file(false, [move inverted]), [255u8, 155, 0])?
+}
+
+test "tiff packbits decodes the TIFF 6.0 specification example" {
+    // 0x80 is a no-op, 0xFE and 0xFD repeat, and 0x02 and 0x03 copy.
+    let packed = tiff_hex(["feaa0280002afdaa0380002a22f7aa"])?
+    let plain = tiff_hex(["aaaaaa80002aaaaaaaaa80002a22aaaaaaaaaaaaaaaaaaaa"])?
+    expect_gray("spec", tiff_file(false, [tiff_strip_page(24, 1, [8], 32773, 1, packed.clone())]), plain)?
+    let with_noop: Vec<u8> = [0x80u8]
+    with_noop.push_bytes(packed)
+    expect_gray("no-op", tiff_file(false, [tiff_strip_page(24, 1, [8], 32773, 1, move with_noop)]), plain)?
+    // One pixel more than the data provides.
+    let short = tiff_file(false, [tiff_strip_page(25, 1, [8], 32773, 1, move packed)])
+    assert (try decode_tiff_gray(short)) is .Err(.DecodeFailed)
+}
+
+test "tiff lzw decodes libtiff output across the first early code-width change" {
+    let strip = tiff_hex([
+        "801920503813006ebc27bc13e5c13c1208c00b9f1de6c8a45628d526b4cce095c9dc87168b3947aa30b9d24d2793010fa044",
+        "c8f1daac3cca250243eb90b27c9c4e6704d6393dca891dbed933a9d1f5ae3f5aa12954ba52c056b425bc1466419d3298f025",
+        "ad0568cae576b82d548cd967112b9d6f5eaf1f5b2435da52dd6fb731082cc3283182842adc2e02440bb0ca9cc06070075799",
+        "fc32c13b8ec1b82c139486af149009e6c4bb402e6c67a93359bcd3015eac5bb41ee2c37e703a2d259dd62f927acd59afd86b",
+        "d5a9d4da9d82e90f98f621412910e2ac7a93162b4e27178aa5522c598f5161c78c251b95d0ac10598d92bcec767b0d563b1d",
+        "aaf10d94d33da2818d08b3780ed28fb627b7dded0800c08131816d28dbf7a5552cb7d8e50a6f88e6640501c04328b22d8d64",
+        "496a7786f02202",
+    ])?
+    let gray = decode_tiff_gray(tiff_file(false, [tiff_strip_page(28, 14, [8], 5, 1, move strip)]))?
+    for y in 0u32..14 {
+        for x in 0u32..28 {
+            assert gray.pixel(x, y) == ramp_gray(x.to_u64(), y.to_u64())
+        }
+    }
+}
+
+test "tiff lzw covers every code width, table reset, and self-referencing codes" {
+    let data: Vec<u8> = [((i * i / 7 + i) % 251).to_u8() for i in 0u64..9000]
+    let file = tiff_file(true, [tiff_strip_page(100, 90, [8], 5, 1, lzw_literals(data))])
+    expect_gray("9- to 12-bit codes", file, data)?
+
+    // Clear, 'A', then 258 ("AA", defined by the code itself), then 259 ("AAA", likewise), then end.
+    let out: Vec<u8> = []
+    let pending: u64 = 0
+    let held: u64 = 0
+    for code in [256u64, 65, 258, 259, 257] {
+        push_lzw_code(mut out, mut pending, mut held, code, 9)
+    }
+    out.push((pending << (8 - held)).to_u8())
+    let run = tiff_file(false, [tiff_strip_page(6, 1, [8], 5, 1, out.clone())])
+    expect_gray("run", run, [65u8, 65, 65, 65, 65, 65])?
+    // The end code arrives before the seventh pixel.
+    let early = tiff_file(false, [tiff_strip_page(7, 1, [8], 5, 1, move out)])
+    assert (try decode_tiff_gray(early)) is .Err(.DecodeFailed)
+    // A code far beyond the table: clear, then 300.
+    let wild = tiff_file(false, [tiff_strip_page(6, 1, [8], 5, 1, [0x80u8, 0x25, 0x80, 0x00])])
+    assert (try decode_tiff_gray(wild)) is .Err(.DecodeFailed)
+    // Pre-6.0 LZW packs codes in the opposite bit order.
+    let old = tiff_file(false, [tiff_strip_page(6, 1, [8], 5, 1, [0x00u8, 0x01, 0x04, 0x00])])
+    assert (try decode_tiff_gray(old)) is .Err(.UnsupportedFormat)
+}
+
+test "tiff horizontal predictor with lzw and deflate" {
+    // Differences wrap around at 256, restart on every row, and run per channel.
+    let gray_rows: Vec<u8> = [10u8, 250, 5, 5, 200, 0, 255, 1]
+    let gray_diffs: Vec<u8> = [10u8, 240, 11, 0, 200, 56, 255, 2]
+    let gray = tiff_strip_page(4, 2, [8], 5, 1, lzw_literals(gray_diffs)).with(tiff_short(317, 2))
+    expect_gray("gray", tiff_file(false, [move gray]), gray_rows)?
+
+    let rgb_diffs: Vec<u8> = [250u8, 10, 100, 10, 246, 1]
+    let rgb = tiff_strip_page(2, 1, [8, 8, 8], 8, 2, std.compress.deflate.deflate_zlib(rgb_diffs))
+        .with(tiff_short(317, 2))
+    let page = decode_tiff_page(tiff_file(true, [move rgb]), 0)?
+    assert page.rgb is .Some(color) && color.pixels == [250u8, 10, 100, 4, 0, 101]
+
+    // 16-bit differences carry between bytes: 0x01FF, then +0x0101, gives 0x0300.
+    let wide = tiff_strip_page(2, 1, [16], 8, 1, std.compress.deflate.deflate_zlib([0x01u8, 0xFF, 0x01, 0x01]))
+        .with(tiff_short(317, 2))
+    expect_gray("16-bit big-endian", tiff_file(true, [move wide]), [0x01u8, 0x03])?
+    let wide_le = tiff_strip_page(2, 1, [16], 5, 1, lzw_literals([0xFFu8, 0x01, 0x01, 0x01])).with(tiff_short(317, 2))
+    expect_gray("16-bit little-endian", tiff_file(false, [move wide_le]), [0x01u8, 0x03])?
+
+    // Floating-point prediction is not supported, and uncompressed data ignores the tag.
+    let float = tiff_strip_page(4, 2, [8], 5, 1, lzw_literals(gray_diffs)).with(tiff_short(317, 3))
+    assert (try decode_tiff_gray(tiff_file(false, [move float]))) is .Err(.UnsupportedFormat)
+    let plain = tiff_strip_page(4, 2, [8], 1, 1, gray_rows.clone()).with(tiff_short(317, 2))
+    expect_gray("uncompressed", tiff_file(false, [move plain]), gray_rows)?
+}
+
+test "tiff deflate under both compression codes" {
+    let data: Vec<u8> = [((i * 5) % 200).to_u8() for i in 0u64..600]
+    let packed = std.compress.deflate.deflate_zlib(data)
+    for code in [8u32, 32946] {
+        expect_gray("deflate", tiff_file(false, [tiff_strip_page(30, 20, [8], code, 1, packed.clone())]), data)?
+    }
+    let short = tiff_file(false, [tiff_strip_page(30, 21, [8], 8, 1, packed.clone())])
+    assert (try decode_tiff_gray(short)) is .Err(.DecodeFailed)
+    let broken = packed.clone()
+    broken[0] = 0u8
+    let bad_header = tiff_file(false, [tiff_strip_page(30, 20, [8], 8, 1, move broken)])
+    assert (try decode_tiff_gray(bad_header)) is .Err(.DecodeFailed)
+}
+
+test "tiff ccitt group 4 decodes every coding mode" {
+    let strip = tiff_hex([
+        "26a214e214e26924b0408102058234ce087b340847cd305189d391138a935189c104e08313e209f104f8c9a9091c41238875",
+        "0dc4c08260413024ea214e214e44d734cf08730c8250f9b10c31218821ff84104104144e8214e214e468214e214e249a909e",
+        "104f0839e871c84a1f889808d0491a7420889a09b104d8826c494e214e214f135329c429c407060c18307b6db8008008",
+    ])?
+    let page = decode_tiff_page(tiff_file(true, [tiff_strip_page(75, 24, [1], 4, 0, strip.clone())]), 0)?
+    assert page.is_bilevel
+    expect_bilevel("group 4", page.gray, 75, 24, is_pattern_black)
+
+    let flipped: Vec<u8> = [b.reverse_bits() for b in strip]
+    let lsb_first = tiff_strip_page(75, 24, [1], 4, 0, move flipped).with(tiff_short(266, 2))
+    expect_bilevel("lsb-first group 4", decode_tiff_gray(tiff_file(false, [move lsb_first]))?, 75, 24, is_pattern_black)
+
+    let wide = tiff_hex([
+        "203e520786a1df00f81649ac407f6128008008",
+    ])?
+    let wide_file = tiff_file(false, [tiff_strip_page(2700, 3, [1], 4, 0, move wide)])
+    expect_bilevel("wide group 4", decode_tiff_gray(wide_file)?, 2700, 3, is_wide_black)
+}
+
+test "tiff ccitt group 3 and modified huffman" {
+    let one_dimensional = tiff_hex([
+        "00135113889c420004d454e2271030013534e22712a00135e9e09dd020fd3b800502271138838009a8d3889c4d0007411388",
+        "9c60026a49c44e26a0034113889c48001d444e227200135e9f099d0129e60026b27113889c004d64e2271138009aa4e22711",
+        "3e003a889c44e40034113889c480013524e22713500135e98e129f099d04001351a711389a000a044e2271070014e227113c",
+        "0026a69c44e2540026a2a71138818009a889c44e2100",
+    ])?
+    let file_1d = tiff_file(false, [tiff_strip_page(75, 24, [1], 3, 0, move one_dimensional)])
+    expect_bilevel("group 3 1-D", decode_tiff_gray(file_1d)?, 75, 24, is_pattern_black)
+
+    let two_dimensional = tiff_hex([
+        "0019a889c44e210002a492800cd4d3889c4a800504699c10f668108f9a60a0034089c44e20e00226a3138209c106003d044e",
+        "227180089a9091c412388750dc0074113889c480011d4429c429c80066bd3e133a0253cc0056218624310430019ac9c44e22",
+        "7001420820820a003d444e22720011a08538853890019a92711389a800a7a1c721287e2260234100066a34e22713400109b1",
+        "04d8826c4800d3889c44f00089a994e214e2030019a8a9c44e206002b6db80",
+    ])?
+    let page_2d = tiff_strip_page(75, 24, [1], 3, 0, two_dimensional.clone()).with(tiff_long(292, 1))
+    expect_bilevel("group 3 2-D", decode_tiff_gray(tiff_file(false, [move page_2d]))?, 75, 24, is_pattern_black)
+
+    // T4Options 5: two-dimensional with end-of-line codes padded to byte boundaries.
+    let padded = tiff_hex([
+        "00019a889c44e2100001524940019a9a711389500001411a67043d9a0423e698280001a044e227107001135189c104e08300",
+        "01e82271138c000113521238824710ea1b8001d044e2271200011d4429c429c800019af4f84ce8094f300158861890c410c0",
+        "019ac9c44e227001420820820a0001ea2271139000011a085388538900019a92711389a800014f438e4250fc44c046820001",
+        "9a8d3889c4d0000109b104d8826c480001a7113889e001135329c429c40600019a8a9c44e20600015b6dc0",
+    ])?
+    let page_fill = tiff_strip_page(75, 24, [1], 3, 0, move padded).with(tiff_long(292, 5))
+    expect_bilevel("group 3 2-D fill", decode_tiff_gray(tiff_file(true, [move page_fill]))?, 75, 24, is_pattern_black)
+
+    let huffman = tiff_hex([
+        "35113889c42035153889c40c3534e22712a035e9e09dd020fd3b804089c44e20e0351a711389a0d044e227183524e2271350",
+        "a089c44e2400d444e2272035e9f099d0129e603593889c44e03593889c44e03549c44e227cd444e22720a089c44e24003524",
+        "e227135035e98e129f099d04351a711389a04089c44e20e04e227113c03534e22712a035153889c40c35113889c420",
+    ])?
+    let file_rle = tiff_file(false, [tiff_strip_page(75, 24, [1], 2, 0, move huffman)])
+    expect_bilevel("modified huffman", decode_tiff_gray(file_rle)?, 75, 24, is_pattern_black)
+
+    // Uncompressed mode is an optional extension.
+    let extension = tiff_strip_page(75, 24, [1], 3, 0, move two_dimensional).with(tiff_long(292, 3))
+    assert (try decode_tiff_gray(tiff_file(false, [move extension]))) is .Err(.UnsupportedFormat)
+}
+
+test "tiff ccitt rejects damaged rows" {
+    // Two rows of 16 pixels, both white 4, black 2, white 10. The first is a horizontal code, its two
+    // runs, and a vertical 0 to the right edge; the second is three vertical 0 codes.
+    let valid: Vec<u8> = [0b0011_0111u8, 0b1111_1000]
+    let good = tiff_file(false, [tiff_strip_page(16, 2, [1], 4, 0, valid.clone())])
+    expect_bilevel("valid", decode_tiff_gray(good)?, 16, 2, { x, _ => x == 4 || x == 5 })
+
+    // White 4, black 0, white 2, black 3: the empty run is not a color change, so the next row, coded
+    // as three vertical 0 codes, must line up with columns 6 and 9 only.
+    let merged = tiff_file(false, [tiff_strip_page(16, 2, [1], 4, 0, [0x36u8, 0x1B, 0x97, 0xBC])])
+    expect_bilevel("empty run", decode_tiff_gray(merged)?, 16, 2, { x, _ => x >= 6 && x < 9 })
+
+    // Damaged codes are followed by vertical 0 codes that would complete the image if they went unnoticed.
+    let cases: Vec<(str, Vec<u8>)> = [
+        ("no data", []),
+        ("data ends inside a run code", [0b0011_0111u8]),
+        ("data ends after the first row", [0b0000_0101u8]),
+        ("end-of-block after the first row", [0x37u8, 0xC0, 0x04, 0x00, 0x40]),
+        ("change right of the last column", [0b0111_1111u8, 0xFF]),
+        ("change left of the first column", [0b0010_0110u8, 0b1011_1101, 0b0111_1111]),
+        ("change left of the previous change", [0x39u8, 0xE0, 0xBF, 0xFF]),
+        ("runs longer than the row", [0b0011_1010u8, 0b0001_1111, 0xFF]),
+        ("unassigned run code", [0b0010_0000u8, 0b0001_1111, 0xFF]),
+    ]
+    for item in cases {
+        let res = try decode_tiff_gray(tiff_file(false, [tiff_strip_page(16, 2, [1], 4, 0, item.1.clone())]))
+        std.test.assert_eq(item.0, res is .Err(.DecodeFailed), true)
+    }
+    let extension = tiff_file(false, [tiff_strip_page(16, 2, [1], 4, 0, [0b0000_0011u8, 0b1100_0000])])
+    assert (try decode_tiff_gray(extension)) is .Err(.UnsupportedFormat)
+    // Fax compression only exists for one-bit, one-sample pages.
+    let deep = tiff_file(false, [tiff_strip_page(2, 1, [8], 4, 0, move valid)])
+    assert (try decode_tiff_gray(deep)) is .Err(.UnsupportedFormat)
+}
+
+test "tiff rgb, alpha, and separate sample planes" {
+    let page = decode_tiff_page(tiff_file(false, [tiff_strip_page(2, 1, [8, 8, 8], 1, 2, [255u8, 0, 0, 10, 10, 10])]), 0)?
+    assert page.samples_per_pixel == 3 && !page.is_bilevel
+    assert page.gray.pixels == [77u8, 10]
+    assert page.rgb is .Some(color) && color.pixels == [255u8, 0, 0, 10, 10, 10]
+
+    let planar = tiff_strip_page(2, 2, [8, 8, 8], 1, 2, [])
+        .with(tiff_short(284, 2))
+        .with(tiff_long(278, 1))
+    planar.chunks = [[1u8, 2], [3u8, 4], [5u8, 6], [7u8, 8], [9u8, 10], [11u8, 12]]
+    let separate = decode_tiff_page(tiff_file(true, [move planar]), 0)?
+    assert separate.rgb is .Some(color) && color.pixels == [1u8, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12]
+
+    // 16-bit color rounds to the nearest 8-bit value: 0xC800 is 199.2.
+    let deep = tiff_strip_page(1, 1, [16, 16, 16], 1, 2, [0xC8u8, 0x00, 0xFF, 0xFF, 0x00, 0x00])
+    assert decode_tiff_page(tiff_file(true, [move deep]), 0)?.rgb is .Some(color) && color.pixels == [199u8, 255, 0]
+
+    // ExtraSamples 1 is premultiplied alpha, 2 is plain alpha, and 0 is unrelated data.
+    let pixels: Vec<u8> = [200u8, 100, 50, 255, 100, 50, 0, 100, 0, 0, 0, 0]
+    let wants: Vec<(u32, Vec<u8>)> = [
+        (0, [200u8, 100, 50, 100, 50, 0, 0, 0, 0]),
+        (1, [200u8, 100, 50, 255, 205, 155, 255, 255, 255]),
+        (2, [200u8, 100, 50, 194, 175, 155, 255, 255, 255]),
+    ]
+    for want in wants {
+        let rgba = tiff_strip_page(3, 1, [8, 8, 8, 8], 1, 2, pixels.clone()).with(tiff_short(338, want.0))
+        let decoded = decode_tiff_page(tiff_file(false, [move rgba]), 0)?
+        assert decoded.samples_per_pixel == 4
+        assert decoded.rgb is .Some(color) && color.pixels == want.1
+    }
+    let gray_alpha = tiff_strip_page(2, 1, [8, 8], 1, 1, [40u8, 255, 40, 0]).with(tiff_short(338, 2))
+    expect_gray("gray with alpha", tiff_file(false, [move gray_alpha]), [40u8, 255])?
+}
+
+test "tiff palette pages" {
+    // Four 16-bit entries: black, red, mid gray, white.
+    let map: Vec<u32> = [0u32, 0xFFFF, 0x8080, 0xFFFF, 0, 0, 0x8080, 0xFFFF, 0, 0, 0x8080, 0xFFFF]
+    let colored = tiff_strip_page(4, 1, [2], 1, 3, [0b00_01_10_11u8]).with(tiff_shorts(320, move map))
+    let page = decode_tiff_page(tiff_file(true, [move colored]), 0)?
+    assert page.gray.pixels == [0u8, 77, 128, 255]
+    assert page.rgb is .Some(color) && color.pixels == [0u8, 0, 0, 255, 0, 0, 128, 128, 128, 255, 255, 255]
+
+    let gray_map: Vec<u32> = [0xFFFFu32, 0, 0xFFFF, 0, 0xFFFF, 0]
+    let plain = tiff_strip_page(8, 1, [1], 1, 3, [0b0101_0000u8]).with(tiff_shorts(320, move gray_map))
+    let gray_page = decode_tiff_page(tiff_file(false, [move plain]), 0)?
+    assert gray_page.rgb is .None
+    assert gray_page.gray.pixels == [255u8, 0, 255, 0, 255, 255, 255, 255]
+
+    let missing = tiff_file(false, [tiff_strip_page(4, 1, [2], 1, 3, [0u8])])
+    assert (try decode_tiff_gray(missing)) is .Err(.DecodeFailed)
+    let short = tiff_strip_page(4, 1, [2], 1, 3, [0u8]).with(tiff_shorts(320, [1, 2, 3]))
+    assert (try decode_tiff_gray(tiff_file(false, [move short]))) is .Err(.DecodeFailed)
+}
+
+test "tiff strips and tiles assemble in order" {
+    let want: Vec<u8> = [((i % 20 * 11 + i / 20 * 7) % 256).to_u8() for i in 0u64..380]
+
+    // Strips of 8 rows; the last one is short.
+    let strips = tiff_strip_page(20, 19, [8], 1, 1, []).with(tiff_long(278, 8))
+    strips.chunks = [want.slice(0, 160), want.slice(160, 320), want.slice(320, 380)]
+    expect_gray("strips", tiff_file(false, [move strips]), want)?
+
+    // 16x16 tiles, two across and two down, padded with 99 past the right and bottom edges.
+    let tiles: Vec<Vec<u8>> = []
+    for top in [0u64, 16] {
+        for left in [0u64, 16] {
+            let tile: Vec<u8> = []
+            for y in top..top + 16 {
+                for x in left..left + 16 {
+                    tile.push(if x < 20 && y < 19 { want[y * 20 + x] } else { 99u8 })
+                }
+            }
+            tiles.push(std.compress.deflate.deflate_zlib(tile))
+        }
+    }
+    let tiled = tiff_strip_page(20, 19, [8], 8, 1, []).with(tiff_short(322, 16)).with(tiff_short(323, 16))
+    tiled.chunks = move tiles
+    let file = tiff_file(true, [move tiled])
+    expect_gray("tiles", file, want)?
+
+    let missing_tile = tiff_strip_page(20, 19, [8], 1, 1, Vec.zeroed_u8(256))
+        .with(tiff_short(322, 16))
+        .with(tiff_short(323, 16))
+    assert (try decode_tiff_gray(tiff_file(false, [move missing_tile]))) is .Err(.DecodeFailed)
+}
+
+test "tiff orientation turns pages upright" {
+    // Stored rows: 10 20 30 / 40 50 60. The expected pixels match Leptonica 1.87.0.
+    let wants: Vec<Vec<u8>> = [
+        [10u8, 20, 30, 40, 50, 60],
+        [30u8, 20, 10, 60, 50, 40],
+        [60u8, 50, 40, 30, 20, 10],
+        [40u8, 50, 60, 10, 20, 30],
+        [10u8, 40, 20, 50, 30, 60],
+        [40u8, 10, 50, 20, 60, 30],
+        [60u8, 30, 50, 20, 40, 10],
+        [30u8, 60, 20, 50, 10, 40],
+    ]
+    for i in 0..wants.len() {
+        let page = tiff_strip_page(3, 2, [8], 1, 1, [10u8, 20, 30, 40, 50, 60])
+            .with(tiff_short(274, i.to_u32() + 1))
+            .with(tiff_ratio(282, 300, 1))
+            .with(tiff_ratio(283, 200, 1))
+        let decoded = decode_tiff_page(tiff_file(false, [move page]), 0)?
+        assert decoded.gray.pixels == wants[i]
+        assert decoded.gray.width == decoded.width && decoded.gray.height == decoded.height
+        // Quarter turns swap the sides together with their resolutions.
+        if i < 4 {
+            assert decoded.width == 3 && decoded.height == 2
+            assert decoded.x_dpi == 300 && decoded.y_dpi == 200
+        } else {
+            assert decoded.width == 2 && decoded.height == 3
+            assert decoded.x_dpi == 200 && decoded.y_dpi == 300
+        }
+    }
+}
+
+test "tiff resolution units" {
+    // (numerator, denominator, unit, dots per inch)
+    let cases: Vec<(u32, u32, u32, u32)> = [
+        (300, 1, 2, 300),
+        (3006, 10, 2, 301),
+        (11811, 100, 3, 300),
+        (72, 1, 1, 72),
+        (300, 0, 2, 0),
+        (0, 1, 2, 0),
+        (0xFFFF_FFFF, 1, 3, 0),
+    ]
+    for item in cases {
+        let page = tiff_strip_page(1, 1, [8], 1, 1, [7u8])
+            .with(tiff_ratio(282, item.0, item.1))
+            .with(tiff_ratio(283, item.0, item.1))
+            .with(tiff_short(296, item.2))
+        let decoded = decode_tiff_page(tiff_file(true, [move page]), 0)?
+        assert decoded.x_dpi == item.3 && decoded.y_dpi == item.3
+    }
+    let bare = decode_tiff_page(tiff_file(false, [tiff_strip_page(1, 1, [8], 1, 1, [7u8])]), 0)?
+    assert bare.x_dpi == 0 && bare.y_dpi == 0
+}
+
+test "tiff multi-page documents" {
+    for big_endian in [false, true] {
+        let file = tiff_file(big_endian, [
+            tiff_strip_page(2, 1, [8], 1, 1, [1u8, 2]),
+            tiff_strip_page(8, 1, [1], 1, 1, [0b1111_0000u8]),
+            tiff_strip_page(1, 2, [8, 8, 8], 1, 2, [9u8, 9, 9, 8, 8, 8]),
+        ])
+        assert count_tiff_pages(file)? == 3
+        let pages = decode_tiff_all(file)?
+        assert pages.len() == 3
+        assert pages[0].width == 2 && pages[0].gray.pixels == [1u8, 2]
+        assert pages[1].is_bilevel && pages[1].gray.pixels == [255u8, 255, 255, 255, 0, 0, 0, 0]
+        assert pages[2].height == 2 && pages[2].gray.pixels == [9u8, 8]
+        assert decode_tiff_page(file, 1)?.width == 8
+        assert decode_tiff_gray(file)?.pixels == [1u8, 2]
+        assert (try decode_tiff_page(file, 3)) is .Err(.DecodeFailed)
+    }
+}
+
+test "tiff cyclic and dangling directory chains fail" {
+    let file = tiff_file(false, [
+        tiff_strip_page(2, 1, [8], 1, 1, [1u8, 2]),
+        tiff_strip_page(2, 1, [8], 1, 1, [3u8, 4]),
+    ])
+    // The link to the next directory is the last field of the file.
+    let link_at = file.len() - 4
+    let first = std.bytes.load_u32_le(file, 4)
+
+    let cyclic = file.clone()
+    cyclic.put_u32_le(link_at, first)
+    assert (try decode_tiff_all(cyclic)) is .Err(.DecodeFailed)
+    assert (try count_tiff_pages(cyclic)) is .Err(.DecodeFailed)
+    assert (try decode_tiff_page(cyclic, 1000)) is .Err(.DecodeFailed)
+    // Pages before the loop are intact.
+    assert decode_tiff_page(cyclic, 1)?.gray.pixels == [3u8, 4]
+
+    let dangling = file.clone()
+    dangling.put_u32_le(link_at, 0xFFFF_FFF0)
+    assert (try decode_tiff_all(dangling)) is .Err(.DecodeFailed)
+
+    let empty = b"II\x2a\x00\x00\x00\x00\x00"
+    assert (try decode_tiff_all(empty)) is .Err(.DecodeFailed)
+    assert (try count_tiff_pages(empty)) is .Err(.DecodeFailed)
+}
+
+test "tiff size limits" {
+    // (width, height, whether the pixel count is the problem)
+    let cases: Vec<(u32, u32, bool)> = [
+        (0, 1, false),
+        (1, 0, false),
+        (65_536, 1, false),
+        (1, 0xFFFF_FFFF, false),
+        (65_535, 65_535, true),
+        (8192, 8193, true),
+    ]
+    for item in cases {
+        let res = try decode_tiff_gray(tiff_file(false, [tiff_strip_page(item.0, item.1, [8], 1, 1, [0u8])]))
+        if item.2 {
+            assert res is .Err(.PixelLimitExceeded { .. })
+        } else {
+            assert res is .Err(.InvalidDimensions { .. })
+        }
+    }
+    let huge_tile = tiff_strip_page(4, 4, [8], 1, 1, [0u8]).with(tiff_long(322, 65_535)).with(tiff_long(323, 65_535))
+    assert (try decode_tiff_gray(tiff_file(false, [move huge_tile]))) is .Err(.PixelLimitExceeded { .. })
+}
+
+test "tiff malformed and unsupported fields" {
+    // (tag, value, whether the feature is valid TIFF that this reader does not support)
+    let cases: Vec<(u16, u32, bool)> = [
+        (258, 3, true),
+        (258, 32, true),
+        (259, 7, true),
+        (262, 6, true),
+        (277, 5, true),
+        (339, 3, true),
+        (262, 2, false),
+        (266, 3, false),
+        (278, 0, false),
+        (284, 3, false),
+        (273, 0, false),
+    ]
+    for item in cases {
+        // Tag 273 stands for strips that are missing altogether.
+        let page = tiff_strip_page(2, 1, [8], 1, 1, [1u8, 2])
+        if item.0 == 273 {
+            page.chunks.clear()
+        } else {
+            page = page.with(tiff_long(item.0, item.1))
+        }
+        let res = try decode_tiff_gray(tiff_file(false, [move page]))
+        let is_expected = if item.2 { res is .Err(.UnsupportedFormat) } else { res is .Err(.DecodeFailed) }
+        std.test.assert_eq("tag ${item.0} value ${item.1}", is_expected, true)
+    }
+    // A width stored as a rational is not an integer.
+    let ratio_width = tiff_strip_page(2, 1, [8], 1, 1, [1u8, 2]).with(tiff_ratio(256, 2, 1))
+    assert (try decode_tiff_gray(tiff_file(false, [move ratio_width]))) is .Err(.DecodeFailed)
+    // Samples of different depths.
+    let mixed = tiff_file(false, [tiff_strip_page(1, 1, [8, 8, 4], 1, 2, [0u8, 0, 0])])
+    assert (try decode_tiff_gray(mixed)) is .Err(.UnsupportedFormat)
+    // A strip shorter than its rows.
+    let short = tiff_file(false, [tiff_strip_page(3, 1, [8], 1, 1, [1u8, 2])])
+    assert (try decode_tiff_gray(short)) is .Err(.DecodeFailed)
+    assert (try decode_tiff_gray(b"GIF89a")) is .Err(.UnsupportedFormat)
+    assert (try decode_tiff_gray(b"II\x2b\x00\x08\x00\x00\x00")) is .Err(.UnsupportedFormat)
+}
+
+test "tiff truncated or altered anywhere never decodes wrongly or traps" {
+    let img = GrayImage.from_raw(4, 3, [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])?
+    let file = encode_tiff_gray(img, 300, 300)?
+    // The resolution ratios come last, so every shorter file is missing something it needs.
+    for len in 0..file.len() {
+        let res = try decode_tiff_gray(file[0..len])
+        assert res is .Err(_)
+    }
+
+    let strip = tiff_hex([
+        "26a214e214e26924b0408102058234ce087b340847cd305189d391138a935189c104e08313e209f104f8c9a9091c41238875",
+        "0dc4c08260413024ea214e214e44d734cf08730c8250f9b10c31218821ff84104104144e8214e214e468214e214e249a909e",
+        "104f0839e871c84a1f889808d0491a7420889a09b104d8826c494e214e214f135329c429c407060c18307b6db8008008",
+    ])?
+    let fax = tiff_file(true, [tiff_strip_page(75, 24, [1], 4, 0, move strip)])
+    let failures: u64 = 0
+    for at in 0..fax.len() {
+        for value in [0x00u8, 0x7F, 0xFF] {
+            let altered = fax.clone()
+            altered[at] = value
+            match try decode_tiff_all(altered) {
+                .Ok(pages) => {
+                    for page in pages {
+                        assert page.gray.pixels.len() == page.width.to_u64() * page.height.to_u64()
+                    }
+                }
+                .Err(_) => failures += 1
+            }
+        }
+    }
+    assert failures > 0
+}
+
+/// Checks one downloaded scan when it is present: size, resolution, and black pixel count.
+priv fn check_real_scan(name: str, width: u32, height: u32, dpi: u32, black: u64)
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Error } {
+    let path = "/home/zakaria/dev/personal/tesseract-blood/testdata/downloads/raw/${name}.tif"
+    if !std.sys.Fs.exists(path)? {
+        return
+    }
+    let file = std.sys.Fs.read(path)?
+    assert is_tiff(file)
+    let pages = decode_tiff_all(file)?
+    std.test.assert_eq("$name pages", pages.len(), 1)
+    let page = pages[0]
+    std.test.assert_eq("$name width", page.width, width)
+    std.test.assert_eq("$name height", page.height, height)
+    std.test.assert_eq("$name x dpi", page.x_dpi, dpi)
+    std.test.assert_eq("$name y dpi", page.y_dpi, dpi)
+    std.test.assert_eq("$name bilevel", page.is_bilevel, true)
+    std.test.assert_eq("$name pixels", page.gray.pixels.len(), width.to_u64() * height.to_u64())
+    let found_black: u64 = 0
+    let found_white: u64 = 0
+    for value in page.gray.pixels {
+        if value == 0u8 {
+            found_black += 1
+        } else if value == 255u8 {
+            found_white += 1
+        }
+    }
+    std.test.assert_eq("$name black pixels", found_black, black)
+    std.test.assert_eq("$name white pixels", found_white, page.gray.pixels.len() - black)
+}
+
+test "tiff decodes real tesseract-ocr scans when downloaded" {
+    // Black pixel counts come from Leptonica 1.87.0 reading the same files.
+    provide { std.sys.Host } {
+        // Uncompressed.
+        check_real_scan("phototest", 640, 480, 200, 29_060)?
+        check_real_scan("eurotext", 1024, 800, 300, 83_000)?
+        // Deflate, with the resolution in pixels per centimeter.
+        check_real_scan("HelloGoogle", 400, 200, 300, 4476)?
+        // CCITT Group 4, little-endian and big-endian.
+        check_real_scan("arabic", 600, 200, 300, 1346)?
+        check_real_scan("8071_093.3B", 3312, 2550, 300, 2_610_437)?
+    }
+}
