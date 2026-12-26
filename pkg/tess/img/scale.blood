@@ -1,0 +1,346 @@
+namespace tess.img
+
+/// Size of a row-major buffer with `channels` interleaved 8-bit samples per pixel. Channels scale
+/// independently, so grayscale and color images share one implementation.
+@derive(Copy)
+priv struct Frame {
+    pub width: u64
+    pub height: u64
+    pub channels: u64
+}
+
+/// Samples of one row.
+priv fn Frame.stride(frame: Frame) -> u64 {
+    frame.width * frame.channels
+}
+
+/// A scaled buffer and its size.
+priv struct Samples {
+    pub frame: Frame
+    pub values: Vec<u8>
+}
+
+/// Scales like Leptonica 1.87.0's `pixScale`, down to its rounding. See `GrayImage.scaled`.
+priv fn scale_samples(src: [u8], from: Frame, scale_x: f32, scale_y: f32) -> Samples fails { Error } {
+    if !is_usable_scale(scale_x) || !is_usable_scale(scale_y) {
+        fail .InvalidScale
+    }
+    if from.width == 0 || from.height == 0 {
+        fail .EmptyImage
+    }
+    if scale_x == 1.0f32 && scale_y == 1.0f32 {
+        let values: Vec<u8> = Vec.with_capacity(src.len())
+        values.push_bytes(src)
+        return Samples { frame: from, values: move values }
+    }
+    // Leptonica compares its f32 scales with f64 limits, so `0.7f32` counts as less than 0.7.
+    let larger = (if scale_x > scale_y { scale_x } else { scale_y }).to_f64()
+    let smaller = if scale_x > scale_y { scale_y } else { scale_x }
+    if larger >= 0.7 {
+        let to = rounded_frame(from, scale_x, scale_y)?
+        // Leptonica has separate code for doubling and quadrupling, which drops the fraction of a
+        // gray level instead of rounding it.
+        let is_exact = scale_x == scale_y && (scale_x == 2.0f32 || scale_x == 4.0f32)
+        let values = interpolate(src, from, to, if is_exact { 0u32 } else { 128u32 })
+        return Samples { frame: to, values: if larger < 1.4 { sharpen(values, to, 2, 0.4f32) } else { values } }
+    }
+    let small = if smaller.to_f64() < 0.02 {
+        sample_boxes(src, from, scale_x, scale_y)
+    } else if halving_count(scale_x, scale_y) is .Some(count) {
+        halve(src, from, count)?
+    } else {
+        let to = rounded_frame(from, scale_x, scale_y)?
+        Samples { frame: to, values: average_areas(src, from, to) }
+    }
+    if larger > 0.2 {
+        return Samples { frame: small.frame, values: sharpen(small.values, small.frame, 1, 0.2f32) }
+    }
+    small
+}
+
+priv fn is_usable_scale(scale: f32) -> bool {
+    scale > 0.0f32 && !scale.is_infinite()
+}
+
+/// Length of an axis after scaling, to the nearest pixel.
+priv fn rounded_len(len: u64, scale: f32) -> u64 {
+    ((scale * len.to_f32()).to_f64() + 0.5).to_u64()
+}
+
+/// Scaled size. Fails where Leptonica does: when a side rounds to nothing, or for a row of 2^24
+/// words or an image of 2 GiB in Leptonica's layout.
+priv fn rounded_frame(from: Frame, scale_x: f32, scale_y: f32) -> Frame fails { Error } {
+    let width = rounded_len(from.width, scale_x)
+    let height = rounded_len(from.height, scale_y)
+    if width == 0 || height == 0 {
+        fail .EmptyImage
+    }
+    let max_side = std.i32.MAX.to_u64()
+    let pixel_bits: u64 = if from.channels == 1 { 8 } else { 32 }
+    // `width` may be as large as `u64` allows, so limit it before multiplying.
+    let row_words = (std.num.min(width, max_side) * pixel_bits + 31) / 32
+    if row_words >= 16_777_216 || height > max_side || row_words * 4 * height > max_side {
+        fail .PixelLimitExceeded {
+            width: std.num.min(width, std.u32.MAX.to_u64()).to_u32(),
+            height: std.num.min(height, std.u32.MAX.to_u64()).to_u32(),
+        }
+    }
+    Frame { width, height, channels: from.channels }
+}
+
+/// How far apart destination pixels are in the source, in sixteenths of a source pixel.
+priv fn sixteenths_per_pixel(from_len: u64, to_len: u64) -> f32 {
+    16.0f32 * from_len.to_f32() / to_len.to_f32()
+}
+
+/// The two source pixels around a destination pixel, and how far it is past the near one, in
+/// sixteenths. Both are the same pixel at the far edge.
+@derive(Copy)
+priv struct Stop {
+    pub near: u64
+    pub far: u64
+    pub part: u32
+}
+
+priv fn Stop.at(index: u64, from_len: u64, to_len: u64) -> Stop {
+    let at = (sixteenths_per_pixel(from_len, to_len) * index.to_f32()).to_u64()
+    let near = std.num.min(at / 16, from_len - 1)
+    Stop { near, far: std.num.min(near + 1, from_len - 1), part: (at % 16).to_u32() }
+}
+
+/// Bilinear interpolation (`pixScaleGrayLI`, `pixScaleColorLI`), adding `rounding` to each sum of
+/// 256 parts before dividing.
+priv fn interpolate(src: [u8], from: Frame, to: Frame, rounding: u32) -> Vec<u8> {
+    let stride = from.stride()
+    let columns = [Stop.at(x, from.width, to.width) for x in 0..to.width]
+    let out: Vec<u8> = Vec.with_capacity(to.stride() * to.height)
+    for y in 0..to.height {
+        let row = Stop.at(y, from.height, to.height)
+        let upper = src[row.near * stride..(row.near + 1) * stride]
+        let lower = src[row.far * stride..(row.far + 1) * stride]
+        for column in columns {
+            let near = column.near * from.channels
+            let far = column.far * from.channels
+            for c in 0..from.channels {
+                let above = upper[near + c].to_u32() * (16 - column.part) + upper[far + c].to_u32() * column.part
+                let below = lower[near + c].to_u32() * (16 - column.part) + lower[far + c].to_u32() * column.part
+                out.push(((above * (16 - row.part) + below * row.part + rounding) / 256).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// The part of a source axis that a destination pixel covers, in sixteenths of a source pixel.
+@derive(Copy)
+priv struct Extent {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn Extent.at(index: u64, from_len: u64, to_len: u64) -> Extent {
+    // Leptonica multiplies the start in f32 and the end in f64.
+    let step = sixteenths_per_pixel(from_len, to_len)
+    Extent {
+        start: (step * index.to_f32()).to_u64()
+        end: (step.to_f64() * (index + 1).to_f64()).to_u64()
+    }
+}
+
+/// First source pixel covered.
+priv fn Extent.first(extent: Extent) -> u64 {
+    extent.start / 16
+}
+
+/// Last source pixel covered. Its weight is 0 if the extent ends right before it.
+priv fn Extent.last(extent: Extent) -> u64 {
+    extent.end / 16
+}
+
+/// How much of source pixel `at` is covered.
+@inline
+priv fn Extent.weight(extent: Extent, at: u64) -> u32 {
+    if at == extent.first() {
+        (16 - extent.start % 16).to_u32()
+    } else if at == extent.last() {
+        (extent.end % 16).to_u32()
+    } else {
+        16
+    }
+}
+
+/// Averages the source area under each destination pixel (`pixScaleAreaMap`). Scales of at least
+/// 0.02 keep an area under 100 pixels a side, so its weighted sum fits in 32 bits.
+priv fn average_areas(src: [u8], from: Frame, to: Frame) -> Vec<u8> {
+    let stride = from.stride()
+    let columns = [Extent.at(x, from.width, to.width) for x in 0..to.width]
+    let sums: Vec<u32> = Vec.filled(stride, 0u32)
+    let out: Vec<u8> = Vec.with_capacity(to.stride() * to.height)
+    for y in 0..to.height {
+        let rows = Extent.at(y, from.height, to.height)
+        let first_row = src[rows.first() * stride..(rows.first() + 1) * stride]
+        let is_last_row = rows.last() + 1 >= from.height
+        if !is_last_row {
+            clear_sums(mut sums)
+            for row in rows.first()..rows.last() + 1 {
+                add_row(mut sums, src[row * stride..(row + 1) * stride], rows.weight(row))
+            }
+        }
+        for column in columns {
+            // Where the area reaches the last source row or column, Leptonica copies the pixel at
+            // its top left instead of averaging.
+            if is_last_row || column.last() + 1 >= from.width {
+                for c in 0..from.channels {
+                    out.push(first_row[column.first() * from.channels + c])
+                }
+                continue
+            }
+            let area = ((column.end - column.start) * (rows.end - rows.start)).to_u32()
+            for c in 0..from.channels {
+                let sum: u32 = 0
+                for x in column.first()..column.last() + 1 {
+                    sum += sums[x * from.channels + c] * column.weight(x)
+                }
+                out.push(((sum + 128) / area).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// How often to halve an image for the scales that Leptonica treats as repeated halving.
+priv fn halving_count(scale_x: f32, scale_y: f32) -> Option<u64> {
+    if scale_x != scale_y {
+        return .None
+    }
+    let scale = 0.5f32
+    for count in 1..5u64 {
+        if scale_x == scale {
+            return .Some(count)
+        }
+        scale = scale * 0.5f32
+    }
+    .None
+}
+
+/// Averages 2x2 blocks `count` times, dropping an odd last row or column and the fraction of a
+/// gray level each time (`pixScaleAreaMap2`).
+priv fn halve(src: [u8], from: Frame, count: u64) -> Samples fails { Error } {
+    let small = halved_once(src, from)?
+    for _ in 1..count {
+        small = halved_once(small.values, small.frame)?
+    }
+    small
+}
+
+priv fn halved_once(src: [u8], from: Frame) -> Samples fails { Error } {
+    let to = Frame { width: from.width / 2, height: from.height / 2, channels: from.channels }
+    if to.width == 0 || to.height == 0 {
+        fail .EmptyImage
+    }
+    let stride = from.stride()
+    let values: Vec<u8> = Vec.with_capacity(to.stride() * to.height)
+    for y in 0..to.height {
+        let upper = src[2 * y * stride..(2 * y + 1) * stride]
+        let lower = src[(2 * y + 1) * stride..(2 * y + 2) * stride]
+        for x in 0..to.width {
+            for c in 0..from.channels {
+                let left = 2 * x * from.channels + c
+                let right = left + from.channels
+                let sum = upper[left].to_u32() + upper[right].to_u32() + lower[left].to_u32() + lower[right].to_u32()
+                values.push((sum / 4).to_u8())
+            }
+        }
+    }
+    Samples { frame: to, values: move values }
+}
+
+/// Averages a square of whole source pixels for each destination pixel (`pixScaleSmooth`), for
+/// scales too small for `average_areas`. An image smaller than the square becomes its center pixel.
+priv fn sample_boxes(src: [u8], from: Frame, scale_x: f32, scale_y: f32) -> Samples {
+    let smaller = if scale_x > scale_y { scale_y } else { scale_x }
+    let side = std.num.clamp(((1.0f32 / smaller).to_f64() + 0.5).to_u64(), 2, 10_000)
+    let stride = from.stride()
+    let values: Vec<u8> = []
+    if from.width < side || from.height < side {
+        let center = (from.height / 2) * stride + (from.width / 2) * from.channels
+        values.push_bytes(src[center..center + from.channels])
+        return Samples { frame: Frame { width: 1, height: 1, channels: from.channels }, values: move values }
+    }
+    let to = Frame {
+        width: std.num.max(rounded_len(from.width, scale_x), 1)
+        height: std.num.max(rounded_len(from.height, scale_y), 1)
+        channels: from.channels
+    }
+    let norm = 1.0f32 / (side * side).to_f32()
+    let columns = [box_start(x, from.width, to.width, side) for x in 0..to.width]
+    let sums: Vec<u32> = Vec.filled(stride, 0u32)
+    for y in 0..to.height {
+        let top = box_start(y, from.height, to.height, side)
+        clear_sums(mut sums)
+        for row in top..top + side {
+            add_row(mut sums, src[row * stride..(row + 1) * stride], 1)
+        }
+        for left in columns {
+            for c in 0..from.channels {
+                let sum: u64 = 0
+                for x in left..left + side {
+                    sum += sums[x * from.channels + c].to_u64()
+                }
+                values.push((sum.to_f32() * norm).to_u8())
+            }
+        }
+    }
+    Samples { frame: to, values: move values }
+}
+
+/// Where the square for destination pixel `index` starts, moved back if it would leave the image.
+priv fn box_start(index: u64, from_len: u64, to_len: u64, side: u64) -> u64 {
+    let ratio = from_len.to_f32() / to_len.to_f32()
+    std.num.min((ratio * index.to_f32()).to_u64(), from_len - side)
+}
+
+/// Adds `fraction` of the difference to a box blur over `2 * reach + 1` pixels each way
+/// (`pixUnsharpMasking`). Pixels closer than `reach` to an edge stay as they are.
+priv fn sharpen(src: [u8], frame: Frame, reach: u64, fraction: f32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    out.push_bytes(src)
+    let side = 2 * reach + 1
+    if frame.width < side || frame.height < side {
+        return out
+    }
+    let norm = 1.0f32 / (side * side).to_f32()
+    let stride = frame.stride()
+    let margin = reach * frame.channels
+    let sums: Vec<u32> = Vec.filled(stride, 0u32)
+    for y in reach..frame.height - reach {
+        clear_sums(mut sums)
+        for row in y - reach..y + reach + 1 {
+            add_row(mut sums, src[row * stride..(row + 1) * stride], 1)
+        }
+        for i in margin..stride - margin {
+            let sum: u32 = 0
+            for k in 0..side {
+                sum += sums[i - margin + k * frame.channels]
+            }
+            let value = src[y * stride + i].to_f32()
+            let sharp = value + fraction * (value - norm * sum.to_f32())
+            // Conversion stops at 0 and 255 like Leptonica's explicit limits.
+            out[y * stride + i] = (sharp.to_f64() + 0.5).to_u8()
+        }
+    }
+    out
+}
+
+priv fn clear_sums(mut sums: Vec<u32>) {
+    for sum in mut sums {
+        sum = 0
+    }
+}
+
+/// Adds `weight` times each sample of a row to `sums`.
+priv fn add_row(mut sums: Vec<u32>, row: [u8], weight: u32) {
+    for i in 0..row.len() {
+        sums[i] = sums[i] + row[i].to_u32() * weight
+    }
+}

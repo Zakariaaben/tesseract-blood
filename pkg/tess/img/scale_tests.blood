@@ -1,0 +1,197 @@
+namespace tess.img
+
+// Every expected pixel and checksum here comes from Leptonica 1.87.0's `pixScale`, called on the
+// same 8-bit or 32-bit image with the same f32 scales.
+
+/// The parity image in color, with different content in each channel.
+priv fn parity_image_rgb() -> RgbImage {
+    let gray = parity_image()
+    let pixels: Vec<u8> = []
+    for p in gray.pixels {
+        pixels.push(p)
+        pixels.push(255u8 - p)
+        pixels.push(p / 2u8)
+    }
+    RgbImage { width: gray.width, height: gray.height, pixels: move pixels }
+}
+
+/// One `pixScale` call and the size and checksum of its result.
+@derive(Copy)
+priv struct ScaleCase {
+    pub scale_x: f32
+    pub scale_y: f32
+    pub width: u32
+    pub height: u32
+    pub sum: u64
+}
+
+priv fn assert_scaled(gray: GrayImage, scale: f32, width: u32, want: Vec<u8>) needs { std.test.Asserts } fails { Error } {
+    let got = gray.scaled(scale, scale)?
+    std.test.assert_eq("width at $scale", got.width, width)
+    std.test.assert_eq("height at $scale", got.height.to_u64(), want.len() / width.to_u64())
+    std.test.assert_eq("pixels at $scale", got.pixels, want)
+}
+
+test "grayscale scaling matches Leptonica 1.87.0" {
+    let gray = parity_image()
+    // 36 is the line height that the standard models expect.
+    let to_line = 36.0f32 / 103.0f32
+    let cases = [
+        // Whole-pixel boxes below 0.02, which `0.02f32` is. The second one is sharpened.
+        ScaleCase { scale_x: 0.01, scale_y: 0.01, width: 1, height: 1, sum: 12638210290299834427 },
+        ScaleCase { scale_x: 0.01, scale_y: 0.5, width: 1, height: 52, sum: 3201355404716310053 },
+        ScaleCase { scale_x: 0.02, scale_y: 0.02, width: 3, height: 2, sum: 7530924636277410218 },
+        // Area mapping, sharpened above 0.2, which `0.2f32` is but the next lower value is not.
+        ScaleCase { scale_x: 0.021, scale_y: 0.021, width: 3, height: 2, sum: 7703807281899456391 },
+        ScaleCase { scale_x: 0.1, scale_y: 0.15, width: 13, height: 15, sum: 10498631242805561148 },
+        ScaleCase { scale_x: 0.19999999, scale_y: 0.19999999, width: 26, height: 21, sum: 15395258563904820335 },
+        ScaleCase { scale_x: 0.2, scale_y: 0.2, width: 26, height: 21, sum: 3234180767334078134 },
+        ScaleCase { scale_x: to_line, scale_y: to_line, width: 46, height: 36, sum: 17973360112282942945 },
+        ScaleCase { scale_x: 0.3, scale_y: 0.65, width: 39, height: 67, sum: 12101329044603682270 },
+        ScaleCase { scale_x: 0.7, scale_y: 0.7, width: 92, height: 72, sum: 15960618481216914536 },
+        // Repeated halving drops odd rows and columns, unlike the anisotropic case after it.
+        ScaleCase { scale_x: 0.5, scale_y: 0.5, width: 65, height: 51, sum: 6305067831360262795 },
+        ScaleCase { scale_x: 0.25, scale_y: 0.25, width: 32, height: 25, sum: 11585476909976066440 },
+        ScaleCase { scale_x: 0.125, scale_y: 0.125, width: 16, height: 12, sum: 17984286046454032229 },
+        ScaleCase { scale_x: 0.0625, scale_y: 0.0625, width: 8, height: 6, sum: 3717746261721933396 },
+        ScaleCase { scale_x: 0.25, scale_y: 0.5, width: 33, height: 52, sum: 12088601750881095625 },
+        // Interpolation with sharpening, from just above 0.7 up to and including `1.4f32`.
+        ScaleCase { scale_x: 0.70000005, scale_y: 0.70000005, width: 92, height: 72, sum: 1922430495261470319 },
+        ScaleCase { scale_x: 0.85, scale_y: 0.85, width: 111, height: 88, sum: 2539947007664517676 },
+        ScaleCase { scale_x: 0.3, scale_y: 0.9, width: 39, height: 93, sum: 11305753890512518618 },
+        ScaleCase { scale_x: 1.0, scale_y: 0.5, width: 131, height: 52, sum: 1020200801479816918 },
+        ScaleCase { scale_x: 1.0, scale_y: 1.2, width: 131, height: 124, sum: 193943640369100743 },
+        ScaleCase { scale_x: 1.4, scale_y: 1.4, width: 183, height: 144, sum: 11527081559067857913 },
+        // Interpolation alone.
+        ScaleCase { scale_x: 1.4000001, scale_y: 1.4000001, width: 183, height: 144, sum: 5222299163113347702 },
+        ScaleCase { scale_x: 1.7, scale_y: 1.7, width: 223, height: 175, sum: 5213769753456271473 },
+        ScaleCase { scale_x: 2.6, scale_y: 0.4, width: 341, height: 41, sum: 12546839699234463804 },
+        ScaleCase { scale_x: 2.0, scale_y: 2.0, width: 262, height: 206, sum: 6357909879295814686 },
+        ScaleCase { scale_x: 4.0, scale_y: 4.0, width: 524, height: 412, sum: 7421483110594315578 },
+        ScaleCase { scale_x: 2.0, scale_y: 4.0, width: 262, height: 412, sum: 13884582861900472284 },
+    ]
+    for case in cases {
+        let label = "${case.scale_x} x ${case.scale_y}"
+        let got = gray.scaled(case.scale_x, case.scale_y)?
+        std.test.assert_eq("$label: width", got.width, case.width)
+        std.test.assert_eq("$label: height", got.height, case.height)
+        std.test.assert_eq("$label: pixels", gray_checksum(got), case.sum)
+    }
+}
+
+test "color scaling matches Leptonica 1.87.0" {
+    let color = parity_image_rgb()
+    let to_line = 36.0f32 / 103.0f32
+    let cases = [
+        ScaleCase { scale_x: 0.01, scale_y: 0.01, width: 1, height: 1, sum: 11341837483170777938 },
+        ScaleCase { scale_x: 0.15, scale_y: 0.1, width: 20, height: 10, sum: 12488699000611966012 },
+        ScaleCase { scale_x: to_line, scale_y: to_line, width: 46, height: 36, sum: 2666218028550267286 },
+        ScaleCase { scale_x: 0.25, scale_y: 0.5, width: 33, height: 52, sum: 3401799150447240008 },
+        ScaleCase { scale_x: 0.5, scale_y: 0.5, width: 65, height: 51, sum: 11184369991933640344 },
+        ScaleCase { scale_x: 0.7, scale_y: 0.7, width: 92, height: 72, sum: 6067829325803337208 },
+        ScaleCase { scale_x: 0.85, scale_y: 1.1, width: 111, height: 113, sum: 10901981724820600987 },
+        ScaleCase { scale_x: 1.3, scale_y: 1.3, width: 170, height: 134, sum: 444418640502947091 },
+        ScaleCase { scale_x: 1.9, scale_y: 1.6, width: 249, height: 165, sum: 14265996575302081183 },
+        ScaleCase { scale_x: 2.0, scale_y: 2.0, width: 262, height: 206, sum: 515033696863279850 },
+        ScaleCase { scale_x: 4.0, scale_y: 4.0, width: 524, height: 412, sum: 3377319736828285921 },
+    ]
+    for case in cases {
+        let label = "${case.scale_x} x ${case.scale_y}"
+        let got = color.scaled(case.scale_x, case.scale_y)?
+        std.test.assert_eq("$label: width", got.width, case.width)
+        std.test.assert_eq("$label: height", got.height, case.height)
+        std.test.assert_eq("$label: pixels", checksum([p.to_u64() for p in got.pixels]), case.sum)
+    }
+}
+
+test "scaling by exactly one copies the image" {
+    let gray = parity_image()
+    let same = gray.scaled(1.0f32, 1.0f32)?
+    assert same.width == gray.width && same.height == gray.height && same.pixels == gray.pixels
+    // Sharpening applies whenever the scale differs from one, even if the size does not.
+    let almost = gray.scaled(1.0000001f32, 1.0f32)?
+    assert almost.width == gray.width && almost.height == gray.height && almost.pixels != gray.pixels
+}
+
+test "images of one and two pixels a side scale like Leptonica" {
+    let dot = GrayImage.filled(1, 1, 77u8)?
+    assert_scaled(dot, 0.01f32, 1, [77])?
+    assert_scaled(dot, 0.6f32, 1, [77])?
+    assert_scaled(dot, 2.0f32, 2, [77, 77, 77, 77])?
+    assert_scaled(dot, 3.0f32, 3, [77, 77, 77, 77, 77, 77, 77, 77, 77])?
+
+    let square = GrayImage.from_raw(2, 2, [10u8, 80, 160, 240])?
+    // Too small for a box of 100 pixels, so only the center remains.
+    assert_scaled(square, 0.01f32, 1, [240])?
+    assert_scaled(square, 0.5f32, 1, [122])?
+    // The single area reaches the last row, which copies the top left pixel.
+    assert_scaled(square, 0.6f32, 1, [10])?
+    assert_scaled(square, 0.8f32, 2, [10, 80, 160, 240])?
+    assert_scaled(square, 1.5f32, 3, [10, 54, 80, 104, 151, 180, 160, 210, 240])?
+    assert_scaled(square, 2.0f32, 4, [10, 45, 80, 80, 85, 122, 160, 160, 160, 200, 240, 240, 160, 200, 240, 240])?
+}
+
+test "sharpening leaves a border and stops at black and white" {
+    // One light pixel in the middle of a dark 5x5 square.
+    let gray = GrayImage.filled(5, 5, 0u8)?
+    gray.set_pixel(2, 2, 200u8)
+    let sharpened: Vec<u8> = Vec.filled(25, 0u8)
+    // 200 + 0.4 * (200 - 200 / 25) = 276.8, past white.
+    sharpened[12] = 255u8
+    assert_scaled(gray, 0.99f32, 5, sharpened)?
+    // Only the pixel at (2, 2) is at least two pixels from every edge.
+    let grown: Vec<u8> = Vec.filled(36, 0u8)
+    grown[14] = 105u8
+    grown[15] = 84u8
+    grown[20] = 84u8
+    grown[21] = 66u8
+    assert_scaled(gray, 1.1f32, 6, grown)?
+    assert_scaled(gray, 0.6f32, 3, [0, 0, 0, 0, 82, 0, 0, 0, 0])?
+
+    let line = GrayImage.from_raw(6, 1, [0u8, 50, 100, 150, 200, 250])?
+    assert line.scaled(0.65f32, 0.65f32)?.pixels == [0u8, 50, 150, 200]
+    assert line.scaled(0.5f32, 1.0f32)?.pixels == [0u8, 100, 200]
+    assert line.scaled(1.2f32, 1.0f32)?.pixels == [0u8, 41, 84, 128, 169, 213, 250]
+}
+
+test "gray and color scale alike, and uniform images stay uniform" {
+    let gray = parity_image()
+    let color = gray.to_rgb()
+    let flat = GrayImage.filled(67, 41, 200u8)?
+    for scale in [0.015f32, 0.03, 0.25, 0.35, 0.5, 0.69, 0.95, 1.3, 2.0, 2.7, 4.0] {
+        assert color.scaled(scale, scale)?.pixels == gray.scaled(scale, scale)?.to_rgb().pixels
+        for p in flat.scaled(scale, scale)?.pixels {
+            assert p == 200u8
+        }
+    }
+}
+
+test "scaling rejects unusable scales and sizes" {
+    let gray = GrayImage.filled(100, 100, 9u8)?
+    let color = gray.to_rgb()
+    for bad in [0.0f32, -0.5, std.f32.from_bits(0x7fc0_0000), std.f32.from_bits(0x7f80_0000), std.f32.from_bits(0xff80_0000)] {
+        assert (try gray.scaled(bad, 1.0f32)) is .Err(.InvalidScale)
+        assert (try gray.scaled(1.0f32, bad)) is .Err(.InvalidScale)
+        assert (try color.scaled(bad, 0.5f32)) is .Err(.InvalidScale)
+        assert (try color.scaled(0.5f32, bad)) is .Err(.InvalidScale)
+    }
+
+    // A side of the result rounds to nothing.
+    let dot = GrayImage.filled(1, 1, 77u8)?
+    assert (try dot.scaled(0.4f32, 0.4f32)) is .Err(.EmptyImage)
+    assert (try dot.scaled(0.4f32, 2.0f32)) is .Err(.EmptyImage)
+    assert (try dot.scaled(0.5f32, 0.5f32)) is .Err(.EmptyImage)
+    // Half a pixel rounds up, but the f32 just below it must not.
+    assert (try dot.scaled(0.49999997f32, 0.49999997f32)) is .Err(.EmptyImage)
+    assert_scaled(dot, 0.5000001f32, 1, [77])?
+    assert (try GrayImage.filled(2, 2, 77u8)?.scaled(0.25f32, 0.25f32)) is .Err(.EmptyImage)
+    let hollow = GrayImage { width: 0, height: 5, pixels: [] }
+    assert (try hollow.scaled(0.01f32, 0.01f32)) is .Err(.EmptyImage)
+
+    // Results that Leptonica refuses to allocate: 2.5 GB, and rows of too many words.
+    assert (try gray.scaled(500.0f32, 500.0f32)) is .Err(.PixelLimitExceeded { width: 50000, height: 50000 })
+    assert (try color.scaled(250.0f32, 250.0f32)) is .Err(.PixelLimitExceeded { width: 25000, height: 25000 })
+    assert (try gray.scaled(700000.0f32, 0.5f32)) is .Err(.PixelLimitExceeded { .. })
+    assert (try gray.scaled(std.f32.from_bits(0x7f7f_ffff), 1.0f32)) is .Err(.PixelLimitExceeded { .. })
+    assert (try gray.scaled(1.0f32, 1.0e30f32)) is .Err(.PixelLimitExceeded { .. })
+}
