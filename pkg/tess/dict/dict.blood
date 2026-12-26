@@ -1,0 +1,435 @@
+namespace tess.dict
+
+/// Most positions tracked for one word. Real dictionaries need a handful; the cap keeps a
+/// crafted model from growing the state with every character.
+pub const MAX_DAWG_POSITIONS: u64 = 256
+
+/// Scripts written without spaces between words.
+priv const UNSPACED_SCRIPTS: [str; 5] = ["Han", "Thai", "Hangul", "Hiragana", "Katakana"]
+
+/// Where a partly read word stands in the dictionary.
+///
+/// - `dawg_index < 0`: still in the leading punctuation; `punc_ref` is the last edge taken.
+/// - `dawg_index >= 0`: inside that graph, with `dawg_ref` the last edge taken there. If
+///   `punc_index >= 0`, `punc_ref` marks where trailing punctuation would resume.
+/// - `back_to_punc`: the core word has ended and trailing punctuation is being read.
+@derive(Copy, Eq, Hash, Show)
+pub struct DawgPosition {
+    pub dawg_index: i32
+    pub dawg_ref: i64
+    pub punc_index: i32
+    pub punc_ref: i64
+    pub back_to_punc: bool
+}
+
+/// Outcome of extending a word by one character.
+@derive(Copy, Eq, Show)
+pub struct LetterVerdict {
+    /// Best source that still accepts the word, or `NoPerm` if none does.
+    pub permuter: PermuterKind
+    /// True if the word may end at this character.
+    pub valid_end: bool
+}
+
+/// Dictionary of one language: a set of word graphs, tied together by a punctuation graph.
+///
+/// It copies the character properties it needs, so it does not borrow the `Unicharset`.
+pub struct Dict {
+    priv dawgs: Vec<Dawg>
+    /// Position in `dawgs` of the punctuation graph.
+    priv punc_index: Option<u64>
+    /// Graphs that may follow leading punctuation: words and numbers.
+    priv core_indices: Vec<u64>
+    /// `tess.data.PROP_*` flags by unichar id.
+    priv properties: Vec<u32>
+    /// By unichar id, true for characters of scripts written with spaces.
+    priv is_spaced: Vec<bool>
+    priv is_spaced_language: bool
+}
+
+/// Dictionary without any word graphs, accepting nothing.
+pub fn Dict.new(unicharset: tess.data.Unicharset) -> Dict {
+    let unspaced = [
+        id
+        for id in [unicharset.script_id(name) for name in UNSPACED_SCRIPTS]
+        if id.is_some()
+    ]
+    let properties: Vec<u32> = Vec.with_capacity(unicharset.len())
+    let is_spaced: Vec<bool> = Vec.with_capacity(unicharset.len())
+    for id in 0..unicharset.len() {
+        if unicharset.entry(id.to_u32()) is .Some(entry) {
+            properties.push(entry.properties)
+            is_spaced.push(!unspaced.contains(.Some(entry.script_id)))
+        }
+    }
+    Dict {
+        dawgs: []
+        punc_index: .None
+        core_indices: []
+        properties
+        is_spaced
+        // The reference leaves out Hangul and Hiragana here.
+        is_spaced_language: unicharset.script_id("Han").is_none()
+            && unicharset.script_id("Katakana").is_none()
+            && unicharset.script_id("Thai").is_none()
+    }
+}
+
+/// Loads the LSTM punctuation, word, and number graphs that `td` contains (`Dict::LoadLSTM`).
+/// A model without any of them gives an empty dictionary; a corrupt one fails.
+pub fn Dict.load_lstm(td: tess.data.Tessdata, unicharset: tess.data.Unicharset) -> Dict fails { Error } {
+    let d = Dict.new(unicharset)
+    d.load_component(td, .LstmPuncDawg, .Punctuation, .PuncPerm)?
+    d.load_component(td, .LstmSystemDawg, .Word, .SystemDawg)?
+    d.load_component(td, .LstmNumberDawg, .Number, .NumberPerm)?
+    d
+}
+
+priv fn Dict.load_component(
+    mut d: Dict,
+    td: tess.data.Tessdata,
+    component: tess.data.ComponentKind,
+    kind: DawgKind,
+    permuter: PermuterKind,
+) fails { Error } {
+    if td.has_component(component) {
+        let reader = lift(try td.reader(component))?
+        d.add_dawg(.Squished(SquishedDawg.from_reader(reader, kind, permuter)?))
+    }
+}
+
+/// Adds a word graph.
+pub fn Dict.add_dawg(mut d: Dict, move dawg: Dawg) {
+    let index = d.dawgs.len()
+    match dawg.kind() {
+        .Punctuation => d.punc_index = .Some(index)
+        .Word | .Number => d.core_indices.push(index)
+        .Pattern => {}
+    }
+    d.dawgs.push(move dawg)
+}
+
+/// Adds the lines of `text` as user words. `unicharset` must be the one this dictionary was
+/// created with.
+pub fn Dict.add_user_words(mut d: Dict, text: str, unicharset: tess.data.Unicharset) -> ListSummary {
+    let words = Trie.new(unicharset.len().to_u32(), .Word, .UserDawg)
+    let summary = words.add_word_list(text, unicharset)
+    d.add_dawg(.Dynamic(move words))
+    summary
+}
+
+/// Adds the lines of `text` as user patterns; see `Trie.add_pattern_list` for their syntax.
+/// `unicharset` must be the one this dictionary was created with.
+pub fn Dict.add_user_patterns(
+    mut d: Dict,
+    text: str,
+    unicharset: tess.data.Unicharset,
+) -> ListSummary {
+    let patterns = Trie.new(unicharset.len().to_u32(), .Pattern, .UserPattern)
+    let summary = patterns.add_pattern_list(text, unicharset)
+    d.add_dawg(.Dynamic(move patterns))
+    summary
+}
+
+/// Number of word graphs.
+pub fn Dict.len(d: Dict) -> u64 {
+    d.dawgs.len()
+}
+
+/// True if there are no word graphs, so beam search should run without a dictionary.
+pub fn Dict.is_empty(d: Dict) -> bool {
+    d.dawgs.is_empty()
+}
+
+/// Borrows the word graph a `DawgPosition` index refers to.
+pub fn Dict.dawg(d: Dict, index: u64) -> Option<view Dawg> {
+    d.dawgs.get_view(index)
+}
+
+/// True if this language separates words with spaces (`IsSpaceDelimitedLang`).
+pub fn Dict.is_spaced_language(d: Dict) -> bool {
+    d.is_spaced_language
+}
+
+/// True if words in the script of `unichar_id` are separated by spaces
+/// (`UNICHARSET::IsSpaceDelimited`). Unknown ids count as spaced.
+pub fn Dict.is_spaced(d: Dict, unichar_id: u32) -> bool {
+    let id = unichar_id.to_u64()
+    id >= d.is_spaced.len() || d.is_spaced[id]
+}
+
+/// Positions from which a new word may start (`Dict::default_dawgs`). User patterns are left
+/// out if `suppress_patterns`.
+pub fn Dict.init_active_dawgs(d: Dict, suppress_patterns: bool) -> Vec<DawgPosition> {
+    // Words and numbers are reached through the punctuation graph if it allows no punctuation.
+    let has_bare_punctuation = false
+    if d.punc_index is .Some(index) {
+        has_bare_punctuation = d.dawgs[index].edge_char_of(0, PATTERN_UNICHAR_ID, true) != NO_EDGE
+    }
+    let active: Vec<DawgPosition> = []
+    for i in 0..d.dawgs.len() {
+        let starts_alone = match d.dawgs[i].kind() {
+            .Punctuation => {
+                active.push(DawgPosition {
+                    dawg_index: -1
+                    dawg_ref: NO_EDGE
+                    punc_index: i.to_i32()
+                    punc_ref: NO_EDGE
+                    back_to_punc: false
+                })
+                false
+            }
+            .Word | .Number => !has_bare_punctuation
+            .Pattern => !suppress_patterns
+        }
+        if starts_alone {
+            active.push(DawgPosition {
+                dawg_index: i.to_i32()
+                dawg_ref: NO_EDGE
+                punc_index: -1
+                punc_ref: NO_EDGE
+                back_to_punc: false
+            })
+        }
+    }
+    active
+}
+
+/// Extends a word standing at `active` by `unichar_id` and fills `updated` with the positions
+/// reached (`Dict::def_letter_is_okay`).
+///
+/// `permuter` is the verdict for the word so far, or `NoPerm` at its start; beam search always
+/// passes `NoPerm`. With `word_end`, only positions where the word can finish are kept. If the
+/// verdict is `NoPerm`, the word is not in the dictionary.
+pub fn Dict.def_letter_is_okay(
+    d: Dict,
+    active: [DawgPosition],
+    permuter: PermuterKind,
+    unichar_id: u32,
+    word_end: bool,
+    mut updated: Vec<DawgPosition>,
+) -> LetterVerdict {
+    updated.clear()
+    if unichar_id == PATTERN_UNICHAR_ID || unichar_id.to_u64() >= d.properties.len() {
+        return LetterVerdict { permuter: .NoPerm, valid_end: false }
+    }
+    let step = LetterVerdict { permuter: .NoPerm, valid_end: false }
+    for pos in active {
+        if pos.dawg_index < 0 {
+            d.step_leading_punctuation(pos, unichar_id, word_end, mut step, mut updated)
+            continue
+        }
+        d.step_trailing_punctuation(pos, unichar_id, word_end, mut step, mut updated)
+        if pos.back_to_punc {
+            continue
+        }
+        match d.dawgs[pos.dawg_index.to_u64()] {
+            .Dynamic(trie) if trie.kind() is .Pattern => {
+                d.step_pattern(trie, pos, unichar_id, word_end, mut step, mut updated)
+            }
+            _ => d.step_word(pos, unichar_id, word_end, mut step, mut updated)
+        }
+    }
+    // Trailing punctuation keeps the core word's verdict.
+    let replaces = permuter is .NoPerm
+        || step.permuter is .NoPerm
+        || (!(step.permuter is .PuncPerm) && !(permuter is .CompoundPerm))
+    if !replaces {
+        step.permuter = permuter
+    }
+    step
+}
+
+/// No core word yet: start one after the punctuation read so far, or read more punctuation.
+priv fn Dict.step_leading_punctuation(
+    d: Dict,
+    pos: DawgPosition,
+    unichar_id: u32,
+    word_end: bool,
+    mut step: LetterVerdict,
+    mut updated: Vec<DawgPosition>,
+) {
+    if pos.punc_index < 0 {
+        return
+    }
+    let punc = d.dawgs[pos.punc_index.to_u64()]
+    let punc_node = next_start(punc, pos.punc_ref)
+    let core_slot = punc.edge_char_of(punc_node, PATTERN_UNICHAR_ID, word_end)
+    if core_slot != NO_EDGE {
+        for index in d.core_indices {
+            let dawg = d.dawgs[index]
+            let edge = dawg.edge_char_of(0, d.char_for_dawg(unichar_id, dawg.kind()), word_end)
+            if edge == NO_EDGE {
+                continue
+            }
+            let reached = DawgPosition { dawg_index: index.to_i32(), dawg_ref: edge, punc_ref: core_slot, ..pos }
+            push_unique(mut updated, reached)
+            step.raise(dawg.permuter())
+            step.valid_end = step.valid_end || (dawg.end_of_word(edge) && punc.end_of_word(core_slot))
+        }
+    }
+    let punc_edge = punc.edge_char_of(punc_node, unichar_id, word_end)
+    if punc_edge != NO_EDGE {
+        push_unique(mut updated, DawgPosition { punc_ref: punc_edge, ..pos })
+        step.raise(.PuncPerm)
+        step.valid_end = step.valid_end || punc.end_of_word(punc_edge)
+    }
+}
+
+/// The core word may end here: go on with trailing punctuation.
+priv fn Dict.step_trailing_punctuation(
+    d: Dict,
+    pos: DawgPosition,
+    unichar_id: u32,
+    word_end: bool,
+    mut step: LetterVerdict,
+    mut updated: Vec<DawgPosition>,
+) {
+    let dawg = d.dawgs[pos.dawg_index.to_u64()]
+    if pos.punc_index < 0 || !dawg.end_of_word(pos.dawg_ref) {
+        return
+    }
+    let punc = d.dawgs[pos.punc_index.to_u64()]
+    let punc_edge = punc.edge_char_of(next_start(punc, pos.punc_ref), unichar_id, word_end)
+    if punc_edge != NO_EDGE {
+        push_unique(mut updated, DawgPosition { punc_ref: punc_edge, back_to_punc: true, ..pos })
+        step.raise(dawg.permuter())
+        step.valid_end = step.valid_end || punc.end_of_word(punc_edge)
+    }
+}
+
+/// Reads the next character of a core word or number.
+priv fn Dict.step_word(
+    d: Dict,
+    pos: DawgPosition,
+    unichar_id: u32,
+    word_end: bool,
+    mut step: LetterVerdict,
+    mut updated: Vec<DawgPosition>,
+) {
+    let dawg = d.dawgs[pos.dawg_index.to_u64()]
+    let node = next_start(dawg, pos.dawg_ref)
+    let edge = dawg.edge_char_of(node, d.char_for_dawg(unichar_id, dawg.kind()), word_end)
+    if edge == NO_EDGE {
+        return
+    }
+    let punctuation_may_end = pos.punc_index < 0
+        || d.dawgs[pos.punc_index.to_u64()].end_of_word(pos.punc_ref)
+    if word_end && !punctuation_may_end {
+        return
+    }
+    step.raise(dawg.permuter())
+    step.valid_end = step.valid_end || (dawg.end_of_word(edge) && punctuation_may_end)
+    push_unique(mut updated, DawgPosition { dawg_ref: edge, back_to_punc: false, ..pos })
+}
+
+/// Reads the next character of a user pattern, trying the character itself and each class it
+/// belongs to (`Dict::ProcessPatternEdges`).
+priv fn Dict.step_pattern(
+    d: Dict,
+    trie: Trie,
+    pos: DawgPosition,
+    unichar_id: u32,
+    word_end: bool,
+    mut step: LetterVerdict,
+    mut updated: Vec<DawgPosition>,
+) {
+    let node: i64 = if pos.dawg_ref == NO_EDGE { 0 } else { trie.next_node(pos.dawg_ref) }
+    if node == 0 && pos.dawg_ref != NO_EDGE {
+        node = NO_EDGE
+    }
+    let candidates: Vec<u32> = [unichar_id]
+    trie.push_class_ids(d.properties[unichar_id.to_u64()], mut candidates)
+    for candidate in candidates {
+        let onward = trie.edge_char_of(node, candidate, word_end)
+        let repeated = trie.pattern_loop_edge(pos.dawg_ref, candidate, word_end)
+        for edge in [onward, repeated] {
+            if edge != NO_EDGE {
+                step.raise(trie.permuter())
+                step.valid_end = step.valid_end || trie.end_of_word(edge)
+                push_unique(mut updated, DawgPosition { dawg_ref: edge, ..pos })
+            }
+        }
+    }
+}
+
+/// Looks up `ids` with any surrounding punctuation. Returns the source that accepts it, or
+/// `NoPerm`; numbers are not accepted.
+pub fn Dict.valid_word(d: Dict, ids: [u32]) -> PermuterKind {
+    let permuter = d.permuter_of(ids)
+    if permuter.is_valid_word(false) { permuter } else { .NoPerm }
+}
+
+/// Like `Dict.valid_word`, but also accepts numbers, returning `NumberPerm`.
+pub fn Dict.valid_word_or_number(d: Dict, ids: [u32]) -> PermuterKind {
+    let permuter = d.permuter_of(ids)
+    if permuter.is_valid_word(true) { permuter } else { .NoPerm }
+}
+
+/// True if the punctuation around and inside `ids` follows a known pattern. Any run of letters
+/// and digits counts as one word (`Dict::valid_punctuation`).
+pub fn Dict.valid_punctuation(d: Dict, ids: [u32]) -> bool {
+    let .Some(index) = d.punc_index else {
+        return false
+    }
+    let pattern: Vec<u32> = []
+    for id in ids {
+        if id.to_u64() >= d.properties.len() {
+            return false
+        }
+        let flags = d.properties[id.to_u64()]
+        if (flags & tess.data.PROP_PUNCTUATION) != 0 {
+            pattern.push(id)
+        } else if (flags & (tess.data.PROP_ALPHA | tess.data.PROP_DIGIT)) == 0 {
+            return false
+        } else if pattern.is_empty() || pattern[pattern.len() - 1] != PATTERN_UNICHAR_ID {
+            pattern.push(PATTERN_UNICHAR_ID)
+        }
+    }
+    d.dawgs[index].word_in_dawg(pattern)
+}
+
+/// Runs the state machine over a whole word.
+priv fn Dict.permuter_of(d: Dict, ids: [u32]) -> PermuterKind {
+    let active = d.init_active_dawgs(false)
+    let updated: Vec<DawgPosition> = []
+    let permuter = PermuterKind.NoPerm
+    for i in 0..ids.len() {
+        let verdict = d.def_letter_is_okay(active, permuter, ids[i], i + 1 == ids.len(), mut updated)
+        permuter = verdict.permuter
+        if permuter is .NoPerm {
+            break
+        }
+        std.mem.swap(mut active, mut updated)
+    }
+    permuter
+}
+
+/// Id to look up in a graph of this kind: number graphs hold one id for all digits.
+priv fn Dict.char_for_dawg(d: Dict, unichar_id: u32, kind: DawgKind) -> u32 {
+    let is_digit = (d.properties[unichar_id.to_u64()] & tess.data.PROP_DIGIT) != 0
+    if kind is .Number && is_digit { PATTERN_UNICHAR_ID } else { unichar_id }
+}
+
+/// Keeps the greatest permuter seen.
+priv fn LetterVerdict.raise(mut step: LetterVerdict, permuter: PermuterKind) {
+    if permuter > step.permuter {
+        step.permuter = permuter
+    }
+}
+
+/// Node to search after `edge_ref`: the root at the start of a word, and `NO_EDGE` where no
+/// longer word continues (`Dict::GetStartingNode`).
+priv fn next_start(dawg: Dawg, edge_ref: i64) -> i64 {
+    if edge_ref == NO_EDGE {
+        return 0
+    }
+    let node = dawg.next_node(edge_ref)
+    if node == 0 { NO_EDGE } else { node }
+}
+
+priv fn push_unique(mut positions: Vec<DawgPosition>, pos: DawgPosition) {
+    if positions.len() < MAX_DAWG_POSITIONS && !positions.contains(pos) {
+        positions.push(pos)
+    }
+}

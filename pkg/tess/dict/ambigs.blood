@@ -1,0 +1,291 @@
+namespace tess.dict
+
+/// Longest side of an ambiguity in unichars.
+pub const MAX_AMBIG_LEN: u64 = 10
+
+/// What to do when the misread text turns up (`AmbigType`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AmbigKind {
+    /// Only makes the word suspicious.
+    NotAmbig
+    /// Always replace the misread text.
+    Replace
+    /// Offer the correct unichar as an alternative (one to one).
+    Definite
+    /// Compare both shapes again (one to one).
+    Similar
+    /// Both sides differ only in case (one to one).
+    Case
+}
+
+/// One entry: `wrong` as recognized may stand for `correct` on the page.
+pub struct AmbigSpec {
+    pub wrong: Vec<u32>
+    pub correct: Vec<u32>
+    pub correct_text: str
+    pub kind: AmbigKind
+}
+
+/// Parsed `unicharambigs` table, grouped by the first unichar of the misread text.
+pub struct UnicharAmbigs {
+    priv version: u64
+    priv replace: Vec<Vec<AmbigSpec>>
+    priv dangerous: Vec<Vec<AmbigSpec>>
+    priv definite: Vec<Vec<u32>>
+    priv skipped: u64
+}
+
+/// Parses a `unicharambigs` component (`UnicharAmbigs::LoadUnicharAmbigs`).
+///
+/// The first line may give a version as `v<N>`; without it the file is version 0.
+/// - Version 0: `<count> <wrong unichars> <count> <correct unichars>`, split by spaces or tabs.
+/// - Version 1: the same, followed by the `AmbigKind` as a number.
+/// - Version 2 and up: `<wrong text> <correct text> <kind>`.
+///
+/// Entries naming characters outside `unicharset` are skipped, since models ship tables that
+/// cover more characters than they know. `skipped()` counts them.
+pub fn UnicharAmbigs.parse(
+    bytes: [u8],
+    unicharset: tess.data.Unicharset,
+) -> UnicharAmbigs fails { Error } {
+    let ambigs = UnicharAmbigs {
+        version: 0
+        replace: [Vec.new() for _ in 0..unicharset.len()]
+        dangerous: [Vec.new() for _ in 0..unicharset.len()]
+        definite: [Vec.new() for _ in 0..unicharset.len()]
+        skipped: 0
+    }
+    let r = tess.data.Reader.new(bytes)
+    let line: u64 = 0
+    while r.next_line_bytes() is .Some(raw) {
+        line += 1
+        let text = try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            std.Malformed { .. } => fail .MalformedAmbigs { line, reason: "invalid UTF-8" }
+        }
+        if line == 1 && text.starts_with("v") {
+            ambigs.version = parse_number(text[1..text.len()].trim(), line, "version is not a number")?
+            continue
+        }
+        let fields = split_fields(text)
+        if fields.is_empty() {
+            continue
+        }
+        let parsed = if ambigs.version > 1 {
+            parse_text_entry(unicharset, fields, line)?
+        } else {
+            parse_counted_entry(unicharset, fields, line, ambigs.version == 1)?
+        }
+        match move parsed {
+            .Some(spec) => ambigs.insert(unicharset, move spec)
+            .None => ambigs.skipped += 1
+        }
+    }
+    ambigs
+}
+
+/// Version given by the file.
+pub fn UnicharAmbigs.version(a: UnicharAmbigs) -> u64 {
+    a.version
+}
+
+/// Number of entries left out because they name characters outside the unicharset.
+pub fn UnicharAmbigs.skipped(a: UnicharAmbigs) -> u64 {
+    a.skipped
+}
+
+/// Number of entries kept.
+pub fn UnicharAmbigs.len(a: UnicharAmbigs) -> u64 {
+    let total: u64 = 0
+    for table in [a.replace.view_of(), a.dangerous.view_of()] {
+        for specs in table {
+            total += specs.len()
+        }
+    }
+    total
+}
+
+/// True if no entries were kept.
+pub fn UnicharAmbigs.is_empty(a: UnicharAmbigs) -> bool {
+    a.len() == 0
+}
+
+/// Entries of kind `Replace` whose misread text starts with `unichar_id`, sorted by it.
+pub fn UnicharAmbigs.replacements(a: UnicharAmbigs, unichar_id: u32) -> [AmbigSpec] {
+    a.replace[unichar_id.to_u64()]
+}
+
+/// All other entries whose misread text starts with `unichar_id`, sorted by it.
+pub fn UnicharAmbigs.dangerous(a: UnicharAmbigs, unichar_id: u32) -> [AmbigSpec] {
+    a.dangerous[unichar_id.to_u64()]
+}
+
+/// Unichars always offered as alternatives to `unichar_id` (`OneToOneDefiniteAmbigs`).
+pub fn UnicharAmbigs.definite(a: UnicharAmbigs, unichar_id: u32) -> [u32] {
+    a.definite[unichar_id.to_u64()]
+}
+
+/// Files `spec` under its first unichar, dropping exact repeats.
+priv fn UnicharAmbigs.insert(
+    mut a: UnicharAmbigs,
+    unicharset: tess.data.Unicharset,
+    move spec: AmbigSpec,
+) {
+    let first = spec.wrong[0]
+    let is_single = spec.wrong.len() == 1 && spec.correct.len() == 1
+    let alternative = spec.correct[0]
+    let is_definite = is_single && spec.kind is .Definite
+    let replaces = spec.kind is .Replace
+    if is_single && lower_of(unicharset, first) == lower_of(unicharset, alternative) {
+        spec.kind = .Case
+    }
+    let slot = first.to_u64()
+    let added = if replaces {
+        insert_sorted(mut a.replace[slot], move spec)
+    } else {
+        insert_sorted(mut a.dangerous[slot], move spec)
+    }
+    if added && is_definite {
+        a.definite[slot].push(alternative)
+    }
+}
+
+/// Inserts by `wrong`, then `correct`. Returns false if that pair is already present.
+priv fn insert_sorted(mut specs: Vec<AmbigSpec>, move spec: AmbigSpec) -> bool {
+    let at = specs.len()
+    for i in 0..specs.len() {
+        let order = std.slice.cmp(spec.wrong, specs[i].wrong).then(std.slice.cmp(spec.correct, specs[i].correct))
+        if order is .Equal {
+            return false
+        }
+        if order is .Less {
+            at = i
+            break
+        }
+    }
+    specs.push(move spec)
+    let i = specs.len() - 1
+    while i > at {
+        specs.swap(i - 1, i)
+        i -= 1
+    }
+    true
+}
+
+/// Splits at spaces and tabs, ignoring repeats.
+priv fn split_fields(text: str) -> Vec<str> {
+    let fields = text.replace("\t", " ").split(" ")
+    fields.retain { field => !field.is_empty() }
+    fields
+}
+
+/// Parses a version 0 or 1 entry; `.None` means it names an unknown character. Fields are judged
+/// from left to right, because official tables hold entries whose count is wrong after a
+/// character the model does not know, and those must be skipped rather than rejected.
+priv fn parse_counted_entry(
+    unicharset: tess.data.Unicharset,
+    fields: [str],
+    line: u64,
+    has_kind: bool,
+) -> Option<AmbigSpec> fails { Error } {
+    let .Some(wrong) = parse_side(unicharset, fields, 0, line)? else {
+        return .None
+    }
+    let correct_at = wrong.len() + 1
+    let .Some(correct) = parse_side(unicharset, fields, correct_at, line)? else {
+        return .None
+    }
+    let kind_at = correct_at + correct.len() + 1
+    let kind = AmbigKind.NotAmbig
+    if has_kind {
+        if kind_at >= fields.len() {
+            fail .MalformedAmbigs { line, reason: "missing kind" }
+        }
+        kind = parse_kind(fields[kind_at], line)?
+    }
+    let correct_text = ""
+    for field in fields[correct_at + 1..kind_at] {
+        correct_text.push(field)
+    }
+    .Some(AmbigSpec { wrong, correct, correct_text, kind })
+}
+
+/// Parses a unichar count at field `at` and that many unichars after it.
+priv fn parse_side(
+    unicharset: tess.data.Unicharset,
+    fields: [str],
+    at: u64,
+    line: u64,
+) -> Option<Vec<u32>> fails { Error } {
+    if at >= fields.len() {
+        fail .MalformedAmbigs { line, reason: "missing unichar count" }
+    }
+    let count = parse_number(fields[at], line, "unichar count is not a number")?
+    if count == 0 || count > MAX_AMBIG_LEN {
+        fail .MalformedAmbigs { line, reason: "unichar count out of range" }
+    }
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    for i in at + 1..=at + count {
+        if i >= fields.len() {
+            fail .MalformedAmbigs { line, reason: "fewer unichars than announced" }
+        }
+        let .Some(id) = unicharset.id_of(clean_text(fields[i])) else {
+            return .None
+        }
+        ids.push(id)
+    }
+    .Some(ids)
+}
+
+/// Parses a version 2 entry; `.None` means its text cannot be encoded.
+priv fn parse_text_entry(
+    unicharset: tess.data.Unicharset,
+    fields: [str],
+    line: u64,
+) -> Option<AmbigSpec> fails { Error } {
+    if fields.len() != 3 {
+        fail .MalformedAmbigs { line, reason: "expected wrong text, correct text, and kind" }
+    }
+    let kind = parse_kind(fields[2], line)?
+    let .Some(wrong) = encode_text(unicharset, fields[0]) else {
+        return .None
+    }
+    let .Some(correct) = encode_text(unicharset, fields[1]) else {
+        return .None
+    }
+    if wrong.is_empty() || correct.is_empty() {
+        return .None
+    }
+    if wrong.len() > MAX_AMBIG_LEN || correct.len() > MAX_AMBIG_LEN {
+        fail .MalformedAmbigs { line, reason: "too many unichars" }
+    }
+    .Some(AmbigSpec { wrong, correct, correct_text: fields[1].clone(), kind })
+}
+
+priv fn parse_kind(field: str, line: u64) -> AmbigKind fails { Error } {
+    match parse_number(field, line, "kind is not a number")? {
+        0 => .NotAmbig
+        1 => .Replace
+        2 => .Definite
+        3 => .Similar
+        4 => .Case
+        _ => fail .MalformedAmbigs { line, reason: "unknown kind" }
+    }
+}
+
+priv fn parse_number(field: str, line: u64, reason: str) -> u64 fails { Error } {
+    try {
+        std.num.parse_u64(field)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .MalformedAmbigs { line, reason: reason.clone() }
+    }
+}
+
+/// Lowercase form of `id` (`UNICHARSET::to_lower`).
+priv fn lower_of(unicharset: tess.data.Unicharset, id: u32) -> u32 {
+    match unicharset.entry(id) {
+        .Some(entry) if !entry.is_lower() => entry.other_case
+        _ => id
+    }
+}

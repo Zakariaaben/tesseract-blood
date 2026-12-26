@@ -1,0 +1,14 @@
+namespace tess.dict
+
+/// Errors returned while decoding dictionary components.
+@derive(Eq, Show)
+pub enum Error {
+    /// The underlying byte stream or container was unreadable.
+    Data(tess.data.Error)
+    /// The DAWG header held neither 42 nor its byte-swapped form.
+    InvalidDawgMagic { actual: i16 }
+    /// The DAWG header or edge table is inconsistent.
+    InvalidDawg { reason: str }
+    /// A `unicharambigs` line does not follow the declared file version.
+    MalformedAmbigs { line: u64, reason: str }
+}

@@ -1,0 +1,339 @@
+namespace tess.dict
+
+priv const LEFT_TO_RIGHT_MARK: str = "\u{200E}"
+priv const RIGHT_TO_LEFT_MARK: str = "\u{200F}"
+
+/// Overall direction of a word (`StrongScriptDirection`).
+@derive(Copy, Eq, Hash, Show)
+pub enum WordDirection {
+    /// Only digits, punctuation, or other characters without a direction of their own.
+    Neutral
+    LeftToRight
+    RightToLeft
+    /// Holds letters of both directions.
+    Mixed
+}
+
+/// What a bracket's id means in recognized right-to-left text.
+@derive(Copy, Eq, Show)
+pub enum Mirroring {
+    /// The id already names the character to print. LSTM models are trained this way, so the
+    /// reference prints their output unmirrored.
+    Logical
+    /// The id names the shape on the page, where an opening bracket looks like a closing one.
+    Visual
+}
+
+/// One step of a line's reading order.
+@derive(Copy, Eq, Show)
+pub enum OrderItem {
+    /// Read the word at this left-to-right position.
+    Word { index: u64 }
+    /// The following words run against the paragraph direction.
+    MinorRunStart
+    MinorRunEnd
+    /// The word just read mixes both directions.
+    ComplexWord
+}
+
+/// True if `ids` holds a strongly right-to-left character.
+pub fn has_rtl(unicharset: tess.data.Unicharset, ids: [u32]) -> bool {
+    ids.any { id => direction_of(unicharset, id).is_rtl() }
+}
+
+/// Classifies a word by the strong characters it holds. Arabic-Indic digits count as left to
+/// right; European digits count as neither.
+pub fn word_direction(unicharset: tess.data.Unicharset, ids: [u32]) -> WordDirection {
+    let has_ltr = ids.any { id => direction_of(unicharset, id) is .LeftToRight | .ArabicNumber }
+    match (has_ltr, has_rtl(unicharset, ids)) {
+        (false, false) => .Neutral
+        (true, false) => .LeftToRight
+        (false, true) => .RightToLeft
+        (true, true) => .Mixed
+    }
+}
+
+/// Guesses whether a paragraph reads left to right from its words' directions, listed by
+/// position from left to right (`CurrentParagraphIsLtr`).
+///
+/// A right-to-left word at the left end of the first line decides for right to left, then a
+/// left-to-right word at its right end for left to right. Otherwise the majority over
+/// `first_line` and `other_lines` wins, with ties going left to right.
+pub fn is_paragraph_ltr(first_line: [WordDirection], other_lines: [WordDirection]) -> bool {
+    if !first_line.is_empty() {
+        if first_line[0] is .RightToLeft {
+            return false
+        }
+        if first_line[first_line.len() - 1] is .LeftToRight {
+            return true
+        }
+    }
+    let ltr: u64 = 0
+    let rtl: u64 = 0
+    for line in [first_line, other_lines] {
+        for direction in line {
+            if direction is .LeftToRight {
+                ltr += 1
+            } else if direction is .RightToLeft {
+                rtl += 1
+            }
+        }
+    }
+    ltr >= rtl
+}
+
+/// Reading order of a line's words (`CalculateTextlineOrder`). `directions` lists the words by
+/// position from left to right. Runs against the paragraph direction are flipped as a unit.
+pub fn line_order(directions: [WordDirection], paragraph_is_ltr: bool) -> Vec<OrderItem> {
+    let order: Vec<OrderItem> = []
+    let count = directions.len()
+    let major: WordDirection = if paragraph_is_ltr { .LeftToRight } else { .RightToLeft }
+    let minor: WordDirection = if paragraph_is_ltr { .RightToLeft } else { .LeftToRight }
+    // Ranks count words along the paragraph direction.
+    let rank: u64 = 0
+    if !paragraph_is_ltr {
+        if closing_ltr_run(directions) is .Some(left) {
+            order.push(.MinorRunStart)
+            for index in left..count {
+                push_word(mut order, index, directions[index])
+            }
+            order.push(.MinorRunEnd)
+            rank = count - left
+        }
+    }
+    while rank < count {
+        let index = position_of(rank, count, paragraph_is_ltr)
+        if directions[index] != minor {
+            push_word(mut order, index, directions[index])
+            rank += 1
+            continue
+        }
+        // The run reaches up to the last minor word before the next major one.
+        let last = rank
+        let probe = rank
+        while probe < count {
+            let direction = directions[position_of(probe, count, paragraph_is_ltr)]
+            if direction == major {
+                break
+            }
+            if direction == minor {
+                last = probe
+            }
+            probe += 1
+        }
+        order.push(.MinorRunStart)
+        for back in 0..=last - rank {
+            order.push(.Word { index: position_of(last - back, count, paragraph_is_ltr) })
+        }
+        order.push(.MinorRunEnd)
+        rank = last + 1
+    }
+    order
+}
+
+/// Reading order of a word's characters (`CalculateBlobOrder`), as positions into `ids`, which
+/// run from left to right. In right-to-left context the word is read backwards, except that
+/// Latin and European-digit runs such as `14:30` keep their order. Like the reference, it does
+/// not extend that to Arabic-Indic digits next to Arabic letters.
+pub fn symbol_order(
+    unicharset: tess.data.Unicharset,
+    ids: [u32],
+    context_is_ltr: bool,
+) -> Vec<u64> {
+    let count = ids.len()
+    if context_is_ltr {
+        return [i for i in 0..count]
+    }
+    let ltr = ltr_symbols(unicharset, ids)
+    let order: Vec<u64> = Vec.with_capacity(count)
+    let end = count
+    while end > 0 {
+        let start = end - 1
+        if ltr[start] {
+            while start > 0 && ltr[start - 1] {
+                start -= 1
+            }
+        }
+        for i in start..end {
+            order.push(i)
+        }
+        end = start
+    }
+    order
+}
+
+/// Prints a line in reading order (`IterateAndAppendUTF8TextlineText`). `words` holds each
+/// word's ids from left to right as recognized. Words are separated by single spaces, and runs
+/// against the paragraph direction are fenced with U+200E or U+200F marks.
+pub fn logical_text(
+    unicharset: tess.data.Unicharset,
+    words: [Vec<u32>],
+    paragraph_is_ltr: bool,
+    mirroring: Mirroring,
+) -> str {
+    let directions = [word_direction(unicharset, ids) for ids in words]
+    let order = line_order(directions, paragraph_is_ltr)
+    let text = ""
+    let context_is_ltr = paragraph_is_ltr
+    let is_first = true
+    for i in 0..order.len() {
+        match order[i] {
+            .MinorRunStart => context_is_ltr = !paragraph_is_ltr
+            .MinorRunEnd => context_is_ltr = paragraph_is_ltr
+            .ComplexWord => {}
+            .Word { index } => {
+                if !is_first {
+                    text.push(" ")
+                }
+                is_first = false
+                if i > 0 && order[i - 1] is .MinorRunStart {
+                    text.push(direction_mark(context_is_ltr))
+                }
+                push_symbols(mut text, unicharset, words[index], context_is_ltr, mirroring)
+                match last_mark_after(order, i) {
+                    .Some(.ComplexWord) => text.push(direction_mark(context_is_ltr))
+                    .Some(.MinorRunEnd) => text.push(direction_mark(paragraph_is_ltr))
+                    _ => {}
+                }
+            }
+        }
+    }
+    text
+}
+
+/// Turns a word between reading order and left-to-right order by reversing it and swapping each
+/// bracket for its mirror image (`reverse_and_mirror_unichar_ids`).
+pub fn reverse_and_mirror(unicharset: tess.data.Unicharset, ids: [u32]) -> Vec<u32> {
+    let count = ids.len()
+    [mirror_of(unicharset, ids[count - 1 - i]) for i in 0..count]
+}
+
+/// In a right-to-left line, words without direction at the right end belong to a left-to-right
+/// word before them. Returns the position where that run starts.
+priv fn closing_ltr_run(directions: [WordDirection]) -> Option<u64> {
+    let anchor = directions.len()
+    while anchor > 0 && directions[anchor - 1] is .Neutral {
+        anchor -= 1
+    }
+    if anchor == directions.len() || anchor == 0 || !(directions[anchor - 1] is .LeftToRight) {
+        return .None
+    }
+    let left = anchor - 1
+    let probe = left
+    while probe > 0 && !(directions[probe - 1] is .RightToLeft) {
+        probe -= 1
+        if directions[probe] is .LeftToRight {
+            left = probe
+        }
+    }
+    .Some(left)
+}
+
+priv fn position_of(rank: u64, count: u64, paragraph_is_ltr: bool) -> u64 {
+    if paragraph_is_ltr { rank } else { count - 1 - rank }
+}
+
+priv fn push_word(mut order: Vec<OrderItem>, index: u64, direction: WordDirection) {
+    order.push(.Word { index })
+    if direction is .Mixed {
+        order.push(.ComplexWord)
+    }
+}
+
+/// The mark closest before the next word after `at`, if any lies in between.
+priv fn last_mark_after(order: [OrderItem], at: u64) -> Option<OrderItem> {
+    let found: Option<OrderItem> = .None
+    for item in order[at + 1..order.len()] {
+        if item is .Word { .. } {
+            break
+        }
+        found = .Some(item)
+    }
+    found
+}
+
+priv fn push_symbols(
+    mut text: str,
+    unicharset: tess.data.Unicharset,
+    ids: [u32],
+    context_is_ltr: bool,
+    mirroring: Mirroring,
+) {
+    let swaps = mirroring is .Visual && !context_is_ltr
+    let ltr: Vec<bool> = if swaps { ltr_symbols(unicharset, ids) } else { [] }
+    for i in symbol_order(unicharset, ids, context_is_ltr) {
+        let id = if swaps && !ltr[i] { mirror_of(unicharset, ids[i]) } else { ids[i] }
+        if unicharset.entry(id) is .Some(entry) {
+            text.push(entry.text)
+        }
+    }
+}
+
+/// Marks which characters of a word read left to right inside right-to-left context: Latin and
+/// European-digit runs, with the separators and signs belonging to them.
+priv fn ltr_symbols(unicharset: tess.data.Unicharset, ids: [u32]) -> Vec<bool> {
+    let types = [direction_of(unicharset, id) for id in ids]
+    let count = types.len()
+    // One separator between two digits joins the number.
+    for i in 2..count {
+        if types[i - 2] is .EuropeanNumber
+            && types[i] is .EuropeanNumber
+            && types[i - 1] is .EuropeanNumberSeparator | .CommonNumberSeparator {
+            types[i - 1] = .EuropeanNumber
+        }
+    }
+    // So do signs such as `%` and `$` touching the number on either side.
+    for i in 1..count {
+        if types[i] is .EuropeanNumberTerminator && types[i - 1] is .EuropeanNumber {
+            types[i] = .EuropeanNumber
+        }
+    }
+    for back in 1..count {
+        let i = count - 1 - back
+        if types[i] is .EuropeanNumberTerminator && types[i + 1] is .EuropeanNumber {
+            types[i] = .EuropeanNumber
+        }
+    }
+    // Neutral characters count only when enclosed by the run.
+    let ltr: Vec<bool> = Vec.filled(count, false)
+    let start: u64 = 0
+    while start < count {
+        if !(types[start] is .LeftToRight | .EuropeanNumber) {
+            start += 1
+            continue
+        }
+        let end = start + 1
+        let probe = end
+        while probe < count {
+            if types[probe] is .LeftToRight | .EuropeanNumber {
+                end = probe + 1
+            } else if !(types[probe] is .CommonNumberSeparator | .OtherNeutral) {
+                break
+            }
+            probe += 1
+        }
+        for i in start..end {
+            ltr[i] = true
+        }
+        start = end
+    }
+    ltr
+}
+
+priv fn direction_of(unicharset: tess.data.Unicharset, id: u32) -> tess.data.Direction {
+    match unicharset.entry(id) {
+        .Some(entry) => entry.direction
+        .None => .OtherNeutral
+    }
+}
+
+priv fn mirror_of(unicharset: tess.data.Unicharset, id: u32) -> u32 {
+    match unicharset.entry(id) {
+        .Some(entry) => entry.mirror
+        .None => id
+    }
+}
+
+priv fn direction_mark(is_ltr: bool) -> str {
+    if is_ltr { LEFT_TO_RIGHT_MARK } else { RIGHT_TO_LEFT_MARK }
+}

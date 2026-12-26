@@ -1,0 +1,385 @@
+namespace tess.dict
+
+/// Marks the absence of an edge or node reference.
+pub const NO_EDGE: i64 = -1
+
+/// Unichar id standing for "the word goes here" in punctuation graphs and "any digit" in
+/// number graphs. It shares id 0 with the space, so no dictionary word may contain it.
+pub const PATTERN_UNICHAR_ID: u32 = 0
+
+/// Magic number opening every serialized DAWG.
+pub const DAWG_MAGIC: i16 = 42
+
+/// `DAWG_MAGIC` as read with the wrong byte order.
+priv const SWAPPED_DAWG_MAGIC: i16 = 0x2A00
+
+/// Largest edge count accepted from a file.
+pub const MAX_DAWG_EDGES: u64 = 50_000_000
+
+/// Size in bytes of one serialized edge record.
+priv const EDGE_RECORD_SIZE: u64 = 8
+
+/// Role a word graph plays in a dictionary (`DawgType`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DawgKind {
+    Punctuation
+    Word
+    Number
+    Pattern
+}
+
+/// Which source accepted a word (`PermuterType`).
+///
+/// Variants are declared in the reference's numeric order because the state machine keeps the
+/// greatest permuter seen at each step: a dictionary word must outrank its punctuation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PermuterKind {
+    NoPerm
+    PuncPerm
+    TopChoice
+    LowerFreq
+    NumberPerm
+    UserPattern
+    SystemDawg
+    UserDawg
+    FreqDawg
+    CompoundPerm
+}
+
+/// True if words from this source count as valid (`Dict::valid_word_permuter`). Numbers only
+/// count when `numbers_ok`.
+pub fn PermuterKind.is_valid_word(permuter: PermuterKind, numbers_ok: bool) -> bool {
+    match permuter {
+        .SystemDawg | .FreqDawg | .UserDawg | .UserPattern | .CompoundPerm => true
+        .NumberPerm => numbers_ok
+        .NoPerm | .PuncPerm | .TopChoice | .LowerFreq => false
+    }
+}
+
+/// One outgoing edge of a node.
+@derive(Copy, Eq, Show)
+pub struct NodeChild {
+    pub unichar_id: u32
+    pub edge_ref: i64
+}
+
+/// One link of a word graph.
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub unichar_id: u32
+    /// Node this edge leads to; 0 when no longer word continues from it.
+    pub next_node: u64
+    /// "Last edge of its node" in a `SquishedDawg`, "may repeat" in a `Trie`.
+    pub marker: bool
+    /// A word may end here.
+    pub word_end: bool
+}
+
+/// Bit layout of a 64-bit edge record. From the low end: the unichar id, a marker flag, a
+/// backward flag, an end-of-word flag, and the next node. The id field is just wide enough for
+/// the unicharset size, which itself serves as a null character.
+@derive(Copy, Eq, Show)
+pub struct EdgeLayout {
+    priv flag_shift: u64
+    priv letter_mask: u64
+}
+
+priv const MARKER_FLAG: u64 = 1
+priv const BACKWARD_FLAG: u64 = 2
+priv const WORD_END_FLAG: u64 = 4
+priv const FLAG_BITS: u64 = 3
+
+/// Layout for a graph over `unicharset_size` unichars.
+pub fn EdgeLayout.new(unicharset_size: u32) -> EdgeLayout {
+    let flag_shift = 64 - unicharset_size.to_u64().leading_zeros()
+    EdgeLayout { flag_shift, letter_mask: (1u64 << flag_shift) - 1 }
+}
+
+/// Packs a forward edge into a record.
+pub fn EdgeLayout.pack(layout: EdgeLayout, edge: Edge) -> u64 {
+    let marker = if edge.marker { MARKER_FLAG } else { 0 }
+    let word_end = if edge.word_end { WORD_END_FLAG } else { 0 }
+    (edge.next_node << (layout.flag_shift + FLAG_BITS))
+        | ((marker | word_end) << layout.flag_shift)
+        | edge.unichar_id.to_u64()
+}
+
+/// Unichar id stored in `record`.
+pub fn EdgeLayout.unichar_id(layout: EdgeLayout, record: u64) -> u32 {
+    (record & layout.letter_mask).to_u32()
+}
+
+/// Node reached through `record`; 0 when no longer word continues from it.
+pub fn EdgeLayout.next_node(layout: EdgeLayout, record: u64) -> u64 {
+    record >> (layout.flag_shift + FLAG_BITS)
+}
+
+/// True if `record` carries the marker flag.
+pub fn EdgeLayout.has_marker(layout: EdgeLayout, record: u64) -> bool {
+    (record & (MARKER_FLAG << layout.flag_shift)) != 0
+}
+
+/// True if a word may end on `record`.
+pub fn EdgeLayout.ends_word(layout: EdgeLayout, record: u64) -> bool {
+    (record & (WORD_END_FLAG << layout.flag_shift)) != 0
+}
+
+/// True if `record` is a backward link, which only appears in graphs still being reduced.
+pub fn EdgeLayout.is_backward(layout: EdgeLayout, record: u64) -> bool {
+    (record & (BACKWARD_FLAG << layout.flag_shift)) != 0
+}
+
+/// True if `record` is the all-ones next-node value that marks an unused slot.
+pub fn EdgeLayout.is_vacant(layout: EdgeLayout, record: u64) -> bool {
+    record == std.u64.MAX << (layout.flag_shift + FLAG_BITS)
+}
+
+/// Read-only word graph packed into one edge array. A node is the index of its first edge, and
+/// its edges run up to the next marker flag.
+pub struct SquishedDawg {
+    priv kind: DawgKind
+    priv permuter: PermuterKind
+    priv unicharset_size: u32
+    priv layout: EdgeLayout
+    priv records: Vec<u64>
+    priv root_len: u64
+}
+
+/// Reads a DAWG component from the current position of `r` (`read_squished_dawg`).
+///
+/// Layout: magic `i16`, unicharset size `u32`, edge count `u32`, then `u64` edge records. A
+/// byte-swapped magic flips the byte order for the rest of the stream.
+pub fn SquishedDawg.from_reader(
+    r: tess.data.Reader,
+    kind: DawgKind,
+    permuter: PermuterKind,
+) -> SquishedDawg fails { Error } {
+    let stream = r
+    let magic = lift(try stream.next_i16())?
+    if magic == SWAPPED_DAWG_MAGIC {
+        stream.set_big_endian(!stream.is_big_endian())
+    } else if magic != DAWG_MAGIC {
+        fail .InvalidDawgMagic { actual: magic }
+    }
+    let unicharset_size = lift(try stream.next_u32())?
+    let count = lift(try stream.next_u32())?.to_u64()
+    if count > MAX_DAWG_EDGES {
+        fail .InvalidDawg { reason: "edge count exceeds limit" }
+    }
+    if count > stream.remaining() / EDGE_RECORD_SIZE {
+        fail .InvalidDawg { reason: "edge count exceeds remaining data" }
+    }
+    let records: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        records.push(lift(try stream.next_u64())?)
+    }
+    SquishedDawg.from_records(move records, unicharset_size, kind, permuter)?
+}
+
+/// Builds a DAWG from already decoded edge records, rejecting any table that a lookup could
+/// follow out of bounds or scan without end.
+pub fn SquishedDawg.from_records(
+    move records: Vec<u64>,
+    unicharset_size: u32,
+    kind: DawgKind,
+    permuter: PermuterKind,
+) -> SquishedDawg fails { Error } {
+    if unicharset_size == 0 || unicharset_size.to_u64() > tess.data.MAX_UNICHARSET_SIZE {
+        fail .InvalidDawg { reason: "unicharset size out of range" }
+    }
+    if records.is_empty() {
+        fail .InvalidDawg { reason: "no edges" }
+    }
+    let layout = EdgeLayout.new(unicharset_size)
+    check_records(records, layout, unicharset_size)?
+    let root_len: u64 = 0
+    if !layout.is_vacant(records[0]) && !layout.is_backward(records[0]) {
+        root_len = 1
+        while !layout.has_marker(records[root_len - 1]) {
+            root_len += 1
+        }
+    }
+    SquishedDawg { kind, permuter, unicharset_size, layout, records, root_len }
+}
+
+/// Serializes the graph as a little-endian DAWG component.
+pub fn SquishedDawg.to_bytes(d: SquishedDawg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10 + d.records.len() * EDGE_RECORD_SIZE)
+    out.push_u16_le(DAWG_MAGIC.to_u16())
+    out.push_u32_le(d.unicharset_size)
+    out.push_u32_le(d.records.len().to_u32())
+    for record in d.records {
+        out.push_u64_le(record)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Role of this graph.
+pub fn SquishedDawg.kind(d: SquishedDawg) -> DawgKind {
+    d.kind
+}
+
+/// Permuter reported for words found here.
+pub fn SquishedDawg.permuter(d: SquishedDawg) -> PermuterKind {
+    d.permuter
+}
+
+/// Unicharset size the graph was built for.
+pub fn SquishedDawg.unicharset_size(d: SquishedDawg) -> u32 {
+    d.unicharset_size
+}
+
+/// Number of edge records.
+pub fn SquishedDawg.len(d: SquishedDawg) -> u64 {
+    d.records.len()
+}
+
+/// Finds the edge leaving `node` for `unichar_id`, or `NO_EDGE`. With `word_end`, only an edge
+/// that can finish a word matches. The root is sorted by unichar id and searched by bisection;
+/// every other node is scanned.
+pub fn SquishedDawg.edge_char_of(d: SquishedDawg, node: i64, unichar_id: u32, word_end: bool) -> i64 {
+    if node == 0 {
+        return d.root_edge(unichar_id, word_end)
+    }
+    let count = d.records.len()
+    if node < 0 || node.to_u64() >= count || d.layout.is_vacant(d.records[node.to_u64()]) {
+        return NO_EDGE
+    }
+    for i in node.to_u64()..count {
+        let record = d.records[i]
+        if d.layout.unichar_id(record) == unichar_id && (!word_end || d.layout.ends_word(record)) {
+            return i.to_i64()
+        }
+        if d.layout.has_marker(record) {
+            break
+        }
+    }
+    NO_EDGE
+}
+
+priv fn SquishedDawg.root_edge(d: SquishedDawg, unichar_id: u32, word_end: bool) -> i64 {
+    let low: u64 = 0
+    let high = d.root_len
+    while low < high {
+        let mid = (low + high) / 2
+        let record = d.records[mid]
+        let candidate = d.layout.unichar_id(record)
+        if candidate == unichar_id && (!word_end || d.layout.ends_word(record)) {
+            return mid.to_i64()
+        }
+        if unichar_id > candidate {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    NO_EDGE
+}
+
+/// Lists the edges leaving `node`; with `word_end`, only those that can finish a word.
+pub fn SquishedDawg.unichar_ids_of(d: SquishedDawg, node: i64, word_end: bool) -> Vec<NodeChild> {
+    let children: Vec<NodeChild> = []
+    let count = d.records.len()
+    if node < 0 || node.to_u64() >= count || d.layout.is_vacant(d.records[node.to_u64()]) {
+        return children
+    }
+    for i in node.to_u64()..count {
+        let record = d.records[i]
+        if !word_end || d.layout.ends_word(record) {
+            children.push(NodeChild { unichar_id: d.layout.unichar_id(record), edge_ref: i.to_i64() })
+        }
+        if d.layout.has_marker(record) {
+            break
+        }
+    }
+    children
+}
+
+/// Node reached by following `edge_ref`; 0 when no longer word continues from it.
+pub fn SquishedDawg.next_node(d: SquishedDawg, edge_ref: i64) -> i64 {
+    if edge_ref < 0 {
+        return NO_EDGE
+    }
+    d.layout.next_node(d.records[edge_ref.to_u64()]).to_i64()
+}
+
+/// True if a word may end on `edge_ref`.
+pub fn SquishedDawg.end_of_word(d: SquishedDawg, edge_ref: i64) -> bool {
+    edge_ref >= 0 && d.layout.ends_word(d.records[edge_ref.to_u64()])
+}
+
+/// True if `ids` spells a complete word.
+pub fn SquishedDawg.word_in_dawg(d: SquishedDawg, ids: [u32]) -> bool {
+    d.prefix_in_dawg(ids, true)
+}
+
+/// True if some word starts with `ids`, or if `ids` is itself a word when `requires_complete`.
+pub fn SquishedDawg.prefix_in_dawg(d: SquishedDawg, ids: [u32], requires_complete: bool) -> bool {
+    walk_prefix(
+        ids,
+        requires_complete,
+        { node, id, word_end => d.edge_char_of(node, id, word_end) },
+        { edge_ref => d.next_node(edge_ref) },
+    )
+}
+
+/// Follows `ids` from the root through any graph given by its edge lookup and edge target.
+priv fn walk_prefix(
+    ids: [u32],
+    requires_complete: bool,
+    edge_char_of: (i64, u32, bool) -> i64,
+    next_node: i64 -> i64,
+) -> bool {
+    if ids.is_empty() {
+        return !requires_complete
+    }
+    let last = ids.len() - 1
+    let node: i64 = 0
+    for id in ids[0..last] {
+        node = next_node(edge_char_of(node, id, false))
+        // Node 0 here means every word along this edge has ended already.
+        if node <= 0 {
+            return false
+        }
+    }
+    edge_char_of(node, ids[last], requires_complete) != NO_EDGE
+}
+
+/// Checks node lengths, link targets, and forward-run termination in one pass.
+priv fn check_records(records: [u64], layout: EdgeLayout, unicharset_size: u32) fails { Error } {
+    let count = records.len()
+    let run_limit = unicharset_size.to_u64() + 1
+    let since_marker: u64 = 0
+    let in_forward_run = false
+    for record in records {
+        // A node holds at most one edge per unichar id, plus the null character.
+        since_marker += 1
+        if since_marker > run_limit {
+            fail .InvalidDawg { reason: "node has more edges than the unicharset has ids" }
+        }
+        let is_last = layout.has_marker(record)
+        if is_last {
+            since_marker = 0
+        }
+        if !in_forward_run && layout.is_vacant(record) {
+            continue
+        }
+        if layout.next_node(record) >= count {
+            fail .InvalidDawg { reason: "edge points outside the edge table" }
+        }
+        if in_forward_run || !layout.is_backward(record) {
+            in_forward_run = !is_last
+        }
+    }
+    if in_forward_run {
+        fail .InvalidDawg { reason: "last node is not terminated" }
+    }
+}
+
+/// Re-raises a `tess.data` failure as this package's `Error`.
+priv fn lift<T>(move outcome: Result<T, tess.data.Error>) -> T fails { Error } {
+    match move outcome {
+        .Ok(value) => value
+        .Err(e) => fail .Data(e)
+    }
+}

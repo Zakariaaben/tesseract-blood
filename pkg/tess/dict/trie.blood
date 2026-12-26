@@ -1,0 +1,447 @@
+namespace tess.dict
+
+/// Character classes usable in patterns. Each one is stored as the unichar id that follows the
+/// unicharset by its position here.
+priv const CLASS_ALPHA: u32 = 0
+priv const CLASS_DIGIT: u32 = 1
+priv const CLASS_ALPHANUMERIC: u32 = 2
+priv const CLASS_PUNCTUATION: u32 = 3
+priv const CLASS_LOWER: u32 = 4
+priv const CLASS_UPPER: u32 = 5
+priv const CLASS_COUNT: u32 = 6
+
+/// Bits of an edge reference holding the edge's position in its node. A node has at most one
+/// edge per unichar id, so 16 bits always suffice.
+priv const POSITION_BITS: u64 = 16
+
+/// How many lines of a word or pattern list were usable.
+@derive(Copy, Eq, Show)
+pub struct ListSummary {
+    pub accepted: u64
+    pub rejected: u64
+}
+
+/// Growable word graph for user words and user patterns.
+///
+/// An edge reference packs a node index above the edge's position inside that node. In a
+/// pattern trie, an edge's marker flag means that its character may repeat.
+pub struct Trie {
+    priv kind: DawgKind
+    priv permuter: PermuterKind
+    priv unicharset_size: u32
+    /// Edges of each node, sorted by unichar id. Node 0 is the root.
+    priv nodes: Vec<Vec<Edge>>
+}
+
+/// Empty trie over a unicharset of `unicharset_size` ids.
+pub fn Trie.new(unicharset_size: u32, kind: DawgKind, permuter: PermuterKind) -> Trie {
+    Trie { kind, permuter, unicharset_size, nodes: [Vec.new()] }
+}
+
+/// Role of this graph.
+pub fn Trie.kind(t: Trie) -> DawgKind {
+    t.kind
+}
+
+/// Permuter reported for words found here.
+pub fn Trie.permuter(t: Trie) -> PermuterKind {
+    t.permuter
+}
+
+/// Adds the word `ids`. Returns false, leaving the trie unchanged, if the word is empty or
+/// holds an id outside the unicharset.
+pub fn Trie.add_word(mut t: Trie, ids: [u32]) -> bool {
+    let repeats: Vec<bool> = Vec.filled(ids.len(), false)
+    t.add_pattern(ids, repeats)
+}
+
+/// Adds the pattern `ids`, where the character at `i` may repeat if `repeats[i]`. Returns false,
+/// leaving the trie unchanged, if the pattern is empty, holds an unknown id, or differs in
+/// length from `repeats`.
+pub fn Trie.add_pattern(mut t: Trie, ids: [u32], repeats: [bool]) -> bool {
+    let limit = id_count(t.unicharset_size, t.kind)
+    if ids.is_empty() || ids.len() != repeats.len() || ids.any({ id => id >= limit }) {
+        return false
+    }
+    let last = ids.len() - 1
+    let node: u64 = 0
+    for i in 0..last {
+        node = t.extend(node, ids[i], repeats[i])
+    }
+    let at = t.slot_for(node, ids[last])
+    let edge = t.nodes[node][at]
+    t.nodes[node][at] = Edge { marker: edge.marker || repeats[last], word_end: true, ..edge }
+    true
+}
+
+/// Adds every line of `text` that `unicharset` can encode, as `read_and_add_word_list` does.
+/// Words holding right-to-left letters are stored reversed and mirrored, because the recognizer
+/// asks for characters from left to right.
+pub fn Trie.add_word_list(mut t: Trie, text: str, unicharset: tess.data.Unicharset) -> ListSummary {
+    let summary = ListSummary { accepted: 0, rejected: 0 }
+    for raw in text.lines() {
+        let line = without_carriage_return(raw)
+        if line.is_empty() {
+            continue
+        }
+        let accepted = false
+        if encode_text(unicharset, line) is .Some(ids) {
+            accepted = if has_rtl(unicharset, ids) {
+                t.add_word(reverse_and_mirror(unicharset, ids))
+            } else {
+                t.add_word(ids)
+            }
+        }
+        summary = summary.counting(accepted)
+    }
+    summary
+}
+
+/// Adds every line of `text` as a pattern (`read_pattern_list`).
+///
+/// `\c` matches a letter, `\d` a digit, `\n` a letter or digit, `\p` punctuation, `\a` a
+/// lowercase and `\A` an uppercase letter. `\*` lets the character before it repeat, and `\\`
+/// is a plain backslash. Unlike the reference, the escapes also work for models whose
+/// unicharset lacks the backslash.
+pub fn Trie.add_pattern_list(
+    mut t: Trie,
+    text: str,
+    unicharset: tess.data.Unicharset,
+) -> ListSummary {
+    let summary = ListSummary { accepted: 0, rejected: 0 }
+    for raw in text.lines() {
+        let line = without_carriage_return(raw)
+        if line.is_empty() {
+            continue
+        }
+        let accepted = false
+        if parse_pattern(unicharset, line, t.unicharset_size) is .Some(pattern) {
+            accepted = t.add_pattern(pattern.ids, pattern.repeats)
+        }
+        summary = summary.counting(accepted)
+    }
+    summary
+}
+
+/// Finds the edge leaving `node` for `unichar_id`, or `NO_EDGE`. With `word_end`, only an edge
+/// that can finish a word matches.
+pub fn Trie.edge_char_of(t: Trie, node: i64, unichar_id: u32, word_end: bool) -> i64 {
+    if node < 0 || node.to_u64() >= t.nodes.len() {
+        return NO_EDGE
+    }
+    let edges = t.nodes[node.to_u64()].view_of()
+    let at = position_of_id(edges, unichar_id)
+    let found = at < edges.len()
+        && edges[at].unichar_id == unichar_id
+        && (!word_end || edges[at].word_end)
+    if found { edge_ref(node.to_u64(), at) } else { NO_EDGE }
+}
+
+/// Lists the edges leaving `node`; with `word_end`, only those that can finish a word.
+pub fn Trie.unichar_ids_of(t: Trie, node: i64, word_end: bool) -> Vec<NodeChild> {
+    let children: Vec<NodeChild> = []
+    if node < 0 || node.to_u64() >= t.nodes.len() {
+        return children
+    }
+    let edges = t.nodes[node.to_u64()].view_of()
+    for at in 0..edges.len() {
+        if !word_end || edges[at].word_end {
+            children.push(NodeChild {
+                unichar_id: edges[at].unichar_id
+                edge_ref: edge_ref(node.to_u64(), at)
+            })
+        }
+    }
+    children
+}
+
+/// Node reached by following `edge_ref`; 0 when no longer word continues from it.
+pub fn Trie.next_node(t: Trie, edge_ref: i64) -> i64 {
+    if edge_ref < 0 {
+        return NO_EDGE
+    }
+    t.edge_at(edge_ref).next_node.to_i64()
+}
+
+/// True if a word may end on `edge_ref`.
+pub fn Trie.end_of_word(t: Trie, edge_ref: i64) -> bool {
+    edge_ref >= 0 && t.edge_at(edge_ref).word_end
+}
+
+/// Returns `edge_ref` again if its character may repeat and is `unichar_id`, or `NO_EDGE`.
+/// `word_end` must equal the edge's own flag, exactly as in `Trie::pattern_loop_edge`.
+pub fn Trie.pattern_loop_edge(t: Trie, edge_ref: i64, unichar_id: u32, word_end: bool) -> i64 {
+    if edge_ref < 0 {
+        return NO_EDGE
+    }
+    let edge = t.edge_at(edge_ref)
+    let repeats = edge.marker && edge.unichar_id == unichar_id && edge.word_end == word_end
+    if repeats { edge_ref } else { NO_EDGE }
+}
+
+/// True if `ids` spells a complete word.
+pub fn Trie.word_in_trie(t: Trie, ids: [u32]) -> bool {
+    t.prefix_in_trie(ids, true)
+}
+
+/// True if some word starts with `ids`, or if `ids` is itself a word when `requires_complete`.
+pub fn Trie.prefix_in_trie(t: Trie, ids: [u32], requires_complete: bool) -> bool {
+    walk_prefix(
+        ids,
+        requires_complete,
+        { node, id, word_end => t.edge_char_of(node, id, word_end) },
+        { edge_ref => t.next_node(edge_ref) },
+    )
+}
+
+/// Packs the trie into a read-only `SquishedDawg` accepting the same words. Shared endings are
+/// not merged. Fails if the trie is empty or is a pattern trie, whose repeat flags and class ids
+/// the packed form cannot express.
+pub fn Trie.to_squished(t: Trie) -> SquishedDawg fails { Error } {
+    if t.kind is .Pattern {
+        fail .InvalidDawg { reason: "pattern tries cannot be packed" }
+    }
+    let starts: Vec<u64> = Vec.with_capacity(t.nodes.len())
+    let total: u64 = 0
+    for edges in t.nodes {
+        starts.push(total)
+        total += edges.len()
+    }
+    let layout = EdgeLayout.new(t.unicharset_size)
+    let records: Vec<u64> = Vec.with_capacity(total)
+    for edges in t.nodes {
+        for i in 0..edges.len() {
+            let packed = Edge {
+                next_node: starts[edges[i].next_node]
+                marker: i + 1 == edges.len()
+                ..edges[i]
+            }
+            records.push(layout.pack(packed))
+        }
+    }
+    SquishedDawg.from_records(move records, t.unicharset_size, t.kind, t.permuter)?
+}
+
+/// Class ids a pattern may use in place of a unichar with these property flags
+/// (`unichar_id_to_patterns`), offset by `unicharset_size`.
+pub fn Trie.push_class_ids(t: Trie, properties: u32, mut out: Vec<u32>) {
+    let base = t.unicharset_size
+    let is_alpha = (properties & tess.data.PROP_ALPHA) != 0
+    if is_alpha {
+        out.push(base + CLASS_ALPHA)
+        out.push(base + CLASS_ALPHANUMERIC)
+        if (properties & tess.data.PROP_LOWER) != 0 {
+            out.push(base + CLASS_LOWER)
+        } else if (properties & tess.data.PROP_UPPER) != 0 {
+            out.push(base + CLASS_UPPER)
+        }
+    }
+    if (properties & tess.data.PROP_DIGIT) != 0 {
+        out.push(base + CLASS_DIGIT)
+        if !is_alpha {
+            out.push(base + CLASS_ALPHANUMERIC)
+        }
+    }
+    if (properties & tess.data.PROP_PUNCTUATION) != 0 {
+        out.push(base + CLASS_PUNCTUATION)
+    }
+}
+
+/// Makes sure `node` has an edge for `unichar_id` that leads to a further node, and returns
+/// that node.
+priv fn Trie.extend(mut t: Trie, node: u64, unichar_id: u32, repeats: bool) -> u64 {
+    let at = t.slot_for(node, unichar_id)
+    let edge = t.nodes[node][at]
+    if edge.next_node != 0 {
+        t.nodes[node][at] = Edge { marker: edge.marker || repeats, ..edge }
+        return edge.next_node
+    }
+    // If a shorter word ended here, the reference replaces its edge outright, so the longer
+    // word's repeat flag wins over the stored one.
+    let next_node = t.nodes.len()
+    t.nodes[node][at] = Edge { next_node, marker: repeats, ..edge }
+    t.nodes.push(Vec.new())
+    next_node
+}
+
+/// Position of the edge of `node` for `unichar_id`, inserting a blank one if there is none.
+priv fn Trie.slot_for(mut t: Trie, node: u64, unichar_id: u32) -> u64 {
+    let count = t.nodes[node].len()
+    let at = position_of_id(t.nodes[node], unichar_id)
+    if at < count && t.nodes[node][at].unichar_id == unichar_id {
+        return at
+    }
+    t.nodes[node].push(Edge { unichar_id, next_node: 0, marker: false, word_end: false })
+    let i = count
+    while i > at {
+        t.nodes[node].swap(i - 1, i)
+        i -= 1
+    }
+    at
+}
+
+priv fn Trie.edge_at(t: Trie, edge_ref: i64) -> Edge {
+    let position = edge_ref.to_u64() & ((1u64 << POSITION_BITS) - 1)
+    t.nodes[edge_ref.to_u64() >> POSITION_BITS][position]
+}
+
+priv fn edge_ref(node: u64, position: u64) -> i64 {
+    ((node << POSITION_BITS) | position).to_i64()
+}
+
+/// Position of the first edge whose id is at least `unichar_id`.
+priv fn position_of_id(edges: [Edge], unichar_id: u32) -> u64 {
+    edges.partition_point { edge => edge.unichar_id < unichar_id }
+}
+
+priv fn ListSummary.counting(summary: ListSummary, accepted: bool) -> ListSummary {
+    if accepted {
+        ListSummary { accepted: summary.accepted + 1, ..summary }
+    } else {
+        ListSummary { rejected: summary.rejected + 1, ..summary }
+    }
+}
+
+/// Number of ids an edge may carry.
+priv fn id_count(unicharset_size: u32, kind: DawgKind) -> u32 {
+    if kind is .Pattern { unicharset_size + CLASS_COUNT } else { unicharset_size }
+}
+
+priv struct Pattern {
+    priv ids: Vec<u32>
+    priv repeats: Vec<bool>
+}
+
+/// Decodes one pattern line, or returns `.None` for an unknown escape or character.
+priv fn parse_pattern(
+    unicharset: tess.data.Unicharset,
+    line: str,
+    unicharset_size: u32,
+) -> Option<Pattern> {
+    let bytes: [u8] = line
+    let len = bytes.len()
+    let ids: Vec<u32> = []
+    let repeats: Vec<bool> = []
+    let at: u64 = 0
+    while at < len {
+        if bytes[at] == '\\' {
+            if at + 1 == len {
+                return .None
+            }
+            let .Some(id) = escape_id(unicharset, bytes[at + 1], unicharset_size) else {
+                return .None
+            }
+            ids.push(id)
+            at += 2
+        } else {
+            let end = at
+            while end < len && bytes[end] != '\\' {
+                end += 1
+            }
+            let .Some(literal) = encode_text(unicharset, line[at..end]) else {
+                return .None
+            }
+            for id in literal {
+                ids.push(id)
+            }
+            at = end
+        }
+        while repeats.len() < ids.len() {
+            repeats.push(false)
+        }
+        if at + 1 < len && bytes[at] == '\\' && bytes[at + 1] == '*' && !repeats.is_empty() {
+            repeats[repeats.len() - 1] = true
+            at += 2
+        }
+    }
+    .Some(Pattern { ids, repeats })
+}
+
+priv fn escape_id(
+    unicharset: tess.data.Unicharset,
+    escape: u8,
+    unicharset_size: u32,
+) -> Option<u32> {
+    match escape {
+        '\\' => unicharset.id_of("\\")
+        'c' => .Some(unicharset_size + CLASS_ALPHA)
+        'd' => .Some(unicharset_size + CLASS_DIGIT)
+        'n' => .Some(unicharset_size + CLASS_ALPHANUMERIC)
+        'p' => .Some(unicharset_size + CLASS_PUNCTUATION)
+        'a' => .Some(unicharset_size + CLASS_LOWER)
+        'A' => .Some(unicharset_size + CLASS_UPPER)
+        _ => .None
+    }
+}
+
+priv fn without_carriage_return(line: str) -> view str {
+    if line.ends_with("\r") { line[0..line.len() - 1] } else { line[0..line.len()] }
+}
+
+/// Any word graph a dictionary can hold.
+pub enum Dawg {
+    Squished(SquishedDawg)
+    Dynamic(Trie)
+}
+
+/// Role of this graph.
+pub fn Dawg.kind(d: Dawg) -> DawgKind {
+    match d {
+        .Squished(s) => s.kind()
+        .Dynamic(t) => t.kind()
+    }
+}
+
+/// Permuter reported for words found here.
+pub fn Dawg.permuter(d: Dawg) -> PermuterKind {
+    match d {
+        .Squished(s) => s.permuter()
+        .Dynamic(t) => t.permuter()
+    }
+}
+
+/// Finds the edge leaving `node` for `unichar_id`, or `NO_EDGE`. With `word_end`, only an edge
+/// that can finish a word matches.
+pub fn Dawg.edge_char_of(d: Dawg, node: i64, unichar_id: u32, word_end: bool) -> i64 {
+    match d {
+        .Squished(s) => s.edge_char_of(node, unichar_id, word_end)
+        .Dynamic(t) => t.edge_char_of(node, unichar_id, word_end)
+    }
+}
+
+/// Lists the edges leaving `node`; with `word_end`, only those that can finish a word.
+pub fn Dawg.unichar_ids_of(d: Dawg, node: i64, word_end: bool) -> Vec<NodeChild> {
+    match d {
+        .Squished(s) => s.unichar_ids_of(node, word_end)
+        .Dynamic(t) => t.unichar_ids_of(node, word_end)
+    }
+}
+
+/// Node reached by following `edge_ref`; 0 when no longer word continues from it.
+pub fn Dawg.next_node(d: Dawg, edge_ref: i64) -> i64 {
+    match d {
+        .Squished(s) => s.next_node(edge_ref)
+        .Dynamic(t) => t.next_node(edge_ref)
+    }
+}
+
+/// True if a word may end on `edge_ref`.
+pub fn Dawg.end_of_word(d: Dawg, edge_ref: i64) -> bool {
+    match d {
+        .Squished(s) => s.end_of_word(edge_ref)
+        .Dynamic(t) => t.end_of_word(edge_ref)
+    }
+}
+
+/// True if `ids` spells a complete word.
+pub fn Dawg.word_in_dawg(d: Dawg, ids: [u32]) -> bool {
+    d.prefix_in_dawg(ids, true)
+}
+
+/// True if some word starts with `ids`, or if `ids` is itself a word when `requires_complete`.
+pub fn Dawg.prefix_in_dawg(d: Dawg, ids: [u32], requires_complete: bool) -> bool {
+    match d {
+        .Squished(s) => s.prefix_in_dawg(ids, requires_complete)
+        .Dynamic(t) => t.prefix_in_trie(ids, requires_complete)
+    }
+}

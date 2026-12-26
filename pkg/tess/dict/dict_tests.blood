@@ -1,0 +1,711 @@
+namespace tess.dict
+
+// Expected values for real models and for Arabic lines were taken from C++ Tesseract 5.5.5
+// running on the same models and inputs.
+
+/// Letters, digits, and punctuation of a small Latin model. "ch" is a unichar of its own.
+priv fn latin_unicharset() -> tess.data.Unicharset fails { tess.data.Error } {
+    tess.data.Unicharset.parse("""
+        24
+        NULL 0 Common 0
+        Joined 7 0,255,0,255 Latin 1 0 1 Joined
+        |Broken|0|1 f 0,255,0,255 Common 2 10 2 |Broken|0|1
+        a 3 0,255,0,255 Latin 13 0 3 a
+        b 3 0,255,0,255 Latin 14 0 4 b
+        c 3 0,255,0,255 Latin 5 0 5 c
+        h 3 0,255,0,255 Latin 6 0 6 h
+        ch 3 0,255,0,255 Latin 7 0 7 ch
+        s 3 0,255,0,255 Latin 8 0 8 s
+        f 3 0,255,0,255 Latin 9 0 9 f
+        i 3 0,255,0,255 Latin 10 0 10 i
+        r 3 0,255,0,255 Latin 11 0 11 r
+        n 3 0,255,0,255 Latin 12 0 12 n
+        A 5 0,255,0,255 Latin 3 0 13 A
+        B 5 0,255,0,255 Latin 4 0 14 B
+        1 8 0,255,0,255 Common 15 2 15 1
+        2 8 0,255,0,255 Common 16 2 16 2
+        ( 10 0,255,0,255 Common 17 10 18 (
+        ) 10 0,255,0,255 Common 18 10 17 )
+        . 10 0,255,0,255 Common 19 6 19 .
+        , 10 0,255,0,255 Common 20 6 20 ,
+        - 10 0,255,0,255 Common 21 3 21 -
+        \\ 10 0,255,0,255 Common 22 10 22 \\
+        m 3 0,255,0,255 Latin 23 0 23 m
+        """)?
+}
+
+/// A small Arabic model with the directions and mirrors of the official one.
+priv fn arabic_unicharset() -> tess.data.Unicharset fails { tess.data.Error } {
+    tess.data.Unicharset.parse("""
+        36
+        NULL 0 Common 0
+        Joined 7 0,255,0,255 Latin 1 0 1 Joined
+        |Broken|0|1 f 0,255,0,255 Common 2 10 2 |Broken|0|1
+        ا 1 0,255,0,255 Arabic 3 13 3 ا
+        ل 1 0,255,0,255 Arabic 4 13 4 ل
+        س 1 0,255,0,255 Arabic 5 13 5 س
+        ع 1 0,255,0,255 Arabic 6 13 6 ع
+        ة 1 0,255,0,255 Arabic 7 13 7 ة
+        م 1 0,255,0,255 Arabic 8 13 8 م
+        ء 1 0,255,0,255 Arabic 9 13 9 ء
+        ك 1 0,255,0,255 Arabic 10 13 10 ك
+        ت 1 0,255,0,255 Arabic 11 13 11 ت
+        ب 1 0,255,0,255 Arabic 12 13 12 ب
+        ج 1 0,255,0,255 Arabic 13 13 13 ج
+        د 1 0,255,0,255 Arabic 14 13 14 د
+        ي 1 0,255,0,255 Arabic 15 13 15 ي
+        ر 1 0,255,0,255 Arabic 16 13 16 ر
+        ق 1 0,255,0,255 Arabic 17 13 17 ق
+        ه 1 0,255,0,255 Arabic 18 13 18 ه
+        ن 1 0,255,0,255 Arabic 19 13 19 ن
+        ( 10 0,255,0,255 Common 20 10 21 (
+        ) 10 0,255,0,255 Common 21 10 20 )
+        [ 10 0,255,0,255 Common 22 10 23 [
+        ] 10 0,255,0,255 Common 23 10 22 ]
+        « 10 0,255,0,255 Common 24 10 25 «
+        » 10 0,255,0,255 Common 25 10 24 »
+        : 10 0,255,0,255 Common 26 6 26 :
+        1 8 0,255,0,255 Common 27 2 27 1
+        4 8 0,255,0,255 Common 28 2 28 4
+        3 8 0,255,0,255 Common 29 2 29 3
+        0 8 0,255,0,255 Common 30 2 30 0
+        ١ 8 0,255,0,255 Arabic 31 5 31 ١
+        ٠ 8 0,255,0,255 Arabic 32 5 32 ٠
+        A 5 0,255,0,255 Latin 33 0 33 A
+        b 3 0,255,0,255 Latin 34 0 34 b
+        % 10 0,255,0,255 Common 35 4 35 %
+        """)?
+}
+
+/// Encodes test text that must be encodable.
+priv fn spell(unicharset: tess.data.Unicharset, text: str) -> Vec<u32> fails { std.NotFound } {
+    let .Some(ids) = encode_text(unicharset, text) else {
+        fail std.NotFound {}
+    }
+    ids
+}
+
+/// Encodes each space-separated word of a line listed from left to right.
+priv fn spell_line(unicharset: tess.data.Unicharset, line: str) -> Vec<Vec<u32>> fails { std.NotFound } {
+    let words: Vec<Vec<u32>> = []
+    for word in line.split(" ") {
+        words.push(spell(unicharset, word)?)
+    }
+    words
+}
+
+/// Word graph holding `words`, where a space stands for the pattern id.
+priv fn squished_of(
+    unicharset: tess.data.Unicharset,
+    words: [str],
+    kind: DawgKind,
+    permuter: PermuterKind,
+) -> SquishedDawg fails { std.NotFound, Error } {
+    let trie = Trie.new(unicharset.len().to_u32(), kind, permuter)
+    for word in words {
+        let _ = trie.add_word(spell(unicharset, word)?)
+    }
+    trie.to_squished()?
+}
+
+/// Dictionary with optional parentheses and a trailing stop around words and numbers.
+priv fn latin_dict(unicharset: tess.data.Unicharset) -> Dict fails { std.NotFound, Error } {
+    let d = Dict.new(unicharset)
+    let puncs = [" ", "( )", " .", "( )."]
+    d.add_dawg(.Squished(squished_of(unicharset, puncs, .Punctuation, .PuncPerm)?))
+    let words = ["cab", "cabs", "bach", "Ab"]
+    d.add_dawg(.Squished(squished_of(unicharset, words, .Word, .SystemDawg)?))
+    let numbers = [" ", "  ", "  .  "]
+    d.add_dawg(.Squished(squished_of(unicharset, numbers, .Number, .NumberPerm)?))
+    d
+}
+
+test "trie extends words in both directions and rejects unusable ones" {
+    let u = latin_unicharset()?
+    let t = Trie.new(u.len().to_u32(), .Word, .UserDawg)
+    assert !t.prefix_in_trie(spell(u, "c")?, false)
+    assert t.add_word(spell(u, "cab")?)
+    // A longer word through an existing end, then a shorter one through existing nodes.
+    assert t.add_word(spell(u, "cabs")?)
+    assert t.add_word(spell(u, "ca")?)
+    assert t.add_word(spell(u, "ab")?)
+    for word in ["cab", "cabs", "ca", "ab"] {
+        assert t.word_in_trie(spell(u, word)?)
+    }
+    assert !t.word_in_trie(spell(u, "c")?)
+    assert t.prefix_in_trie(spell(u, "c")?, false)
+    assert !t.word_in_trie(spell(u, "cabsa")?)
+    assert !t.prefix_in_trie(spell(u, "cb")?, false)
+    assert t.prefix_in_trie([], false) && !t.word_in_trie([])
+
+    let empty: Vec<u32> = []
+    assert !t.add_word(empty)
+    assert !t.add_word([3, u.len().to_u32()])
+    assert !t.prefix_in_trie([3, u.len().to_u32()], false)
+
+    // The root lists its edges by id, whatever order they were added in.
+    let roots = t.unichar_ids_of(0, false)
+    assert roots.len() == 2 && roots[0].unichar_id == 3 && roots[1].unichar_id == 5
+    assert t.unichar_ids_of(0, true).is_empty()
+    let edge = t.edge_char_of(0, 5, false)
+    assert edge == roots[1].edge_ref && !t.end_of_word(edge)
+    assert t.edge_char_of(0, 5, true) == NO_EDGE
+    let second = t.edge_char_of(t.next_node(edge), 3, true)
+    assert second != NO_EDGE && t.end_of_word(second)
+    assert t.edge_char_of(NO_EDGE, 5, false) == NO_EDGE
+    assert t.next_node(NO_EDGE) == NO_EDGE && !t.end_of_word(NO_EDGE)
+}
+
+test "word lists skip unusable lines and store Arabic words as seen on the page" {
+    let u = latin_unicharset()?
+    let t = Trie.new(u.len().to_u32(), .Word, .UserDawg)
+    let summary = t.add_word_list("cab\r\n\nzebra\nbach\n", u)
+    assert summary == ListSummary { accepted: 2, rejected: 1 }
+    assert t.word_in_trie(spell(u, "cab")?) && t.word_in_trie(spell(u, "bach")?)
+
+    let ar = arabic_unicharset()?
+    let arabic = Trie.new(ar.len().to_u32(), .Word, .UserDawg)
+    assert arabic.add_word_list("(كتاب\nكتـــاب\n14:30\n", ar).accepted == 3
+    let logical = spell(ar, "(كتاب")?
+    assert !arabic.word_in_trie(logical)
+    assert arabic.word_in_trie(reverse_and_mirror(ar, logical))
+    assert arabic.word_in_trie(spell(ar, "باتك)")?)
+    // Tatweel is dropped, so the stretched spelling is the plain word.
+    assert arabic.word_in_trie(spell(ar, "باتك")?)
+    assert arabic.word_in_trie(spell(ar, "14:30")?)
+}
+
+test "user patterns match classes, repeats, and escapes" {
+    let u = latin_unicharset()?
+    let d = Dict.new(u)
+    let list = "a\\d\\d\n\\A\\*b\nf\\c\\*.\n\\\\\\n\nbad\\q\nbad\\\nz\n"
+    assert d.add_user_patterns(list, u) == ListSummary { accepted: 4, rejected: 3 }
+    for word in ["a12", "Ab", "AABb", "fab.", "fabab.", "\\1", "\\a"] {
+        assert d.valid_word(spell(u, word)?) is .UserPattern
+    }
+    for word in ["a1", "a1b", "a122", "aBb", "f.", "f1.", "\\.", "b"] {
+        assert d.valid_word(spell(u, word)?) is .NoPerm
+    }
+    assert d.init_active_dawgs(false).len() == 1
+    assert d.init_active_dawgs(true).is_empty()
+
+    // Adding "m" keeps the repeat flag of "m\\*n". As in the reference, though, an edge that can
+    // end a word then only repeats at the end of one.
+    let shared = Dict.new(u)
+    assert shared.add_user_patterns("m\\*n\nm\n", u).accepted == 2
+    for word in ["m", "mm", "mn"] {
+        assert shared.valid_word(spell(u, word)?) is .UserPattern
+    }
+    for word in ["mmn", "mmm"] {
+        assert shared.valid_word(spell(u, word)?) is .NoPerm
+    }
+
+    let t = Trie.new(u.len().to_u32(), .Pattern, .UserPattern)
+    assert !t.add_pattern([3, 4], [true])
+    let packed = try t.to_squished()
+    assert packed is .Err(.InvalidDawg { .. })
+}
+
+test "squished dawg survives a round trip in either byte order" {
+    let u = latin_unicharset()?
+    let words = ["a", "ab", "cab", "cabs", "bach", "bachs"]
+    let built = squished_of(u, words, .Word, .SystemDawg)?
+    let bytes = built.to_bytes()
+    let same = SquishedDawg.from_reader(tess.data.Reader.new(bytes), .Word, .SystemDawg)?
+    assert same.to_bytes() == bytes
+    assert same.len() == built.len() && same.unicharset_size() == 24
+
+    // Rewrite every field big-endian and read it back through the swapped magic.
+    let fields = tess.data.Reader.new(bytes)
+    let swapped = std.bytes.Bytes.new()
+    swapped.push_u16_be(fields.next_u16()?)
+    swapped.push_u32_be(fields.next_u32()?)
+    swapped.push_u32_be(fields.next_u32()?)
+    while !fields.is_empty() {
+        swapped.push_u64_be(fields.next_u64()?)
+    }
+    let foreign = SquishedDawg.from_reader(tess.data.Reader.new(swapped.view_of()), .Word, .SystemDawg)?
+    assert foreign.to_bytes() == bytes
+    let declared = tess.data.Reader.with_endian(swapped.view_of(), true)
+    assert SquishedDawg.from_reader(declared, .Word, .SystemDawg)?.to_bytes() == bytes
+
+    for word in words {
+        assert same.word_in_dawg(spell(u, word)?)
+    }
+    for word in ["b", "ca", "cabsa", "ba", "s", "bac"] {
+        assert !same.word_in_dawg(spell(u, word)?)
+    }
+    assert same.prefix_in_dawg(spell(u, "ca")?, false) && !same.prefix_in_dawg(spell(u, "cs")?, false)
+    assert same.prefix_in_dawg([], false) && !same.word_in_dawg([])
+
+    let roots = same.unichar_ids_of(0, false)
+    assert roots.len() == 3
+    let ending = same.unichar_ids_of(0, true)
+    assert ending.len() == 1 && ending[0].unichar_id == 3
+    assert same.end_of_word(ending[0].edge_ref)
+    let after_a = same.unichar_ids_of(same.next_node(ending[0].edge_ref), false)
+    assert after_a.len() == 1 && after_a[0].unichar_id == 4
+    assert same.next_node(after_a[0].edge_ref) == 0
+
+    // Both forms of the graph answer alike behind `Dawg`.
+    let trie = Trie.new(24, .Word, .UserDawg)
+    assert trie.add_word_list("a\nab\ncab\ncabs\nbach\nbachs\n", u).accepted == 6
+    let graphs: Vec<Dawg> = []
+    graphs.push(.Squished(move same))
+    graphs.push(.Dynamic(move trie))
+    for graph in graphs {
+        assert graph.kind() is .Word
+        assert graph.word_in_dawg(spell(u, "bachs")?) && !graph.word_in_dawg(spell(u, "bac")?)
+        assert graph.prefix_in_dawg(spell(u, "ca")?, false)
+        assert graph.unichar_ids_of(0, false).len() == 3
+        let edge = graph.edge_char_of(0, 3, true)
+        assert graph.end_of_word(edge) && graph.next_node(edge) > 0
+    }
+    assert graphs[0].permuter() is .SystemDawg && graphs[1].permuter() is .UserDawg
+}
+
+test "squished dawg rejects corrupt headers" {
+    let empty: Vec<u8> = []
+    let missing = try SquishedDawg.from_reader(tess.data.Reader.new(empty), .Word, .SystemDawg)
+    assert missing is .Err(.Data(.UnexpectedEof { .. }))
+
+    let wrong_magic: Vec<u8> = [43, 0, 24, 0, 0, 0, 0, 0, 0, 0]
+    let magic = try SquishedDawg.from_reader(tess.data.Reader.new(wrong_magic), .Word, .SystemDawg)
+    assert magic is .Err(.InvalidDawgMagic { actual }) && actual == 43
+
+    let cut: Vec<u8> = [42, 0, 24, 0, 0]
+    let truncated = try SquishedDawg.from_reader(tess.data.Reader.new(cut), .Word, .SystemDawg)
+    assert truncated is .Err(.Data(.UnexpectedEof { .. }))
+
+    // (unicharset size, edge count, records present)
+    for (size, count, present) in [
+        (24u32, 0u32, 0u64),
+        (0, 1, 1),
+        (32_768, 1, 1),
+        (24, 2, 1),
+        (24, 50_000_001, 1),
+        (24, 0xFFFF_FFFF, 1),
+    ] {
+        let w = std.bytes.Bytes.new()
+        w.push_u16_le(42)
+        w.push_u32_le(size)
+        w.push_u32_le(count)
+        for _ in 0..present {
+            w.push_u64_le(EdgeLayout.new(24).pack(Edge { unichar_id: 3, next_node: 0, marker: true, word_end: true }))
+        }
+        let outcome = try SquishedDawg.from_reader(tess.data.Reader.new(w.view_of()), .Word, .SystemDawg)
+        assert outcome is .Err(.InvalidDawg { .. })
+    }
+}
+
+/// True if `edges` form a valid table over four unichar ids.
+priv fn accepts(edges: [Edge]) -> bool {
+    let layout = EdgeLayout.new(4)
+    let records = [layout.pack(edge) for edge in edges]
+    let outcome = try SquishedDawg.from_records(move records, 4, .Word, .SystemDawg)
+    outcome.is_ok()
+}
+
+test "squished dawg rejects edge tables a lookup could run off" {
+    let layout = EdgeLayout.new(4)
+    let last = Edge { unichar_id: 3, next_node: 0, marker: true, word_end: true }
+    let open = Edge { marker: false, ..last }
+    assert accepts([last])
+    assert accepts([open, last])
+    assert accepts([Edge { next_node: 1, ..last }, last])
+    // Target past the end, by one and by a value whose low 32 bits look harmless.
+    assert !accepts([Edge { next_node: 2, ..last }, last])
+    assert !accepts([Edge { next_node: 1u64 << 32, ..last }, last])
+    // No marker flag at the end of the table.
+    assert !accepts([last, open])
+    // A node may hold one edge per id plus the null character: five for four ids.
+    assert accepts([open, open, open, open, last])
+    assert !accepts([open, open, open, open, open, last])
+
+    // Unused slots are allowed between nodes but not inside one.
+    let vacant = std.u64.MAX << 6
+    assert layout.is_vacant(vacant)
+    let between: Vec<u64> = [layout.pack(last), vacant, layout.pack(last)]
+    let sparse = SquishedDawg.from_records(move between, 4, .Word, .SystemDawg)?
+    assert sparse.edge_char_of(1, 3, false) == NO_EDGE && sparse.unichar_ids_of(1, false).is_empty()
+    assert sparse.edge_char_of(2, 3, false) == 2
+    assert sparse.edge_char_of(3, 3, false) == NO_EDGE && sparse.edge_char_of(NO_EDGE, 3, false) == NO_EDGE
+    let inside: Vec<u64> = [layout.pack(open), vacant, layout.pack(last)]
+    let broken = try SquishedDawg.from_records(move inside, 4, .Word, .SystemDawg)
+    assert broken is .Err(.InvalidDawg { .. })
+}
+
+test "dictionary joins words, numbers, and surrounding punctuation" {
+    let u = latin_unicharset()?
+    let d = latin_dict(u)?
+    assert d.len() == 3 && !d.is_empty()
+    for word in ["cab", "cabs", "bach", "(cab)", "cabs.", "(bach).", "Ab"] {
+        assert d.valid_word(spell(u, word)?) is .SystemDawg
+    }
+    for word in ["ca", "(cab", "cab)", "cab,", ".cab", ".", "()", "Abcab", "cab1"] {
+        assert d.valid_word_or_number(spell(u, word)?) is .NoPerm
+    }
+    for number in ["1", "12", "21.12", "(12)", "12."] {
+        assert d.valid_word(spell(u, number)?) is .NoPerm
+        assert d.valid_word_or_number(spell(u, number)?) is .NumberPerm
+    }
+    assert d.valid_word_or_number(spell(u, "121")?) is .NoPerm
+    assert d.valid_word([]) is .NoPerm
+    assert d.valid_word([PATTERN_UNICHAR_ID]) is .NoPerm
+    assert d.valid_word([5, 3, u.len().to_u32()]) is .NoPerm
+
+    // Punctuation patterns do not care whether the word itself is known.
+    assert d.valid_punctuation(spell(u, "(ba12).")?)
+    assert !d.valid_punctuation(spell(u, "(ba12")?)
+    assert !d.valid_punctuation(spell(u, "ba-ba")?)
+    assert !d.valid_punctuation([])
+
+    let none = Dict.new(u)
+    assert none.is_empty() && none.init_active_dawgs(false).is_empty()
+    assert none.valid_word(spell(u, "cab")?) is .NoPerm
+    assert !none.valid_punctuation(spell(u, "cab")?)
+}
+
+test "letter steps report positions and word ends as beam search needs them" {
+    let u = latin_unicharset()?
+    let d = latin_dict(u)?
+    let active = d.init_active_dawgs(false)
+    // Words and numbers start behind the punctuation graph, so only it is listed.
+    assert active == [DawgPosition {
+        dawg_index: -1
+        dawg_ref: NO_EDGE
+        punc_index: 0
+        punc_ref: NO_EDGE
+        back_to_punc: false
+    }]
+
+    let updated: Vec<DawgPosition> = []
+    let ends: Vec<bool> = []
+    let permuters: Vec<PermuterKind> = []
+    for id in spell(u, "(cabs).")? {
+        let verdict = d.def_letter_is_okay(active, .NoPerm, id, false, mut updated)
+        permuters.push(verdict.permuter)
+        ends.push(verdict.valid_end)
+        std.mem.swap(mut active, mut updated)
+    }
+    assert ends == [false, false, false, false, false, true, true]
+    assert permuters[0] is .PuncPerm
+    for permuter in permuters[1..7] {
+        assert permuter is .SystemDawg
+    }
+    assert active.len() == 1 && active[0].back_to_punc && active[0].dawg_index == 1
+
+    // An unknown letter ends the word and clears the stale positions.
+    let refused = d.def_letter_is_okay(active, .NoPerm, 3, false, mut updated)
+    assert refused.permuter is .NoPerm && !refused.valid_end && updated.is_empty()
+    updated.push(active[0])
+    let space = d.def_letter_is_okay(active, .NoPerm, PATTERN_UNICHAR_ID, false, mut updated)
+    assert space.permuter is .NoPerm && updated.is_empty()
+
+    // Without the empty punctuation pattern, words must start on their own.
+    let bare = Dict.new(u)
+    bare.add_dawg(.Squished(squished_of(u, ["( )"], .Punctuation, .PuncPerm)?))
+    bare.add_dawg(.Squished(squished_of(u, ["cab"], .Word, .SystemDawg)?))
+    assert bare.init_active_dawgs(false).len() == 2
+    assert bare.valid_word(spell(u, "cab")?) is .SystemDawg
+    assert bare.valid_word(spell(u, "(cab)")?) is .SystemDawg
+}
+
+/// Graph whose second node accepts every character, may end anywhere, and leads back to itself.
+priv fn looping_dawg(size: u32, kind: DawgKind, permuter: PermuterKind) -> SquishedDawg fails { Error } {
+    let layout = EdgeLayout.new(size)
+    let records: Vec<u64> = []
+    for _ in 0..2 {
+        for id in 0..size {
+            records.push(layout.pack(Edge {
+                unichar_id: id
+                next_node: size.to_u64()
+                marker: id + 1 == size
+                word_end: true
+            }))
+        }
+    }
+    SquishedDawg.from_records(move records, size, kind, permuter)?
+}
+
+test "tracked positions stay bounded for a hostile dictionary" {
+    let u = latin_unicharset()?
+    let d = Dict.new(u)
+    d.add_dawg(.Squished(looping_dawg(u.len().to_u32(), .Punctuation, .PuncPerm)?))
+    for _ in 0..40 {
+        d.add_dawg(.Squished(looping_dawg(u.len().to_u32(), .Word, .SystemDawg)?))
+    }
+    let active = d.init_active_dawgs(false)
+    let updated: Vec<DawgPosition> = []
+    let most: u64 = 0
+    for i in 0..60u64 {
+        let id = (3 + i % 20).to_u32()
+        assert d.def_letter_is_okay(active, .NoPerm, id, false, mut updated).permuter is .SystemDawg
+        most = std.num.max(most, updated.len())
+        std.mem.swap(mut active, mut updated)
+    }
+    assert most == MAX_DAWG_POSITIONS
+}
+
+test "scripts without spaces are recognized" {
+    let mixed = tess.data.Unicharset.parse("3\nNULL 0 Common 0\na 3 0,255,0,255 Latin 1 0 1 a\n中 1 0,255,0,255 Han 2 0 2 中\n")?
+    let d = Dict.new(mixed)
+    assert !d.is_spaced_language()
+    assert d.is_spaced(0) && d.is_spaced(1) && !d.is_spaced(2) && d.is_spaced(99)
+    assert Dict.new(latin_unicharset()?).is_spaced_language()
+    // Korean separates words with spaces, although its characters do not require them.
+    let korean = tess.data.Unicharset.parse("2\nNULL 0 Common 0\n한 1 0,255,0,255 Hangul 1 0 1 한\n")?
+    let k = Dict.new(korean)
+    assert k.is_spaced_language() && !k.is_spaced(1)
+}
+
+test "encoding prefers short unichars but backs off when they lead nowhere" {
+    let u = latin_unicharset()?
+    assert spell(u, "ach")? == [3, 5, 6]
+    assert spell(u, "")?.is_empty()
+    assert encode_text(u, "az").is_none()
+    assert spell(u, "a\u{0640}b")? == [3, 4]
+    assert clean_text("\u{FB01}n \u{FB02}ip") == "fin flip"
+    assert spell(u, "\u{FB01}n")? == [9, 10, 12]
+    // Without a plain "h", only the two-letter unichar covers "ch".
+    let digraph = tess.data.Unicharset.parse("4\nNULL 0 Common 0\nc 3 0,255,0,255 Latin 1 0 1 c\nch 3 0,255,0,255 Latin 2 0 2 ch\né 3 0,255,0,255 Latin 3 0 3 é\n")?
+    assert spell(digraph, "cché")? == [1, 2, 3]
+    assert encode_text(digraph, "h").is_none()
+}
+
+test "ambiguities parse in every file version" {
+    let u = latin_unicharset()?
+    let v1 = UnicharAmbigs.parse(b"v1\n2\tr n\t1\tm\t1\n1\tm\t2\tr n\t0\n1\ta\t1\tA\t2\n1\tb\t1\ts\t2\n\n1\tb\t1\ts\t2\n1\tz\t1\tb\t0\n1 b 1 z 0\n", u)?
+    assert v1.version() == 1 && v1.len() == 4 && v1.skipped() == 2
+    let replacements = v1.replacements(11)
+    assert replacements.len() == 1 && replacements[0].kind is .Replace
+    assert replacements[0].wrong == [11, 12] && replacements[0].correct == [23]
+    assert replacements[0].correct_text == "m"
+    let reverse = v1.dangerous(23)
+    assert reverse.len() == 1 && reverse[0].kind is .NotAmbig && reverse[0].correct_text == "rn"
+    // "a" against "A" is only a case difference, yet stays a definite alternative.
+    assert v1.dangerous(3)[0].kind is .Case && v1.definite(3) == [13]
+    // The second b -> s entry repeats the first and is dropped.
+    assert v1.dangerous(4).len() == 1 && v1.dangerous(4)[0].kind is .Definite
+    assert v1.definite(4) == [8] && v1.definite(5).is_empty()
+
+    let v0 = UnicharAmbigs.parse(b"2\tr n\t1\tm\r\n1 r 1 n\n1 r 1 f", u)?
+    assert v0.version() == 0 && v0.replacements(11).is_empty()
+    let sorted = v0.dangerous(11)
+    assert sorted.len() == 3
+    assert sorted[0].correct == [9] && sorted[1].correct == [12] && sorted[2].wrong == [11, 12]
+
+    let v2 = UnicharAmbigs.parse(b"v2\nrn m 1\nm rn 0\nz m 1\n", u)?
+    assert v2.version() == 2 && v2.len() == 2 && v2.skipped() == 1
+    assert v2.replacements(11)[0].wrong == [11, 12] && v2.dangerous(23)[0].correct == [11, 12]
+    assert UnicharAmbigs.parse(b"", u)?.is_empty()
+
+    // Official French table: the count is wrong, but an unknown character comes first.
+    assert UnicharAmbigs.parse("v1\n1\ta\t2\t\u{0133}\t0\n", u)?.skipped() == 1
+}
+
+test "malformed ambiguity lines are reported by number" {
+    let u = latin_unicharset()?
+    for (text, bad_line) in [
+        ("v1\n1\ta\t1\tb\n", 2u64),
+        ("v1\n1\ta\t1\tb\t0\n1\ta\t1\tb\t9\n", 3),
+        ("v1\nx\ta\t1\tb\t0\n", 2),
+        ("v1\n0\t1\tb\t0\n", 2),
+        ("v1\n11\ta\t1\tb\t0\n", 2),
+        ("v1\n2\ta\n", 2),
+        ("v1\n1\ta\n", 2),
+        ("v1\n99999999999999999999\ta\t1\tb\t0\n", 2),
+        ("vx\n", 1),
+        ("v2\nrn m\n", 2),
+        ("v2\nrn m x\n", 2),
+        ("v2\naaaaaaaaaaa m 0\n", 2),
+    ] {
+        let outcome = try UnicharAmbigs.parse(text, u)
+        assert outcome is .Err(.MalformedAmbigs { line, .. }) && line == bad_line
+    }
+    let bad_utf8: Vec<u8> = [49, 32, 0xFF, 10]
+    let undecodable = try UnicharAmbigs.parse(bad_utf8, u)
+    assert undecodable is .Err(.MalformedAmbigs { line, .. }) && line == 1
+}
+
+test "arabic lines come out in reading order as the reference prints them" {
+    let u = arabic_unicharset()?
+    // Recognized characters from left to right, and what Tesseract prints for them.
+    for (seen, printed) in [
+        ("مالسلا", "السلام"),
+        ("ءاسم 14:30 ةعاسلا", "الساعة 14:30 مساء"),
+        ("ديدج )باتك(", "(كتاب) جديد"),
+        ("برع »باتكلا« لا", "ال «الكتاب» عرب"),
+        ("1034 ماع ]دمم[", "[ممد] عام 1034"),
+        ("انه )14:30( مقر", "رقم (14:30) هنا"),
+        ("باتك ١١ ددعلا", "العدد \u{200E}١١\u{200F} كتاب"),
+        ("١٠١ ةنس", "١٠١ \u{200F}سنة\u{200E}"),
+        ("باتك ١س", "س١\u{200F} كتاب"),
+        ("14:30 ١٠ باتك", "14:30 ١٠ \u{200F}كتاب\u{200E}"),
+    ] {
+        let words = spell_line(u, seen)?
+        let directions = [word_direction(u, ids) for ids in words]
+        let ltr = is_paragraph_ltr(directions, [])
+        assert logical_text(u, words, ltr, .Logical) == printed
+    }
+}
+
+test "visual brackets are mirrored only where text reads right to left" {
+    let u = arabic_unicharset()?
+    // The page shows "(" to the left of the word and ")" to its right.
+    for (seen, printed) in [
+        ("ديدج (باتك)", "(كتاب) جديد"),
+        ("(14:30) باتك", "كتاب (14:30)"),
+        ("[باتك] «ةنس»", "«سنة» [كتاب]"),
+        ("باتك A(b) ةنس", "سنة \u{200E}A(b)\u{200F} كتاب"),
+        ("(14:30 باتك)", "(كتاب 14:30)"),
+        // The bracket between Latin letters belongs to their left-to-right run.
+        ("A(bباتك)", "(كتابA(b\u{200F}"),
+    ] {
+        assert logical_text(u, spell_line(u, seen)?, false, .Visual) == printed
+    }
+    // Left-to-right text is never touched.
+    let latin = latin_unicharset()?
+    assert logical_text(latin, spell_line(latin, "(cab) ab")?, true, .Visual) == "(cab) ab"
+    let ids = spell(u, "(كتاب")?
+    assert reverse_and_mirror(u, ids) == spell(u, "باتك)")?
+    assert reverse_and_mirror(u, reverse_and_mirror(u, ids)) == ids
+}
+
+test "number runs keep their order inside right-to-left words" {
+    let u = arabic_unicharset()?
+    assert symbol_order(u, spell(u, "14:30")?, false) == [0, 1, 2, 3, 4]
+    assert symbol_order(u, spell(u, "باتك")?, false) == [3, 2, 1, 0]
+    assert symbol_order(u, spell(u, "باتك")?, true) == [0, 1, 2, 3]
+    // Percent signs join a number; a trailing colon does not.
+    assert symbol_order(u, spell(u, "14%ب")?, false) == [3, 0, 1, 2]
+    assert symbol_order(u, spell(u, "ب%14")?, false) == [1, 2, 3, 0]
+    assert symbol_order(u, spell(u, "ب14:")?, false) == [3, 1, 2, 0]
+    assert symbol_order(u, spell(u, "%:ب")?, false) == [2, 1, 0]
+    assert symbol_order(u, [], false).is_empty()
+
+    // A tatweel known to an old model stays within its word.
+    let stretched = tess.data.Unicharset.parse("4\nNULL 0 Common 0\nب 1 0,255,0,255 Arabic 1 13 1 ب\nـ 0 0,255,0,255 Common 2 13 2 ـ\nا 1 0,255,0,255 Arabic 3 13 3 ا\n")?
+    assert logical_text(stretched, [[1, 2, 2, 3]], false, .Logical) == "ا\u{0640}\u{0640}ب"
+    assert spell(stretched, "ا\u{0640}ب")? == [3, 1]
+}
+
+test "word and paragraph directions follow strong characters" {
+    let u = arabic_unicharset()?
+    assert word_direction(u, spell(u, "14:30")?) is .Neutral
+    assert word_direction(u, spell(u, "١٠")?) is .LeftToRight
+    assert word_direction(u, spell(u, "(كتاب)")?) is .RightToLeft
+    assert word_direction(u, spell(u, "ك١")?) is .Mixed
+    assert word_direction(u, [999]) is .Neutral
+    let l = WordDirection.LeftToRight
+    let r = WordDirection.RightToLeft
+    let n = WordDirection.Neutral
+    assert !is_paragraph_ltr([r, l, l], [l, l])
+    assert is_paragraph_ltr([l, r, l], [r, r, r])
+    assert is_paragraph_ltr([l, r], []) && !is_paragraph_ltr([l, r], [r])
+    assert is_paragraph_ltr([], []) && is_paragraph_ltr([n], [])
+
+    // Examples from the reference's documentation of `CalculateTextlineOrder`.
+    assert line_order([l, l, r, r, l], true) == [
+        .Word { index: 0 },
+        .Word { index: 1 },
+        .MinorRunStart,
+        .Word { index: 3 },
+        .Word { index: 2 },
+        .MinorRunEnd,
+        .Word { index: 4 },
+    ]
+    // Closing neutral words join the left-to-right run before them.
+    assert line_order([r, l, n], false) == [
+        .MinorRunStart,
+        .Word { index: 1 },
+        .Word { index: 2 },
+        .MinorRunEnd,
+        .Word { index: 0 },
+    ]
+    assert line_order([], false).is_empty()
+}
+
+/// Counts the words below `node`.
+priv fn count_words(d: SquishedDawg, node: i64) -> u64 {
+    let total: u64 = 0
+    for child in d.unichar_ids_of(node, false) {
+        if d.end_of_word(child.edge_ref) {
+            total += 1
+        }
+        let next = d.next_node(child.edge_ref)
+        if next != 0 {
+            total += count_words(d, next)
+        }
+    }
+    total
+}
+
+/// Checks that each listed text gets the expected verdict.
+priv fn check_verdicts(d: Dict, u: tess.data.Unicharset, expected: PermuterKind, texts: [str]) fails { std.NotFound } {
+    for text in texts {
+        assert d.valid_word_or_number(spell(u, text)?) == expected
+    }
+}
+
+test "system English model accepts words, punctuation, and numbers" {
+    provide { std.sys.Host } {
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?)?
+        let u = tess.data.Unicharset.parse(td.component(.LstmUnicharset) ?? b"")?
+        let d = Dict.load_lstm(td, u)?
+        assert d.len() == 3 && d.is_spaced_language()
+        check_verdicts(d, u, .SystemDawg, ["the", "quick", "brown", "fox", "The", "THE", "Catlett's", "well-known"])?
+        check_verdicts(d, u, .SystemDawg, ["(fox)", "fox.", "\"Quick\"", "“fox”", "fox)"])?
+        check_verdicts(d, u, .NumberPerm, ["1,234", "$5.00", "50%", "3.14", "2024", "14:30", "(12)", "1st"])?
+        check_verdicts(d, u, .NoPerm, ["qzxbv", ")fox(", "fox!?", "...", ".", "-"])?
+        assert d.valid_word(spell(u, "2024")?) is .NoPerm
+        assert d.valid_punctuation(spell(u, "“qzxbv”")?) && !d.valid_punctuation(spell(u, ")fox(")?)
+
+        // Every graph must hold exactly the words `dawg2wordlist` prints, and write back
+        // unchanged.
+        for (component, words) in [
+            (tess.data.ComponentKind.LstmSystemDawg, 338_080u64),
+            (.LstmPuncDawg, 561),
+            (.LstmNumberDawg, 442),
+        ] {
+            let graph = SquishedDawg.from_reader(td.reader(component)?, .Word, .SystemDawg)?
+            assert count_words(graph, 0) == words
+            assert td.component(component) is .Some(raw) && graph.to_bytes().view_of() == raw
+        }
+
+        let base = tess.data.Unicharset.parse(td.component(.Unicharset) ?? b"")?
+        let ambigs = UnicharAmbigs.parse(td.component(.Ambigs) ?? b"", base)?
+        assert ambigs.version() == 1 && ambigs.len() == 57 && ambigs.skipped() == 28
+
+        // User words outrank the model's own.
+        assert d.add_user_words("qzxbv\nfox\n", u).accepted == 2
+        check_verdicts(d, u, .UserDawg, ["qzxbv", "(qzxbv)", "fox"])?
+        check_verdicts(d, u, .SystemDawg, ["quick"])?
+    }
+}
+
+test "downloaded French and Arabic models load when present" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists("/usr/share/tessdata")?
+        if std.sys.Fs.exists("testdata/tessdata/fra.traineddata")? {
+            let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("testdata/tessdata/fra.traineddata")?)?
+            let u = tess.data.Unicharset.parse(td.component(.LstmUnicharset) ?? b"")?
+            let d = Dict.load_lstm(td, u)?
+            check_verdicts(d, u, .SystemDawg, ["bonjour", "français", "français,", "«bonjour»", "l'été"])?
+            check_verdicts(d, u, .NumberPerm, ["1789"])?
+            check_verdicts(d, u, .NoPerm, ["qzxbv"])?
+            let base = tess.data.Unicharset.parse(td.component(.Unicharset) ?? b"")?
+            let ambigs = UnicharAmbigs.parse(td.component(.Ambigs) ?? b"", base)?
+            assert ambigs.len() == 192 && ambigs.skipped() == 115
+        }
+        if std.sys.Fs.exists("testdata/tessdata/ara.traineddata")? {
+            let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("testdata/tessdata/ara.traineddata")?)?
+            let u = tess.data.Unicharset.parse(td.component(.LstmUnicharset) ?? b"")?
+            let d = Dict.load_lstm(td, u)?
+            // The official model stores its words in reading order, not as seen on the page.
+            check_verdicts(d, u, .SystemDawg, ["السلام", "كتاب", "العربية", "كتـاب", "«كتاب»"])?
+            check_verdicts(d, u, .NoPerm, ["مالسلا", "باتك"])?
+            check_verdicts(d, u, .NumberPerm, ["14:30", "2024"])?
+        }
+    }
+}

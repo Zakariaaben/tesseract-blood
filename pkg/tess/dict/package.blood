@@ -1,0 +1,9 @@
+/// Pure-Blood Tesseract dictionaries: `SquishedDawg` reader, dynamic `Trie`, the `Dict`
+/// word/punctuation/number state machine, `unicharambigs`, and RTL reading order.
+Package {
+    name: "tess.dict"
+    src: "."
+    caps: []
+    deps: [Dep { name: "tess.data" }]
+    test_caps: [.Fs]
+}

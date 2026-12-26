@@ -1,0 +1,47 @@
+namespace tess.dict
+
+/// Longest unichar in bytes (`UNICHAR_LEN`).
+priv const MAX_UNICHAR_BYTES: u64 = 30
+
+/// Drops tatweel (U+0640) and splits the `fi`/`fl` ligatures, as `UNICHARSET::CleanupString`
+/// does. Tatweel only stretches a word on the page, so models and dictionaries never contain it.
+pub fn clean_text(text: str) -> str {
+    text.replace("\u{0640}", "").replace("\u{FB01}", "fi").replace("\u{FB02}", "fl")
+}
+
+/// Splits `text` into unichar ids after `clean_text`, or returns `.None` if some part of it is
+/// not in `unicharset`. Where several splits work, the one taking the shortest unichar at each
+/// position wins, as in `UNICHARSET::encode_string`.
+pub fn encode_text(unicharset: tess.data.Unicharset, text: str) -> Option<Vec<u32>> {
+    let cleaned = clean_text(text)
+    let len = cleaned.len()
+    // steps[i] is the byte length of the unichar to take at byte `i`, or 0 if no split of the
+    // text from `i` onwards exists. Filling it from the end needs no backtracking.
+    let steps: Vec<u64> = Vec.filled(len, 0)
+    for back in 0..len {
+        let start = len - 1 - back
+        if !cleaned.is_char_boundary(start) {
+            continue
+        }
+        let limit = std.num.min(len, start + MAX_UNICHAR_BYTES)
+        for end in start + 1..=limit {
+            if !cleaned.is_char_boundary(end) || (end < len && steps[end] == 0) {
+                continue
+            }
+            if unicharset.id_of(cleaned[start..end]).is_some() {
+                steps[start] = end - start
+                break
+            }
+        }
+    }
+    let ids: Vec<u32> = []
+    let at: u64 = 0
+    while at < len {
+        let .Some(id) = unicharset.id_of(cleaned[at..at + steps[at]]) else {
+            return .None
+        }
+        ids.push(id)
+        at += steps[at]
+    }
+    .Some(ids)
+}
