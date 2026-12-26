@@ -1,0 +1,12 @@
+/// Phase 1 CLI and activation comparison probe for pure-Blood Tesseract.
+Package {
+    name: "tesseract-cli"
+    src: "."
+    entry: "tesseract_cli.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "tess.data" }
+        Dep { name: "tess.img" }
+        Dep { name: "tess.lstm" }
+    ]
+}

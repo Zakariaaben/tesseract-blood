@@ -1,0 +1,584 @@
+namespace tess.lstm
+
+priv fn assert_net_f32_near(actual: f32, expected: f32, tol: f32) {
+    let diff = std.f32.abs(actual - expected)
+    assert diff <= tol
+}
+
+/// Serializes a common `Network` header in modern (`0 + type_name`) or legacy (`tag`) format.
+priv fn write_layer_header(
+    mut buf: std.bytes.Bytes,
+    modern: bool,
+    kind: NetworkType,
+    training: bool,
+    needs_backprop: bool,
+    flags: i32,
+    ni: i32,
+    no: i32,
+    num_weights: i32,
+    name: str,
+) {
+    if modern {
+        buf.push_byte(0u8)
+        let nm = kind.name()
+        buf.push_u32_le(nm.len().to_u32())
+        buf.push_str(nm)
+    } else {
+        let tag = network_type_to_i8(kind)
+        buf.push_byte(tag.to_u8())
+    }
+    buf.push_byte(if training { 1u8 } else { 0u8 })
+    buf.push_byte(if needs_backprop { 1u8 } else { 0u8 })
+    buf.push_u32_le(flags.to_u32())
+    buf.push_u32_le(ni.to_u32())
+    buf.push_u32_le(no.to_u32())
+    buf.push_u32_le(num_weights.to_u32())
+    buf.push_u32_le(name.len().to_u32())
+    buf.push_str(name)
+}
+
+priv fn network_type_to_i8(kind: NetworkType) -> i8 {
+    match kind {
+        .None => 0i8
+        .Input => 1i8
+        .Convolve => 2i8
+        .Maxpool => 3i8
+        .Parallel => 4i8
+        .Replicated => 5i8
+        .ParRlLstm => 6i8
+        .ParUdLstm => 7i8
+        .Par2dLstm => 8i8
+        .Series => 9i8
+        .Reconfig => 10i8
+        .XReversed => 11i8
+        .YReversed => 12i8
+        .XYTranspose => 13i8
+        .Lstm => 14i8
+        .LstmSummary => 15i8
+        .Logistic => 16i8
+        .PosClip => 17i8
+        .SymClip => 18i8
+        .Tanh => 19i8
+        .Relu => 20i8
+        .Linear => 21i8
+        .Softmax => 22i8
+        .SoftmaxNoCtc => 23i8
+        .LstmSoftmax => 24i8
+        .LstmSoftmaxEncoded => 25i8
+        .TensorFlow => 26i8
+        .Dropout => 27i8
+    }
+}
+
+priv fn make_float_io(height: i32, width: i32, depth: u64, values: [f32]) -> NetworkIo {
+    let io = NetworkIo.new()
+    let map = StrideMap.new()
+    let pairs: [(i32, i32); 1] = [(height, width)]
+    map.set_stride(pairs)
+    io.resize_to_map(false, map, depth)
+    let total_t = io.width()
+    for t in 0..total_t {
+        let base = t * depth
+        io.write_timestep(t, values[base..base + depth])
+    }
+    io
+}
+
+priv fn make_i8_io(height: i32, width: i32, depth: u64, values: [i8]) -> NetworkIo {
+    let io = NetworkIo.new()
+    let map = StrideMap.new()
+    let pairs: [(i32, i32); 1] = [(height, width)]
+    map.set_stride(pairs)
+    io.resize_to_map(true, map, depth)
+    let total_t = io.width()
+    for t in 0..total_t {
+        let row = io.i_row_mut(t)
+        let base = t * depth
+        for j in 0..depth {
+            row[j] = values[base + j]
+        }
+    }
+    io
+}
+
+test "NetworkType round-trips all 28 variants and Network.parse handles modern, legacy, and corrupt streams" {
+    for tag in 0i8..=27i8 {
+        let .Some(kind) = NetworkType.from_i8(tag) else {
+            assert false
+            return
+        }
+        assert network_type_to_i8(kind) == tag
+        let nm = kind.name()
+        assert NetworkType.from_name(nm) is .Some(parsed) && parsed == kind
+    }
+    assert NetworkType.from_i8(-1i8).is_none()
+    assert NetworkType.from_i8(28i8).is_none()
+    assert NetworkType.from_name("NoSuchLayer").is_none()
+
+    // Modern Input + legacy Dropout inside a Series with layer-specific learning rates.
+    let buf = std.bytes.Bytes.new()
+    write_layer_header(mut buf, true, .Series, false, false, NF_LAYER_SPECIFIC_LR, 4, 4, 0, "Root")
+    buf.push_u32_le(2u32)
+    // Child 0: modern Input
+    write_layer_header(mut buf, true, .Input, false, false, 0, 4, 4, 0, "In")
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(4u32)
+    buf.push_u32_le(0u32)
+    // Child 1: legacy Dropout
+    write_layer_header(mut buf, false, .Dropout, false, false, 0, 4, 4, 0, "Drop")
+    buf.push_u32_le(std.f32.to_bits(0.25f32))
+    buf.push_u32_le(2u32)
+    // Layer-specific learning rates vector (2 floats).
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(std.f32.to_bits(0.001f32))
+    buf.push_u32_le(std.f32.to_bits(0.002f32))
+
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let r = tess.data.Reader.new(bytes)
+    let net = Network.parse(mut r)?
+    assert r.is_empty()
+    assert net.kind() is .Series
+    assert net.num_inputs() == 4 && net.num_outputs() == 4
+    assert net.spec() == "[1,1,0,4Do0.25,2]"
+    assert net.layer(net.root()).learning_rates().len() == 2
+
+    // Reject TensorFlow layer.
+    let tf_buf = std.bytes.Bytes.new()
+    write_layer_header(mut tf_buf, true, .TensorFlow, false, false, 0, 4, 4, 0, "TF")
+    let tf_bytes = std.bytes.Bytes.into_vec(move tf_buf)
+    let tf_r = tess.data.Reader.new(tf_bytes)
+    let tf_res = try Network.parse(mut tf_r)
+    assert tf_res is .Err(.UnsupportedLayer { .. })
+
+    // Reject invalid Dropout rate >= 1.0.
+    let bad_drop = std.bytes.Bytes.new()
+    write_layer_header(mut bad_drop, true, .Dropout, false, false, 0, 4, 4, 0, "BadDrop")
+    buf_push_f32_u32(mut bad_drop, 1.0f32, 0u32)
+    let bd_bytes = std.bytes.Bytes.into_vec(move bad_drop)
+    let bd_r = tess.data.Reader.new(bd_bytes)
+    let bd_res = try Network.parse(mut bd_r)
+    assert bd_res is .Err(.InvalidNetwork { .. })
+
+    // Reject invalid Dropout dimension > 2.
+    let bad_dim = std.bytes.Bytes.new()
+    write_layer_header(mut bad_dim, true, .Dropout, false, false, 0, 4, 4, 0, "BadDim")
+    buf_push_f32_u32(mut bad_dim, 0.5f32, 3u32)
+    let bm_bytes = std.bytes.Bytes.into_vec(move bad_dim)
+    let bm_r = tess.data.Reader.new(bm_bytes)
+    let bm_res = try Network.parse(mut bm_r)
+    assert bm_res is .Err(.InvalidNetwork { .. })
+
+    // Reject Series with only 1 child.
+    let one_s = std.bytes.Bytes.new()
+    write_layer_header(mut one_s, true, .Series, false, false, 0, 4, 4, 0, "ShortSeries")
+    one_s.push_u32_le(1u32)
+    let os_bytes = std.bytes.Bytes.into_vec(move one_s)
+    let os_r = tess.data.Reader.new(os_bytes)
+    let os_res = try Network.parse(mut os_r)
+    assert os_res is .Err(.InvalidNetwork { .. })
+
+    // Reject negative ni.
+    let neg_ni = std.bytes.Bytes.new()
+    write_layer_header(mut neg_ni, true, .Dropout, false, false, 0, -1, 4, 0, "Neg")
+    let nn_bytes = std.bytes.Bytes.into_vec(move neg_ni)
+    let nn_r = tess.data.Reader.new(nn_bytes)
+    let nn_res = try Network.parse(mut nn_r)
+    assert nn_res is .Err(.InvalidNetwork { .. })
+
+    // Reject truncated stream.
+    let trunc_bytes: Vec<u8> = [0u8, 5u8, 'I', 'n']
+    let tr_r = tess.data.Reader.new(trunc_bytes)
+    let tr_res = try Network.parse(mut tr_r)
+    assert tr_res is .Err(.Data(.UnexpectedEof { .. }))
+}
+
+priv fn buf_push_f32_u32(mut buf: std.bytes.Bytes, a: f32, b: u32) {
+    buf.push_u32_le(std.f32.to_bits(a))
+    buf.push_u32_le(b)
+}
+
+test "Convolve, Maxpool, Reconfig, and Dropout forward match C++ semantics" {
+    let lut = LutTables.new()
+
+    // 1. Convolve: 2x3 input (ni=1), half_x=1, half_y=1 => no=9.
+    let conv_node = Layer.convolve("Conv", 1, 1, 1)?
+    let conv_net = Network.from_nodes([move conv_node], 0)?
+    assert conv_net.spec() == "C3,3"
+    let conv_in = make_float_io(2, 3, 1, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    let conv_out = NetworkIo.new()
+    let rand = TessRand.from_seed(123u64)
+    conv_net.forward(conv_in, lut, mut rand, mut conv_out)?
+    assert conv_out.width() == 6 && conv_out.num_features() == 9
+
+    // Verify t=0 (y=0, x=0): x=-1 out of bounds (3 rands), x=0 (y=-1 rand, y=0 -> 1.0, y=1 -> 4.0),
+    // x=+1 (y=-1 rand, y=0 -> 2.0, y=1 -> 5.0).
+    let ref_rand = TessRand.from_seed(123u64)
+    let r0 = conv_out.f_row(0)
+    assert_net_f32_near(r0[0], ref_rand.signed_rand(1.0f64).to_f32(), 1e-6f32)
+    assert_net_f32_near(r0[1], ref_rand.signed_rand(1.0f64).to_f32(), 1e-6f32)
+    assert_net_f32_near(r0[2], ref_rand.signed_rand(1.0f64).to_f32(), 1e-6f32)
+    assert_net_f32_near(r0[3], ref_rand.signed_rand(1.0f64).to_f32(), 1e-6f32)
+    assert_net_f32_near(r0[4], 1.0f32, 1e-6f32)
+    assert_net_f32_near(r0[5], 4.0f32, 1e-6f32)
+    assert_net_f32_near(r0[6], ref_rand.signed_rand(1.0f64).to_f32(), 1e-6f32)
+    assert_net_f32_near(r0[7], 2.0f32, 1e-6f32)
+    assert_net_f32_near(r0[8], 5.0f32, 1e-6f32)
+
+    // 2. Maxpool: 4x4 input (ni=2), x_scale=2, y_scale=2 => 2x2 output (no=2), in i8 mode.
+    let mp_node = Layer.maxpool("Mp", 2, 2, 2)?
+    let mp_net = Network.from_nodes([move mp_node], 0)?
+    assert mp_net.spec() == "Mp2,2"
+    assert mp_net.x_scale_factor() == 2
+    let mp_in = make_i8_io(
+        2,
+        4,
+        2,
+        [
+            -5i8, 10i8, 3i8, 2i8, 20i8, -1i8, 7i8, 8i8,
+            1i8, 4i8, 9i8, 12i8, -2i8, 15i8, 30i8, 6i8,
+        ],
+    )
+    let mp_out = NetworkIo.new()
+    mp_net.forward(mp_in, lut, mut rand, mut mp_out)?
+    assert mp_out.int_mode()
+    assert mp_out.width() == 2 && mp_out.num_features() == 2
+    // Tile 0 covers (y=0,x=0..2) and (y=1,x=0..2): max f0 = max(-5,3,1,9)=9, max f1 = max(10,2,4,12)=12.
+    assert mp_out.i_row(0)[0] == 9i8 && mp_out.i_row(0)[1] == 12i8
+    // Tile 1 covers (y=0,x=2..4) and (y=1,x=2..4): max f0 = max(20,7,-2,30)=30, max f1 = max(-1,8,15,6)=15.
+    assert mp_out.i_row(1)[0] == 30i8 && mp_out.i_row(1)[1] == 15i8
+
+    // 3. Reconfig: 2x4 input (ni=1), x_scale=2, y_scale=2 => 1x2 output (no=4),
+    // verifying exact (x * y_scale + y) * ni stacking.
+    let rc_node = Layer.reconfig("Rc", 1, 2, 2)?
+    let rc_net = Network.from_nodes([move rc_node], 0)?
+    assert rc_net.spec() == "S2,2"
+    let rc_in = make_float_io(2, 4, 1, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32])
+    let rc_out = NetworkIo.new()
+    rc_net.forward(rc_in, lut, mut rand, mut rc_out)?
+    assert rc_out.width() == 2 && rc_out.num_features() == 4
+    // Tile 0: (x=0,y=0)=1, (x=0,y=1)=5, (x=1,y=0)=2, (x=1,y=1)=6.
+    assert_net_f32_near(rc_out.f_row(0)[0], 1.0f32, 1e-6f32)
+    assert_net_f32_near(rc_out.f_row(0)[1], 5.0f32, 1e-6f32)
+    assert_net_f32_near(rc_out.f_row(0)[2], 2.0f32, 1e-6f32)
+    assert_net_f32_near(rc_out.f_row(0)[3], 6.0f32, 1e-6f32)
+    // Tile 1: (x=0,y=0)=3, (x=0,y=1)=7, (x=1,y=0)=4, (x=1,y=1)=8.
+    assert_net_f32_near(rc_out.f_row(1)[0], 3.0f32, 1e-6f32)
+    assert_net_f32_near(rc_out.f_row(1)[1], 7.0f32, 1e-6f32)
+    assert_net_f32_near(rc_out.f_row(1)[2], 4.0f32, 1e-6f32)
+    assert_net_f32_near(rc_out.f_row(1)[3], 8.0f32, 1e-6f32)
+
+    // 4. Dropout pass-through.
+    let drop_node = Layer.dropout("Drop", 1, 0.5f32, 0u32)?
+    let drop_net = Network.from_nodes([move drop_node], 0)?
+    assert drop_net.spec() == "Do0.5"
+    let drop_out = NetworkIo.new()
+    drop_net.forward(rc_in, lut, mut rand, mut drop_out)?
+    assert drop_out.width() == 8
+    assert_net_f32_near(drop_out.f_row(7)[0], 8.0f32, 1e-6f32)
+}
+
+test "FullyConnected activations, int8 mode switch, and FirstWeightsAreFullyConnected" {
+    let lut = LutTables.new()
+    let rand = TessRand.from_seed(1u64)
+
+    // Linear / Relu / PosClip / SymClip / Tanh / Logistic / Softmax / SoftmaxNoCtc on single timestep.
+    let w_f32 = WeightMatrix.from_f32(2, 3, [1.0f32, -2.0f32, 0.5f32, -1.0f32, 1.0f32, -0.25f32])?
+    let x_io = make_float_io(1, 1, 2, [0.5f32, 1.0f32])
+    // Raw linear outputs:
+    // y0 = 1*0.5 + (-2)*1.0 + 0.5 = -1.0
+    // y1 = (-1)*0.5 + 1*1.0 - 0.25 = 0.25
+
+    let fc_lin = Network.from_nodes([Layer.fully_connected("Lin", .Linear, w_f32.clone())?], 0)?
+    let out = NetworkIo.new()
+    fc_lin.forward(x_io, lut, mut rand, mut out)?
+    assert_net_f32_near(out.f_row(0)[0], -1.0f32, 1e-6f32)
+    assert_net_f32_near(out.f_row(0)[1], 0.25f32, 1e-6f32)
+
+    let fc_relu = Network.from_nodes([Layer.fully_connected("Relu", .Relu, w_f32.clone())?], 0)?
+    fc_relu.forward(x_io, lut, mut rand, mut out)?
+    assert_net_f32_near(out.f_row(0)[0], 0.0f32, 1e-6f32)
+    assert_net_f32_near(out.f_row(0)[1], 0.25f32, 1e-6f32)
+
+    let fc_pos = Network.from_nodes([Layer.fully_connected("Pos", .PosClip, w_f32.clone())?], 0)?
+    fc_pos.forward(x_io, lut, mut rand, mut out)?
+    assert_net_f32_near(out.f_row(0)[0], 0.0f32, 1e-6f32)
+    assert_net_f32_near(out.f_row(0)[1], 0.25f32, 1e-6f32)
+
+    let fc_sym = Network.from_nodes([Layer.fully_connected("Sym", .SymClip, w_f32.clone())?], 0)?
+    fc_sym.forward(x_io, lut, mut rand, mut out)?
+    assert_net_f32_near(out.f_row(0)[0], -1.0f32, 1e-6f32)
+    assert_net_f32_near(out.f_row(0)[1], 0.25f32, 1e-6f32)
+
+    let fc_log = Network.from_nodes([Layer.fully_connected("Log", .Logistic, w_f32.clone())?], 0)?
+    fc_log.forward(x_io, lut, mut rand, mut out)?
+    assert_net_f32_near(out.f_row(0)[0], lut.logistic(-1.0f32), 1e-6f32)
+    assert_net_f32_near(out.f_row(0)[1], lut.logistic(0.25f32), 1e-6f32)
+
+    let fc_sm = Network.from_nodes([Layer.fully_connected("Sm", .SoftmaxNoCtc, w_f32.clone())?], 0)?
+    assert fc_sm.output_shape(StaticShape.new()).loss_type is .Softmax
+    fc_sm.forward(x_io, lut, mut rand, mut out)?
+    assert_net_f32_near(out.f_row(0)[0] + out.f_row(0)[1], 1.0f32, 1e-6f32)
+    assert out.f_row(0)[1] > out.f_row(0)[0]
+
+    // Critical int8 mode transition: float input -> int8 Tanh (switches to i8 + init_float_from_int)
+    // -> int8 Softmax (switches back to f32).
+    let w_tanh_i8 = WeightMatrix.from_i8(
+        2,
+        3,
+        [64i8, 0i8, 0i8, 0i8, -64i8, 0i8],
+        [1.0f32 / 127.0f32, 1.0f32 / 127.0f32],
+    )?
+    let w_sm_i8 = WeightMatrix.from_i8(
+        2,
+        3,
+        [100i8, -100i8, 0i8, -100i8, 100i8, 0i8],
+        [1.0f32 / 127.0f32, 1.0f32 / 127.0f32],
+    )?
+    let shape = StaticShape { batch: 1, height: 1, width: 0, depth: 2, loss_type: .None }
+    let nodes: Vec<Layer> = [
+        Layer.input("In", shape),
+        Layer.fully_connected("Tanh", .Tanh, move w_tanh_i8)?,
+        Layer.fully_connected("Out", .Softmax, move w_sm_i8)?,
+        Layer.series("Top", [0u32, 1u32, 2u32], 2, 2)?,
+    ]
+    let net = Network.from_nodes(move nodes, 3)?
+    assert net.first_weights_are_fully_connected() == 1
+    assert net.output_shape(shape).loss_type is .Ctc
+
+    let dump_out = NetworkIo.new()
+    let dumps = net.forward_dump_top_layers(x_io, lut, mut rand, mut dump_out)?
+    assert dumps.len() == 3
+    assert !dumps[0].2.int_mode()
+    assert dumps[1].2.int_mode()
+    assert !dumps[2].2.int_mode()
+    assert_net_f32_near(dump_out.f_row(0)[0] + dump_out.f_row(0)[1], 1.0f32, 1e-6f32)
+    assert dump_out.f_row(0)[0] > 0.5f32
+}
+
+test "Series, Parallel, Reversed, and XYTranspose forward match expected shapes and values" {
+    let lut = LutTables.new()
+    let rand = TessRand.from_seed(7u64)
+
+    // Parallel of two Linear layers (1 -> 1 each, combined 1 -> 2), preceded by Reconfig(2,1) and
+    // followed by Maxpool(3,1) => XScaleFactor == 6.
+    let shape = StaticShape { batch: 1, height: 1, width: 0, depth: 1, loss_type: .None }
+    let w_a = WeightMatrix.from_f32(1, 3, [1.0f32, 2.0f32, 0.0f32])?
+    let w_b = WeightMatrix.from_f32(1, 3, [-1.0f32, 1.0f32, 1.0f32])?
+    let nodes: Vec<Layer> = [
+        Layer.input("In", shape),
+        Layer.reconfig("Rc", 1, 2, 1)?,
+        Layer.fully_connected("A", .Linear, move w_a)?,
+        Layer.fully_connected("B", .Linear, move w_b)?,
+        Layer.parallel("Par", .Parallel, [2u32, 3u32], 2, 2)?,
+        Layer.maxpool("Mp", 2, 3, 1)?,
+        Layer.series("Top", [0u32, 1u32, 4u32, 5u32], 1, 2)?,
+    ]
+    let net = Network.from_nodes(move nodes, 6)?
+    assert net.x_scale_factor() == 6
+    // Input.output_shape returns its own StaticShape (width=0), so Series yields width=0, depth=2.
+    let out_shape = net.output_shape(StaticShape { batch: 1, height: 1, width: 12, depth: 1, loss_type: .None })
+    assert out_shape.width == 0 && out_shape.depth == 2
+    // Verify Reconfig + Maxpool output_shape division directly on a fixed-width shape.
+    let rc_shape = Network.from_nodes([Layer.reconfig("Rc", 1, 2, 1)?], 0)?
+        .output_shape(StaticShape { batch: 1, height: 1, width: 12, depth: 1, loss_type: .None })
+    assert rc_shape.width == 6 && rc_shape.depth == 2
+
+    let inp = make_float_io(1, 6, 1, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    let fwd_out = NetworkIo.new()
+    net.forward(inp, lut, mut rand, mut fwd_out)?
+    assert fwd_out.width() == 1 && fwd_out.num_features() == 2
+    // Reconfig tiles: [1,2], [3,4], [5,6].
+    // A: [5, 11, 17] -> max 17; B: [2, 2, 2] -> max 2.
+    assert_net_f32_near(fwd_out.f_row(0)[0], 17.0f32, 1e-5f32)
+    assert_net_f32_near(fwd_out.f_row(0)[1], 2.0f32, 1e-5f32)
+
+    let dump_out = NetworkIo.new()
+    let dumps = net.forward_dump_top_layers(inp, lut, mut rand, mut dump_out)?
+    assert dumps.len() == 4
+    assert_net_f32_near(dump_out.f_row(0)[0], fwd_out.f_row(0)[0], 1e-6f32)
+    assert_net_f32_near(dump_out.f_row(0)[1], fwd_out.f_row(0)[1], 1e-6f32)
+
+    // XYTranspose wrapping LstmSummary: input (h=2, w=3) -> transposed (h=3, w=2) -> summary reduces
+    // transposed width to 1 -> (h=3, w=1) -> transposed back to (h=1, w=3)!
+    let zero_w = WeightMatrix.from_f32(1, 3, [0.0f32, 0.0f32, 0.0f32])?
+    let ci_w = WeightMatrix.from_f32(1, 3, [1.0f32, 0.0f32, 0.0f32])?
+    let sum_lstm = Layer.lstm(
+        "Sum",
+        .LstmSummary,
+        1,
+        1,
+        [move ci_w, zero_w.clone(), zero_w.clone(), zero_w.clone()],
+        .None,
+    )?
+    let txy = Layer.reversed("Txy", .XYTranspose, 0u32, 1, 1)?
+    let txy_net = Network.from_nodes([move sum_lstm, move txy], 1)?
+    assert txy_net.spec() == "TxyLfys1"
+    let t_in = make_float_io(2, 3, 1, [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    let t_out = NetworkIo.new()
+    txy_net.forward(t_in, lut, mut rand, mut t_out)?
+    assert t_out.stride_map().size(.Height) == 1 && t_out.stride_map().size(.Width) == 3
+    assert t_out.width() == 3
+}
+
+test "Lstm 1D, 2D forget-gate maxpool, LstmSummary, LstmSoftmax, and LstmSoftmaxEncoded" {
+    let lut = LutTables.new()
+    let rand = TessRand.from_seed(42u64)
+
+    // 1. 1D LSTM (ni=1, ns=1, na=2):
+    // CI = tanh(x), GI = logistic(10) ~ 1, GF1 = logistic(10) ~ 1, GO = logistic(10) ~ 1.
+    // On 2 rows of width 2: row 0 = [1.0, 1.0], row 1 = [0.5, 0.0].
+    // Row-end reset means row 1 starts with state=0!
+    let ci = WeightMatrix.from_f32(1, 3, [1.0f32, 0.0f32, 0.0f32])?
+    let always_one = WeightMatrix.from_f32(1, 3, [0.0f32, 0.0f32, 16.0f32])?
+    let lstm1d = Layer.lstm(
+        "L1D",
+        .Lstm,
+        1,
+        1,
+        [ci.clone(), always_one.clone(), always_one.clone(), always_one.clone()],
+        .None,
+    )?
+    let net1d = Network.from_nodes([move lstm1d], 0)?
+    assert net1d.spec() == "Lfx1"
+    assert net1d.first_weights_are_fully_connected() == 0
+
+    let in_2x2 = make_float_io(2, 2, 1, [1.0f32, 1.0f32, 0.5f32, 0.0f32])
+    let out1d = NetworkIo.new()
+    net1d.forward(in_2x2, lut, mut rand, mut out1d)?
+    let t1 = lut.tanh(1.0f32)
+    let t05 = lut.tanh(0.5f32)
+    // t=0: state = t1, out = tanh(t1)
+    assert_net_f32_near(out1d.f_row(0)[0], lut.tanh(t1), 1e-5f32)
+    // t=1: state = 2*t1, out = tanh(2*t1)
+    assert_net_f32_near(out1d.f_row(1)[0], lut.tanh(2.0f32 * t1), 1e-5f32)
+    // t=2 (new row -> state reset to 0): state = t05, out = tanh(t05)
+    assert_net_f32_near(out1d.f_row(2)[0], lut.tanh(t05), 1e-5f32)
+    // t=3: state = t05 + 0, out = tanh(t05)
+    assert_net_f32_near(out1d.f_row(3)[0], lut.tanh(t05), 1e-5f32)
+
+    // 2. 2D LSTM (ni=1, ns=1, na=3):
+    // GF1 = logistic(-16) = 0, GFS = logistic(16) = 1.
+    // On row 0 (y=0), valid_2d is false so GF1=0 resets state each step -> state at (0,0)=t1, (0,1)=t05.
+    // On row 1 (y=1), valid_2d is true and GFS(1) > GF1(0), so state inherits states_2d[x] from row 0!
+    let ci2 = WeightMatrix.from_f32(1, 4, [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    let one2 = WeightMatrix.from_f32(1, 4, [0.0f32, 0.0f32, 0.0f32, 16.0f32])?
+    let zero2 = WeightMatrix.from_f32(1, 4, [0.0f32, 0.0f32, 0.0f32, -16.0f32])?
+    let lstm2d = Layer.lstm(
+        "L2D",
+        .Lstm,
+        1,
+        1,
+        [move ci2, one2.clone(), move zero2, one2.clone(), move one2],
+        .None,
+    )?
+    let net2d = Network.from_nodes([move lstm2d], 0)?
+    let in_2d = make_float_io(2, 2, 1, [1.0f32, 0.5f32, 0.0f32, 0.0f32])
+    let out2d = NetworkIo.new()
+    net2d.forward(in_2d, lut, mut rand, mut out2d)?
+    // Row 0: states_2d[0] = t1, states_2d[1] = t05.
+    // Row 1 (inputs 0): pulls states_2d[0]=t1 at t=2 and states_2d[1]=t05 at t=3!
+    assert_net_f32_near(out2d.f_row(2)[0], lut.tanh(t1), 1e-5f32)
+    assert_net_f32_near(out2d.f_row(3)[0], lut.tanh(t05), 1e-5f32)
+
+    // 3. LstmSoftmaxEncoded (ni=1, ns=1, no=4 => nf=ceil_log2(4)=2, na=1+2+1=4).
+    let w_gate = WeightMatrix.from_f32(1, 5, [0.5f32, 0.1f32, -0.1f32, 0.2f32, 0.0f32])?
+    let w_sm = WeightMatrix.from_f32(4, 2, [1.0f32, 0.0f32, -1.0f32, 0.5f32, 0.2f32, -0.3f32, 0.8f32, 0.1f32])?
+    let sm_node = Layer.fully_connected("Sm", .Softmax, move w_sm)?
+    let le_node = Layer.lstm(
+        "LE",
+        .LstmSoftmaxEncoded,
+        1,
+        4,
+        [w_gate.clone(), w_gate.clone(), w_gate.clone(), move w_gate],
+        .Some(0u32),
+    )?
+    let le_net = Network.from_nodes([move sm_node, move le_node], 1)?
+    assert le_net.spec() == "LE1Fc4"
+    let le_in = make_float_io(1, 3, 1, [0.5f32, -0.5f32, 1.0f32])
+    let le_out = NetworkIo.new()
+    le_net.forward(le_in, lut, mut rand, mut le_out)?
+    assert !le_out.int_mode()
+    assert le_out.width() == 3 && le_out.num_features() == 4
+    for t in 0u64..3 {
+        let row = le_out.f_row(t)
+        let sum = row[0] + row[1] + row[2] + row[3]
+        assert_net_f32_near(sum, 1.0f32, 1e-5f32)
+    }
+}
+
+test "greedy_ctc_labels collapses duplicates and drops null_char" {
+    // 5 timesteps, 4 classes, null_char=3.
+    // Argmax sequence: [3, 1, 1, 3, 1, 2, 2, 0] -> collapsed non-null: [1, 1, 2, 0].
+    let io = make_float_io(
+        1,
+        8,
+        4,
+        [
+            0.1f32, 0.1f32, 0.1f32, 0.7f32,
+            0.1f32, 0.8f32, 0.05f32, 0.05f32,
+            0.1f32, 0.8f32, 0.05f32, 0.05f32,
+            0.05f32, 0.05f32, 0.1f32, 0.8f32,
+            0.05f32, 0.85f32, 0.05f32, 0.05f32,
+            0.05f32, 0.05f32, 0.85f32, 0.05f32,
+            0.05f32, 0.05f32, 0.85f32, 0.05f32,
+            0.9f32, 0.05f32, 0.03f32, 0.02f32,
+        ],
+    )
+    let labels = greedy_ctc_labels(io, 3)
+    assert labels.len() == 4
+    assert labels[0] == 1 && labels[1] == 1 && labels[2] == 2 && labels[3] == 0
+}
+
+test "Recognizer loads real eng.traineddata and runs forward with layer dumps" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?
+        let td = tess.data.Tessdata.from_bytes(move raw)?
+        let rec = Recognizer.from_tessdata(td)?
+
+        assert rec.network_str().starts_with("[1,36,0,1")
+        assert rec.num_inputs() == 36
+        assert rec.num_outputs() == 111
+        assert rec.null_char() == 110
+        assert rec.is_int_mode()
+        assert !rec.int_input()
+        assert rec.is_recoding()
+        assert rec.network().x_scale_factor() == 3
+
+        // Build a clean 120x36 grayscale line image with vertical bars so contrast is non-zero.
+        let img = tess.img.GrayImage.filled(120u32, 36u32, 245u8)?
+        for y in 8u32..28u32 {
+            for x in 20u32..24u32 {
+                img.set_pixel(x, y, 20u8)
+            }
+            for x in 50u32..54u32 {
+                img.set_pixel(x, y, 20u8)
+            }
+        }
+
+        let res = rec.recognize_line(img, 0.0f32, true)?
+        assert res.prescaled.width == 120u32 && res.prescaled.height == 36u32
+        assert !res.inputs.int_mode()
+        assert !res.outputs.int_mode()
+        assert res.outputs.num_features() == 111
+        assert res.outputs.width() == 40
+        assert res.layers.len() > 0
+
+        // Final dumped layer must match outputs exactly and every softmax row must sum to 1.0.
+        let last_io: view NetworkIo = res.layers[res.layers.len() - 1].2
+        assert last_io.width() == res.outputs.width()
+        assert last_io.num_features() == res.outputs.num_features()
+        for t in 0..res.outputs.width() {
+            let row = res.outputs.f_row(t)
+            let last_row = last_io.f_row(t)
+            let sum = 0.0f32
+            for j in 0..res.outputs.num_features() {
+                assert row[j].is_finite()
+                assert_net_f32_near(row[j], last_row[j], 1e-6f32)
+                sum += row[j]
+            }
+            assert_net_f32_near(sum, 1.0f32, 1e-4f32)
+        }
+    }
+}

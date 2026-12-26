@@ -1,0 +1,1827 @@
+namespace tess.lstm
+
+/// Network behavior flag indicating per-child learning rates are serialized in `Plumbing`.
+pub const NF_LAYER_SPECIFIC_LR: i32 = 64
+
+/// Network behavior flag indicating Adam optimizer state is enabled.
+pub const NF_ADAM: i32 = 128
+
+/// Maximum child count accepted when deserializing a `Plumbing` node.
+priv const MAX_PLUMBING_STACK: u64 = 10_000
+
+/// Maximum graph nesting depth accepted during deserialization.
+priv const MAX_NETWORK_DEPTH: u32 = 64
+
+/// Maximum absolute cell state magnitude inside `Lstm.forward` (`kStateClip`).
+priv const LSTM_STATE_CLIP: f32 = 100.0f32
+
+/// Runtime layer type tag matching `tesseract::NetworkType` and `kTypeNames`.
+@derive(Copy, Eq, Show)
+pub enum NetworkType {
+    None
+    Input
+    Convolve
+    Maxpool
+    Parallel
+    Replicated
+    ParRlLstm
+    ParUdLstm
+    Par2dLstm
+    Series
+    Reconfig
+    XReversed
+    YReversed
+    XYTranspose
+    Lstm
+    LstmSummary
+    Logistic
+    PosClip
+    SymClip
+    Tanh
+    Relu
+    Linear
+    Softmax
+    SoftmaxNoCtc
+    LstmSoftmax
+    LstmSoftmaxEncoded
+    TensorFlow
+    Dropout
+}
+
+/// Converts a legacy serialized `i8` layer tag (`0..27`) to `NetworkType`.
+pub fn NetworkType.from_i8(tag: i8) -> Option<NetworkType> {
+    match tag {
+        0 => .Some(.None)
+        1 => .Some(.Input)
+        2 => .Some(.Convolve)
+        3 => .Some(.Maxpool)
+        4 => .Some(.Parallel)
+        5 => .Some(.Replicated)
+        6 => .Some(.ParRlLstm)
+        7 => .Some(.ParUdLstm)
+        8 => .Some(.Par2dLstm)
+        9 => .Some(.Series)
+        10 => .Some(.Reconfig)
+        11 => .Some(.XReversed)
+        12 => .Some(.YReversed)
+        13 => .Some(.XYTranspose)
+        14 => .Some(.Lstm)
+        15 => .Some(.LstmSummary)
+        16 => .Some(.Logistic)
+        17 => .Some(.PosClip)
+        18 => .Some(.SymClip)
+        19 => .Some(.Tanh)
+        20 => .Some(.Relu)
+        21 => .Some(.Linear)
+        22 => .Some(.Softmax)
+        23 => .Some(.SoftmaxNoCtc)
+        24 => .Some(.LstmSoftmax)
+        25 => .Some(.LstmSoftmaxEncoded)
+        26 => .Some(.TensorFlow)
+        27 => .Some(.Dropout)
+        _ => .None
+    }
+}
+
+/// Converts a modern serialized layer type name (`kTypeNames`) to `NetworkType`.
+pub fn NetworkType.from_name(name: str) -> Option<NetworkType> {
+    match name {
+        "Invalid" => .Some(.None)
+        "Input" => .Some(.Input)
+        "Convolve" => .Some(.Convolve)
+        "Maxpool" => .Some(.Maxpool)
+        "Parallel" => .Some(.Parallel)
+        "Replicated" => .Some(.Replicated)
+        "ParBidiLSTM" => .Some(.ParRlLstm)
+        "DepParUDLSTM" => .Some(.ParUdLstm)
+        "Par2dLSTM" => .Some(.Par2dLstm)
+        "Series" => .Some(.Series)
+        "Reconfig" => .Some(.Reconfig)
+        "RTLReversed" => .Some(.XReversed)
+        "TTBReversed" => .Some(.YReversed)
+        "XYTranspose" => .Some(.XYTranspose)
+        "LSTM" => .Some(.Lstm)
+        "SummLSTM" => .Some(.LstmSummary)
+        "Logistic" => .Some(.Logistic)
+        "LinLogistic" => .Some(.PosClip)
+        "LinTanh" => .Some(.SymClip)
+        "Tanh" => .Some(.Tanh)
+        "Relu" => .Some(.Relu)
+        "Linear" => .Some(.Linear)
+        "Softmax" => .Some(.Softmax)
+        "SoftmaxNoCTC" => .Some(.SoftmaxNoCtc)
+        "LSTMSoftmax" => .Some(.LstmSoftmax)
+        "LSTMBinarySoftmax" => .Some(.LstmSoftmaxEncoded)
+        "TensorFlow" => .Some(.TensorFlow)
+        "Dropout" => .Some(.Dropout)
+        _ => .None
+    }
+}
+
+/// Returns the canonical serialized `kTypeNames` string for `kind`.
+pub fn NetworkType.name(kind: NetworkType) -> str {
+    match kind {
+        .None => "Invalid"
+        .Input => "Input"
+        .Convolve => "Convolve"
+        .Maxpool => "Maxpool"
+        .Parallel => "Parallel"
+        .Replicated => "Replicated"
+        .ParRlLstm => "ParBidiLSTM"
+        .ParUdLstm => "DepParUDLSTM"
+        .Par2dLstm => "Par2dLSTM"
+        .Series => "Series"
+        .Reconfig => "Reconfig"
+        .XReversed => "RTLReversed"
+        .YReversed => "TTBReversed"
+        .XYTranspose => "XYTranspose"
+        .Lstm => "LSTM"
+        .LstmSummary => "SummLSTM"
+        .Logistic => "Logistic"
+        .PosClip => "LinLogistic"
+        .SymClip => "LinTanh"
+        .Tanh => "Tanh"
+        .Relu => "Relu"
+        .Linear => "Linear"
+        .Softmax => "Softmax"
+        .SoftmaxNoCtc => "SoftmaxNoCTC"
+        .LstmSoftmax => "LSTMSoftmax"
+        .LstmSoftmaxEncoded => "LSTMBinarySoftmax"
+        .TensorFlow => "TensorFlow"
+        .Dropout => "Dropout"
+    }
+}
+
+/// Layer-specific scalar parameters stored alongside arena child and weight lists.
+@derive(Copy, Eq, Show)
+pub enum LayerDetail {
+    Input { shape: StaticShape, cached_x_scale: i32 }
+    Convolve { half_x: i32, half_y: i32 }
+    Maxpool { x_scale: i32, y_scale: i32 }
+    Reconfig { x_scale: i32, y_scale: i32 }
+    Reversed
+    Series
+    Parallel
+    FullyConnected
+    Lstm { na: i32, ns: i32, nf: i32, is_2d: bool, softmax_node: Option<u32> }
+    Dropout { dropout_rate: f32, dropout_dim: u32 }
+}
+
+/// One node in a flat-arena LSTM `Network`.
+pub struct Layer {
+    pub kind: NetworkType
+    pub training: bool
+    pub needs_to_backprop: bool
+    pub network_flags: i32
+    pub ni: i32
+    pub no: i32
+    pub num_weights: i32
+    pub name: str
+    pub detail: LayerDetail
+    priv children: Vec<u32>
+    priv learning_rates: Vec<f32>
+    priv weights: Vec<WeightMatrix>
+}
+
+/// Borrows the child arena indices of this layer.
+@inline
+pub fn Layer.children(layer: Layer) -> [u32] {
+    layer.children.view_of()
+}
+
+/// Borrows the optional per-child learning rates of a `Plumbing` layer.
+@inline
+pub fn Layer.learning_rates(layer: Layer) -> [f32] {
+    layer.learning_rates.view_of()
+}
+
+/// Constructs an `Input` layer node.
+pub fn Layer.input(name: str, shape: StaticShape) -> Layer {
+    let ni = if shape.height == 1 { shape.depth } else { shape.height }
+    let no = shape.depth
+    Layer {
+        kind: .Input
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no
+        num_weights: 0
+        name: name.clone()
+        detail: .Input { shape, cached_x_scale: 1 }
+        children: []
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `Convolve` layer node.
+pub fn Layer.convolve(name: str, ni: i32, half_x: i32, half_y: i32) -> Layer fails { Error } {
+    if ni <= 0 || half_x < 0 || half_y < 0 {
+        fail .InvalidNetwork { reason: "invalid Convolve parameters" }
+    }
+    let kx = 2i64 * half_x.to_i64() + 1i64
+    let ky = 2i64 * half_y.to_i64() + 1i64
+    let no_i64 = ni.to_i64() * kx * ky
+    if no_i64 > std.i32.MAX.to_i64() {
+        fail .InvalidNetwork { reason: "Convolve output channels overflow i32" }
+    }
+    Layer {
+        kind: .Convolve
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no: no_i64.to_i32()
+        num_weights: 0
+        name: name.clone()
+        detail: .Convolve { half_x, half_y }
+        children: []
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `Maxpool` layer node.
+pub fn Layer.maxpool(name: str, ni: i32, x_scale: i32, y_scale: i32) -> Layer fails { Error } {
+    if ni <= 0 || x_scale <= 0 || y_scale <= 0 {
+        fail .InvalidNetwork { reason: "invalid Maxpool parameters" }
+    }
+    Layer {
+        kind: .Maxpool
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no: ni
+        num_weights: 0
+        name: name.clone()
+        detail: .Maxpool { x_scale, y_scale }
+        children: []
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `Reconfig` layer node.
+pub fn Layer.reconfig(name: str, ni: i32, x_scale: i32, y_scale: i32) -> Layer fails { Error } {
+    if ni <= 0 || x_scale <= 0 || y_scale <= 0 {
+        fail .InvalidNetwork { reason: "invalid Reconfig parameters" }
+    }
+    let no_i64 = ni.to_i64() * x_scale.to_i64() * y_scale.to_i64()
+    if no_i64 > std.i32.MAX.to_i64() {
+        fail .InvalidNetwork { reason: "Reconfig output channels overflow i32" }
+    }
+    Layer {
+        kind: .Reconfig
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no: no_i64.to_i32()
+        num_weights: 0
+        name: name.clone()
+        detail: .Reconfig { x_scale, y_scale }
+        children: []
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `Reversed` (`XReversed`, `YReversed`, or `XYTranspose`) layer node.
+pub fn Layer.reversed(name: str, kind: NetworkType, child: u32, ni: i32, no: i32) -> Layer fails { Error } {
+    if !(kind is .XReversed | .YReversed | .XYTranspose) {
+        fail .InvalidNetwork { reason: "expected Reversed NetworkType" }
+    }
+    Layer {
+        kind
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no
+        num_weights: 0
+        name: name.clone()
+        detail: .Reversed
+        children: [child]
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `Series` layer node.
+pub fn Layer.series(name: str, move children: Vec<u32>, ni: i32, no: i32) -> Layer fails { Error } {
+    if children.len() < 2 {
+        fail .InvalidNetwork { reason: "Series requires at least two child layers" }
+    }
+    Layer {
+        kind: .Series
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no
+        num_weights: 0
+        name: name.clone()
+        detail: .Series
+        children
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `Parallel` (or variant) layer node.
+pub fn Layer.parallel(
+    name: str,
+    kind: NetworkType,
+    move children: Vec<u32>,
+    ni: i32,
+    no: i32,
+) -> Layer fails { Error } {
+    if !(kind is .Parallel | .Replicated | .ParRlLstm | .ParUdLstm | .Par2dLstm) {
+        fail .InvalidNetwork { reason: "expected Parallel NetworkType" }
+    }
+    if children.is_empty() {
+        fail .InvalidNetwork { reason: "Parallel requires at least one child layer" }
+    }
+    Layer {
+        kind
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no
+        num_weights: 0
+        name: name.clone()
+        detail: .Parallel
+        children
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Constructs a `FullyConnected` layer node with the given activation `kind` and `weights`.
+pub fn Layer.fully_connected(
+    name: str,
+    kind: NetworkType,
+    move weights: WeightMatrix,
+) -> Layer fails { Error } {
+    if !is_fully_connected_type(kind) {
+        fail .InvalidNetwork { reason: "expected FullyConnected NetworkType" }
+    }
+    let ni = weights.num_inputs().to_i32()
+    let no = weights.rows().to_i32()
+    let num_w = (weights.rows() * weights.cols()).to_i32()
+    Layer {
+        kind
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no
+        num_weights: num_w
+        name: name.clone()
+        detail: .FullyConnected
+        children: []
+        learning_rates: []
+        weights: [move weights]
+    }
+}
+
+/// Constructs an `Lstm` layer node from its gate matrices (`[CI, GI, GF1, GO]` plus optional `GFS`)
+/// and optional embedded `softmax_node` arena index.
+pub fn Layer.lstm(
+    name: str,
+    kind: NetworkType,
+    ni: i32,
+    no: i32,
+    move gate_weights: Vec<WeightMatrix>,
+    softmax_node: Option<u32>,
+) -> Layer fails { Error } {
+    if !(kind is .Lstm | .LstmSummary | .LstmSoftmax | .LstmSoftmaxEncoded) {
+        fail .InvalidNetwork { reason: "expected LSTM NetworkType" }
+    }
+    if gate_weights.len() != 4 && gate_weights.len() != 5 {
+        fail .InvalidNetwork { reason: "LSTM requires 4 (1D) or 5 (2D) gate weight matrices" }
+    }
+    let is_2d = gate_weights.len() == 5
+    let ns = gate_weights[0].rows().to_i32()
+    let na = gate_weights[0].num_inputs().to_i32()
+    let nf = match kind {
+        .LstmSoftmax => no
+        .LstmSoftmaxEncoded => {
+            if no <= 0 {
+                fail .InvalidNetwork { reason: "LSTMBinarySoftmax requires positive outputs" }
+            }
+            ceil_log2(no.to_u32()).to_i32()
+        }
+        _ => 0
+    }
+    let expected_na = ni + nf + (if is_2d { 2 } else { 1 }) * ns
+    if na != expected_na {
+        fail .InvalidNetwork { reason: "LSTM gate input dimension mismatch" }
+    }
+    for w in gate_weights {
+        if w.rows() != ns.to_u64() || w.cols() != na.to_u64() + 1 {
+            fail .InvalidNetwork { reason: "LSTM gate weight dimensions inconsistent" }
+        }
+    }
+    if (kind is .Lstm | .LstmSummary) && ns != no {
+        fail .InvalidNetwork { reason: "plain LSTM requires ns == no" }
+    }
+    if (kind is .LstmSoftmax | .LstmSoftmaxEncoded) && softmax_node.is_none() {
+        fail .InvalidNetwork { reason: "softmax LSTM requires embedded softmax node" }
+    }
+    Layer {
+        kind
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no
+        num_weights: 0
+        name: name.clone()
+        detail: .Lstm { na, ns, nf, is_2d, softmax_node }
+        children: []
+        learning_rates: []
+        weights: move gate_weights
+    }
+}
+
+/// Constructs a `Dropout` pass-through layer node.
+pub fn Layer.dropout(name: str, ni: i32, dropout_rate: f32, dropout_dim: u32) -> Layer fails { Error } {
+    if !(dropout_rate >= 0.0f32 && dropout_rate < 1.0f32 && dropout_dim <= 2) {
+        fail .InvalidNetwork { reason: "invalid Dropout rate or dimension" }
+    }
+    Layer {
+        kind: .Dropout
+        training: false
+        needs_to_backprop: false
+        network_flags: 0
+        ni
+        no: ni
+        num_weights: 0
+        name: name.clone()
+        detail: .Dropout { dropout_rate, dropout_dim }
+        children: []
+        learning_rates: []
+        weights: []
+    }
+}
+
+/// Flat-arena neural network graph matching Tesseract's `Network` hierarchy.
+pub struct Network {
+    priv nodes: Vec<Layer>
+    priv root: u32
+}
+
+/// Wraps a validated arena `nodes` vector and `root` index into a `Network`.
+pub fn Network.from_nodes(move nodes: Vec<Layer>, root: u32) -> Network fails { Error } {
+    if nodes.is_empty() || root.to_u64() >= nodes.len() {
+        fail .InvalidNetwork { reason: "root node index out of arena bounds" }
+    }
+    let n = nodes.len()
+    for node in nodes {
+        for c in node.children {
+            if c.to_u64() >= n {
+                fail .InvalidNetwork { reason: "child node index out of arena bounds" }
+            }
+        }
+        if node.detail is .Lstm { softmax_node: .Some(sm), .. } {
+            if sm.to_u64() >= n {
+                fail .InvalidNetwork { reason: "embedded softmax node index out of arena bounds" }
+            }
+        }
+    }
+    Network { nodes, root }
+}
+
+/// Deserializes a complete `Network` graph from `r`, matching `Network::CreateFromFile`.
+pub fn Network.parse(mut r: tess.data.Reader) -> Network fails { Error } {
+    let nodes: Vec<Layer> = []
+    let root = parse_node(mut nodes, mut r, 0)?
+    Network { nodes, root }
+}
+
+/// Returns the arena index of the root layer.
+@inline
+pub fn Network.root(net: Network) -> u32 {
+    net.root
+}
+
+/// Returns the number of layer nodes in the arena.
+@inline
+pub fn Network.node_count(net: Network) -> u64 {
+    net.nodes.len()
+}
+
+/// Borrows the layer node at arena index `idx`.
+@inline
+pub fn Network.layer(net: Network, idx: u32) -> view Layer {
+    net.nodes[idx.to_u64()]
+}
+
+/// Returns the `NetworkType` of the root layer.
+@inline
+pub fn Network.kind(net: Network) -> NetworkType {
+    net.nodes[net.root.to_u64()].kind
+}
+
+/// Returns the input channel / height count of the root layer (`Network::NumInputs`).
+@inline
+pub fn Network.num_inputs(net: Network) -> i32 {
+    net.nodes[net.root.to_u64()].ni
+}
+
+/// Returns the output feature count of the root layer (`Network::NumOutputs`).
+@inline
+pub fn Network.num_outputs(net: Network) -> i32 {
+    net.nodes[net.root.to_u64()].no
+}
+
+/// Returns the serialized weight count of the root layer (`Network::num_weights`).
+@inline
+pub fn Network.num_weights(net: Network) -> i32 {
+    net.nodes[net.root.to_u64()].num_weights
+}
+
+/// Returns the required input `StaticShape` of the network.
+pub fn Network.input_shape(net: Network) -> StaticShape {
+    node_input_shape(net, net.root)
+}
+
+/// Computes the output `StaticShape` produced from `input_shape`.
+pub fn Network.output_shape(net: Network, input_shape: StaticShape) -> StaticShape {
+    node_output_shape(net, net.root, input_shape)
+}
+
+/// Returns the cumulative horizontal reduction factor of the network (`Network::XScaleFactor`).
+pub fn Network.x_scale_factor(net: Network) -> i32 {
+    node_x_scale_factor(net, net.root)
+}
+
+/// Propagates the cached horizontal scale factor down to `Input` layers (`Network::CacheXScaleFactor`).
+pub fn Network.cache_x_scale_factor(mut net: Network, factor: i32) {
+    node_cache_x_scale_factor(mut net, net.root, factor)
+}
+
+/// Returns the VGSL-style spec string of the root network, matching `Network::spec()`.
+pub fn Network.spec(net: Network) -> str {
+    node_spec(net, net.root)
+}
+
+/// Returns the VGSL-style spec string of arena node `idx`, matching `Network::spec()`.
+pub fn Network.layer_spec(net: Network, idx: u32) -> str {
+    node_spec(net, idx)
+}
+
+/// Looks for the first layer with weights below the root, matching
+/// `FirstWeightsAreFullyConnected`: `1` for `FullyConnected`, `0` for other weighted
+/// layers, and `-1` if no weighted layer is found.
+pub fn Network.first_weights_are_fully_connected(net: Network) -> i32 {
+    first_weights_are_fc_node(net, net.root)
+}
+
+/// Executes forward inference from `input` into `output`.
+pub fn Network.forward(
+    mut net: Network,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) fails { Error } {
+    forward_node(mut net, net.root, input, lut, mut rand, mut output)?
+}
+
+/// Executes forward inference while capturing `(spec, name, output)` for every top-level
+/// child of the root `Series` (or the root itself if not a `Series`), matching
+/// `ref_probe.cpp --dump-layers`.
+pub fn Network.forward_dump_top_layers(
+    mut net: Network,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) -> Vec<(str, str, NetworkIo)> fails { Error } {
+    let root_idx = net.root
+    let top_indices: Vec<u32> = []
+    if net.nodes[root_idx.to_u64()].detail is .Series {
+        for c in net.nodes[root_idx.to_u64()].children {
+            top_indices.push(c)
+        }
+    } else {
+        top_indices.push(root_idx)
+    }
+
+    let dumps: Vec<(str, str, NetworkIo)> = Vec.with_capacity(top_indices.len())
+    let cur_in = input.clone()
+    for child_idx in top_indices {
+        let cur_out = NetworkIo.new()
+        forward_node(mut net, child_idx, cur_in, lut, mut rand, mut cur_out)?
+        let layer_spec = node_spec(net, child_idx)
+        let layer_name = net.nodes[child_idx.to_u64()].name.clone()
+        dumps.push((move layer_spec, move layer_name, cur_out.clone()))
+        cur_in = move cur_out
+    }
+    output = move cur_in
+    dumps
+}
+
+// ============================================================================
+// Deserialization
+// ============================================================================
+
+priv fn parse_node(
+    mut nodes: Vec<Layer>,
+    mut r: tess.data.Reader,
+    depth: u32,
+) -> u32 fails { Error } {
+    if depth > MAX_NETWORK_DEPTH {
+        fail .InvalidNetwork { reason: "network nesting depth exceeds limit" }
+    }
+    let kind = parse_network_type(mut r)?
+    let training_raw = net_read_i8(mut r)?
+    let training = training_raw == 1i8
+    let needs_raw = net_read_i8(mut r)?
+    let needs_to_backprop = needs_raw != 0i8
+    let network_flags = net_read_i32(mut r)?
+    let ni = net_read_i32(mut r)?
+    let no = net_read_i32(mut r)?
+    let num_weights = net_read_i32(mut r)?
+    let name = net_read_str(mut r)?
+
+    if ni < 0 || no < 0 || num_weights < 0 {
+        fail .InvalidNetwork { reason: "negative ni, no, or num_weights in layer header" }
+    }
+
+    match kind {
+        .None => fail .InvalidNetwork { reason: "invalid network layer type" }
+        .TensorFlow => fail .UnsupportedLayer { kind: "TensorFlow" }
+        .Input => {
+            let shape = StaticShape.parse(mut r)?
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni
+                no
+                num_weights
+                name
+                detail: .Input { shape, cached_x_scale: 1 }
+                children: []
+                learning_rates: []
+                weights: []
+            })
+            idx
+        }
+        .Convolve => {
+            let half_x = net_read_i32(mut r)?
+            let half_y = net_read_i32(mut r)?
+            if half_x < 0 || half_y < 0 || ni <= 0 {
+                fail .InvalidNetwork { reason: "invalid Convolve parameters" }
+            }
+            let kx = 2i64 * half_x.to_i64() + 1i64
+            let ky = 2i64 * half_y.to_i64() + 1i64
+            if kx > std.i32.MAX.to_i64() / ky {
+                fail .InvalidNetwork { reason: "Convolve kernel area overflows i32" }
+            }
+            let kxky = kx * ky
+            if ni.to_i64() > std.i32.MAX.to_i64() / kxky {
+                fail .InvalidNetwork { reason: "Convolve output channels overflow i32" }
+            }
+            let computed_no = (ni.to_i64() * kxky).to_i32()
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni
+                no: computed_no
+                num_weights
+                name
+                detail: .Convolve { half_x, half_y }
+                children: []
+                learning_rates: []
+                weights: []
+            })
+            idx
+        }
+        .Reconfig | .Maxpool => {
+            let x_scale = net_read_i32(mut r)?
+            let y_scale = net_read_i32(mut r)?
+            if x_scale <= 0 || y_scale <= 0 || ni <= 0 {
+                fail .InvalidNetwork { reason: "invalid Reconfig/Maxpool scale parameters" }
+            }
+            let xsys = x_scale.to_i64() * y_scale.to_i64()
+            if ni.to_i64() > std.i32.MAX.to_i64() / xsys {
+                fail .InvalidNetwork { reason: "Reconfig/Maxpool output channels overflow i32" }
+            }
+            let computed_no = if kind is .Maxpool { ni } else { (ni.to_i64() * xsys).to_i32() }
+            let detail = if kind is .Maxpool {
+                LayerDetail.Maxpool { x_scale, y_scale }
+            } else {
+                LayerDetail.Reconfig { x_scale, y_scale }
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni
+                no: computed_no
+                num_weights
+                name
+                detail
+                children: []
+                learning_rates: []
+                weights: []
+            })
+            idx
+        }
+        .Series | .Parallel | .Replicated | .ParRlLstm | .ParUdLstm | .Par2dLstm
+        | .XReversed | .YReversed | .XYTranspose => {
+            let size = net_read_u32(mut r)?.to_u64()
+            if size > MAX_PLUMBING_STACK {
+                fail .InvalidNetwork { reason: "plumbing child stack exceeds size limit" }
+            }
+            if size == 0 || ((kind is .Series) && size == 1) {
+                fail .InvalidNetwork { reason: "plumbing child stack too small" }
+            }
+            if (kind is .XReversed | .YReversed | .XYTranspose) && size != 1 {
+                fail .InvalidNetwork { reason: "Reversed layer must contain exactly one child" }
+            }
+            let children: Vec<u32> = Vec.with_capacity(size)
+            let combined_ni = 0i32
+            let combined_no = 0i32
+            for i in 0..size {
+                let child_idx = parse_node(mut nodes, mut r, depth + 1)?
+                let child_ni = nodes[child_idx.to_u64()].ni
+                let child_no = nodes[child_idx.to_u64()].no
+                if i == 0 {
+                    combined_ni = child_ni
+                    combined_no = child_no
+                } else if kind is .Series {
+                    if combined_no != child_ni {
+                        fail .InvalidNetwork { reason: "Series child input/output mismatch" }
+                    }
+                    combined_no = child_no
+                } else {
+                    if combined_ni != child_ni {
+                        fail .InvalidNetwork { reason: "Parallel child input size mismatch" }
+                    }
+                    if child_no > std.i32.MAX - combined_no {
+                        fail .InvalidNetwork { reason: "Parallel combined outputs overflow i32" }
+                    }
+                    combined_no += child_no
+                }
+                children.push(child_idx)
+            }
+            let learning_rates: Vec<f32> = if (network_flags & NF_LAYER_SPECIFIC_LR) != 0 {
+                net_read_f32_vec(mut r)?
+            } else {
+                []
+            }
+            let detail = match kind {
+                .Series => LayerDetail.Series
+                .XReversed | .YReversed | .XYTranspose => LayerDetail.Reversed
+                _ => LayerDetail.Parallel
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni: combined_ni
+                no: combined_no
+                num_weights
+                name
+                detail
+                children
+                learning_rates
+                weights: []
+            })
+            idx
+        }
+        .Logistic | .PosClip | .SymClip | .Tanh | .Relu | .Linear | .Softmax | .SoftmaxNoCtc => {
+            let w = WeightMatrix.parse(training, mut r)?
+            if w.rows() != no.to_u64() || w.cols() != ni.to_u64() + 1 {
+                fail .InvalidNetwork { reason: "FullyConnected weight dimensions mismatch ni/no" }
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni
+                no
+                num_weights
+                name
+                detail: .FullyConnected
+                children: []
+                learning_rates: []
+                weights: [move w]
+            })
+            idx
+        }
+        .Lstm | .LstmSummary | .LstmSoftmax | .LstmSoftmaxEncoded => {
+            let na = net_read_i32(mut r)?
+            let nf = match kind {
+                .LstmSoftmax => no
+                .LstmSoftmaxEncoded => {
+                    if no <= 0 {
+                        fail .InvalidNetwork { reason: "LSTMBinarySoftmax requires positive outputs" }
+                    }
+                    ceil_log2(no.to_u32()).to_i32()
+                }
+                _ => 0
+            }
+            let ci = WeightMatrix.parse(training, mut r)?
+            let ns = ci.rows().to_i32()
+            let is_2d = (na - nf) == (ni + 2 * ns)
+            let gi = WeightMatrix.parse(training, mut r)?
+            let gf1 = WeightMatrix.parse(training, mut r)?
+            let go = WeightMatrix.parse(training, mut r)?
+            let gate_weights: Vec<WeightMatrix> = Vec.with_capacity(if is_2d { 5 } else { 4 })
+            gate_weights.push(move ci)
+            gate_weights.push(move gi)
+            gate_weights.push(move gf1)
+            gate_weights.push(move go)
+            if is_2d {
+                let gfs = WeightMatrix.parse(training, mut r)?
+                gate_weights.push(move gfs)
+            }
+            let expected_na = ni + nf + (if is_2d { 2 } else { 1 }) * ns
+            if ns <= 0 || na < 0 || na != expected_na {
+                fail .InvalidNetwork { reason: "LSTM na/ni/nf/ns dimensions inconsistent" }
+            }
+            for w in gate_weights {
+                if w.rows() != ns.to_u64() || w.cols() != na.to_u64() + 1 {
+                    fail .InvalidNetwork { reason: "LSTM gate weight dimensions mismatch ns/na" }
+                }
+            }
+            if (kind is .Lstm | .LstmSummary) && ns != no {
+                fail .InvalidNetwork { reason: "LSTM ns does not match no" }
+            }
+            let softmax_node: Option<u32> = if kind is .LstmSoftmax | .LstmSoftmaxEncoded {
+                let sm_idx = parse_node(mut nodes, mut r, depth + 1)?
+                let sm_layer = nodes[sm_idx.to_u64()]
+                if !(sm_layer.detail is .FullyConnected) || sm_layer.ni != ns || sm_layer.no != no {
+                    fail .InvalidNetwork { reason: "embedded LSTM softmax layer mismatch" }
+                }
+                .Some(sm_idx)
+            } else {
+                .None
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni
+                no
+                num_weights
+                name
+                detail: .Lstm { na, ns, nf, is_2d, softmax_node }
+                children: []
+                learning_rates: []
+                weights: move gate_weights
+            })
+            idx
+        }
+        .Dropout => {
+            let dropout_rate = net_read_f32(mut r)?
+            let dropout_dim = net_read_u32(mut r)?
+            if !(dropout_rate >= 0.0f32 && dropout_rate < 1.0f32 && dropout_dim <= 2) {
+                fail .InvalidNetwork { reason: "invalid Dropout rate or dimension" }
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(Layer {
+                kind
+                training
+                needs_to_backprop
+                network_flags
+                ni
+                no: ni
+                num_weights
+                name
+                detail: .Dropout { dropout_rate, dropout_dim }
+                children: []
+                learning_rates: []
+                weights: []
+            })
+            idx
+        }
+    }
+}
+
+priv fn parse_network_type(mut r: tess.data.Reader) -> NetworkType fails { Error } {
+    let raw = net_read_i8(mut r)?
+    if raw == 0i8 {
+        let type_name = net_read_str(mut r)?
+        let .Some(kind) = NetworkType.from_name(type_name) else {
+            fail .InvalidNetwork { reason: "unknown network layer type name" }
+        }
+        if kind is .None {
+            fail .InvalidNetwork { reason: "invalid network layer type name" }
+        }
+        return kind
+    }
+    let .Some(kind) = NetworkType.from_i8(raw) else {
+        fail .InvalidNetwork { reason: "unknown legacy network layer tag" }
+    }
+    kind
+}
+
+// ============================================================================
+// Graph Metadata Queries
+// ============================================================================
+
+priv fn node_input_shape(net: Network, idx: u32) -> StaticShape {
+    let layer = net.nodes[idx.to_u64()]
+    match layer.detail {
+        .Input { shape, .. } => shape
+        .Series | .Parallel | .Reversed => {
+            if layer.children.is_empty() {
+                StaticShape.new()
+            } else {
+                node_input_shape(net, layer.children[0])
+            }
+        }
+        _ => StaticShape.new()
+    }
+}
+
+priv fn node_output_shape(net: Network, idx: u32, input_shape: StaticShape) -> StaticShape {
+    let layer = net.nodes[idx.to_u64()]
+    match layer.detail {
+        .Input { shape, .. } => shape
+        .Reconfig { x_scale, y_scale } => {
+            StaticShape {
+                batch: input_shape.batch
+                height: input_shape.height / y_scale
+                width: input_shape.width / x_scale
+                depth: input_shape.depth * y_scale * x_scale
+                loss_type: input_shape.loss_type
+            }
+        }
+        .Maxpool { x_scale, y_scale } => {
+            StaticShape {
+                batch: input_shape.batch
+                height: input_shape.height / y_scale
+                width: input_shape.width / x_scale
+                depth: input_shape.depth
+                loss_type: input_shape.loss_type
+            }
+        }
+        .Reversed => {
+            let child = layer.children[0]
+            if layer.kind is .XYTranspose {
+                let swapped = StaticShape {
+                    batch: input_shape.batch
+                    height: input_shape.width
+                    width: input_shape.height
+                    depth: input_shape.depth
+                    loss_type: input_shape.loss_type
+                }
+                let out = node_output_shape(net, child, swapped)
+                StaticShape {
+                    batch: out.batch
+                    height: out.width
+                    width: out.height
+                    depth: out.depth
+                    loss_type: out.loss_type
+                }
+            } else {
+                node_output_shape(net, child, input_shape)
+            }
+        }
+        .Series => {
+            let cur = input_shape
+            for child in layer.children {
+                cur = node_output_shape(net, child, cur)
+            }
+            cur
+        }
+        .Parallel => {
+            let out = node_output_shape(net, layer.children[0], input_shape)
+            let depth = out.depth
+            for i in 1..layer.children.len() {
+                let sub = node_output_shape(net, layer.children[i], input_shape)
+                depth += sub.depth
+            }
+            StaticShape { depth, ..out }
+        }
+        .FullyConnected => {
+            let loss_type = match layer.kind {
+                .Softmax => LossType.Ctc
+                .SoftmaxNoCtc => LossType.Softmax
+                .Logistic => LossType.Logistic
+                _ => LossType.None
+            }
+            StaticShape { depth: layer.no, loss_type, ..input_shape }
+        }
+        .Lstm { softmax_node, .. } => {
+            let width = if layer.kind is .LstmSummary { 1i32 } else { input_shape.width }
+            let cur = StaticShape { width, depth: layer.no, ..input_shape }
+            match softmax_node {
+                .Some(sm_idx) => node_output_shape(net, sm_idx, cur)
+                .None => cur
+            }
+        }
+        .Convolve { .. } | .Dropout { .. } => {
+            StaticShape { depth: layer.no, ..input_shape }
+        }
+    }
+}
+
+priv fn node_x_scale_factor(net: Network, idx: u32) -> i32 {
+    let layer = net.nodes[idx.to_u64()]
+    match layer.detail {
+        .Reconfig { x_scale, .. } => x_scale
+        .Maxpool { x_scale, .. } => x_scale
+        .Series => {
+            let factor = 1i32
+            for child in layer.children {
+                factor *= node_x_scale_factor(net, child)
+            }
+            factor
+        }
+        .Parallel | .Reversed => {
+            if layer.children.is_empty() {
+                1i32
+            } else {
+                node_x_scale_factor(net, layer.children[0])
+            }
+        }
+        _ => 1i32
+    }
+}
+
+priv fn node_cache_x_scale_factor(mut net: Network, idx: u32, factor: i32) {
+    let detail = net.nodes[idx.to_u64()].detail
+    match detail {
+        .Input { shape, .. } => {
+            net.nodes[idx.to_u64()].detail = .Input { shape, cached_x_scale: factor }
+        }
+        .Series => {
+            if !net.nodes[idx.to_u64()].children.is_empty() {
+                let first = net.nodes[idx.to_u64()].children[0]
+                node_cache_x_scale_factor(mut net, first, factor)
+            }
+        }
+        .Parallel | .Reversed => {
+            let n = net.nodes[idx.to_u64()].children.len()
+            for i in 0..n {
+                let child = net.nodes[idx.to_u64()].children[i]
+                node_cache_x_scale_factor(mut net, child, factor)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn first_weights_are_fc_node(net: Network, idx: u32) -> i32 {
+    let layer = net.nodes[idx.to_u64()]
+    match layer.kind {
+        .Input | .Convolve | .Maxpool | .Reconfig => -1
+        .Series => {
+            for child in layer.children {
+                let res = first_weights_are_fc_node(net, child)
+                if res >= 0 {
+                    return res
+                }
+            }
+            -1
+        }
+        .Logistic | .PosClip | .SymClip | .Tanh | .Relu | .Linear | .Softmax | .SoftmaxNoCtc => 1
+        _ => 0
+    }
+}
+
+priv fn node_spec(net: Network, idx: u32) -> str {
+    let layer = net.nodes[idx.to_u64()]
+    match layer.detail {
+        .Input { shape, .. } => "${shape.batch},${shape.height},${shape.width},${shape.depth}"
+        .Convolve { half_x, half_y } => "C${half_y * 2 + 1},${half_x * 2 + 1}"
+        .Maxpool { x_scale, y_scale } => "Mp${y_scale},${x_scale}"
+        .Reconfig { x_scale, y_scale } => "S${y_scale},${x_scale}"
+        .Reversed => {
+            let prefix = match layer.kind {
+                .XReversed => "Rx"
+                .YReversed => "Ry"
+                _ => "Txy"
+            }
+            let child_spec = node_spec(net, layer.children[0])
+            let b: [u8] = child_spec
+            if !b.is_empty() && b[0] == 'L' {
+                let from_b: u8 = if layer.kind is .XYTranspose { 'x' } else { 'f' }
+                let to_b: u8 = if layer.kind is .XYTranspose { 'y' } else { 'r' }
+                let replaced = replace_ascii_byte(child_spec, from_b, to_b)
+                return "$prefix$replaced"
+            }
+            "$prefix$child_spec"
+        }
+        .Series => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("[")
+            for child in layer.children {
+                out.push_str(node_spec(net, child))
+            }
+            out.push_str("]")
+            out.to_str() ?? "[]"
+        }
+        .Parallel => {
+            match layer.kind {
+                .Par2dLstm => "L2xy${layer.no / 4}"
+                .ParRlLstm => {
+                    let first_kind = net.nodes[layer.children[0].to_u64()].kind
+                    if first_kind is .LstmSummary {
+                        "Lbxs${layer.no / 2}"
+                    } else {
+                        "Lbx${layer.no / 2}"
+                    }
+                }
+                .Replicated => {
+                    let c0 = node_spec(net, layer.children[0])
+                    "R${layer.children.len()}($c0)"
+                }
+                _ => {
+                    let out = std.bytes.Bytes.new()
+                    for child in layer.children {
+                        out.push_str(node_spec(net, child))
+                    }
+                    out.push_str(")")
+                    out.to_str() ?? ")"
+                }
+            }
+        }
+        .FullyConnected => {
+            match layer.kind {
+                .Tanh => "Ft${layer.no}"
+                .Logistic => "Fs${layer.no}"
+                .Relu => "Fr${layer.no}"
+                .Linear => "Fl${layer.no}"
+                .PosClip => "Fp${layer.no}"
+                .SymClip => "Fn${layer.no}"
+                .Softmax => "Fc${layer.no}"
+                _ => "Fm${layer.no}"
+            }
+        }
+        .Lstm { ns, softmax_node, .. } => {
+            let base = match layer.kind {
+                .Lstm => "Lfx$ns"
+                .LstmSummary => "Lfxs$ns"
+                .LstmSoftmax => "LS$ns"
+                .LstmSoftmaxEncoded => "LE$ns"
+                _ => "Lfx$ns"
+            }
+            match softmax_node {
+                .Some(sm_idx) => {
+                    let sm_spec = node_spec(net, sm_idx)
+                    "$base$sm_spec"
+                }
+                .None => base
+            }
+        }
+        .Dropout { dropout_rate, dropout_dim } => {
+            if dropout_dim != 0 {
+                "Do${dropout_rate},${dropout_dim}"
+            } else {
+                "Do${dropout_rate}"
+            }
+        }
+    }
+}
+
+priv fn replace_ascii_byte(s: str, from_b: u8, to_b: u8) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw {
+        out.push_byte(if c == from_b { to_b } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+// ============================================================================
+// Forward Inference
+// ============================================================================
+
+priv fn forward_node(
+    mut net: Network,
+    idx: u32,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) fails { Error } {
+    let u_idx = idx.to_u64()
+    let kind = net.nodes[u_idx].kind
+    let ni = net.nodes[u_idx].ni
+    let no = net.nodes[u_idx].no
+    let detail = net.nodes[u_idx].detail
+
+    match detail {
+        .Input { .. } => {
+            output = input.clone()
+        }
+        .Convolve { half_x, half_y } => {
+            forward_convolve(input, ni, no, half_x, half_y, mut rand, mut output)
+        }
+        .Maxpool { x_scale, y_scale } => {
+            forward_maxpool(input, no, x_scale, y_scale, mut output)
+        }
+        .Reconfig { x_scale, y_scale } => {
+            forward_reconfig(input, ni, no, x_scale, y_scale, mut output)
+        }
+        .Reversed => {
+            let child = net.nodes[u_idx].children[0]
+            let rev_in = NetworkIo.new()
+            reverse_network_io(kind, input, mut rev_in)
+            let rev_out = NetworkIo.new()
+            forward_node(mut net, child, rev_in, lut, mut rand, mut rev_out)?
+            reverse_network_io(kind, rev_out, mut output)
+        }
+        .Series => {
+            forward_series(mut net, u_idx, input, lut, mut rand, mut output)?
+        }
+        .Parallel => {
+            forward_parallel(mut net, u_idx, no, input, lut, mut rand, mut output)?
+        }
+        .FullyConnected => {
+            forward_fully_connected(mut net, u_idx, kind, no, input, lut, mut output)
+        }
+        .Lstm { na, ns, nf, is_2d, softmax_node } => {
+            forward_lstm(mut net, u_idx, kind, ni, no, na, ns, nf, is_2d, softmax_node, input, lut, mut output)
+        }
+        .Dropout { .. } => {
+            forward_dropout(input, no, mut output)
+        }
+    }
+}
+
+priv fn forward_convolve(
+    input: NetworkIo,
+    ni: i32,
+    no: i32,
+    half_x: i32,
+    half_y: i32,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) {
+    output.resize_like(input, no.to_u64())
+    if output.width() == 0 {
+        return
+    }
+    let out_map = clone_stride_map(output.stride_map())
+    let y_scale = 2 * half_y + 1
+    let ni_u64 = ni.to_u64()
+    let col_stride = (y_scale * ni).to_u64()
+
+    let dest_index = out_map.first_index()
+    if !dest_index.is_valid(out_map) {
+        return
+    }
+    while true {
+        let t = dest_index.t.to_u64()
+        let out_ix: u64 = 0
+        for x in -half_x..=half_x {
+            let x_index = dest_index
+            if !x_index.add_offset(out_map, x, .Width) {
+                output.randomize(t, out_ix, col_stride, mut rand)
+            } else {
+                let out_iy = out_ix
+                for y in -half_y..=half_y {
+                    let y_index = x_index
+                    if !y_index.add_offset(out_map, y, .Height) {
+                        output.randomize(t, out_iy, ni_u64, mut rand)
+                    } else {
+                        output.copy_timestep_general(t, out_iy, ni_u64, input, y_index.t.to_u64(), 0)
+                    }
+                    out_iy += ni_u64
+                }
+            }
+            out_ix += col_stride
+        }
+        if !dest_index.increment(out_map) {
+            break
+        }
+    }
+}
+
+priv fn forward_maxpool(
+    input: NetworkIo,
+    no: i32,
+    x_scale: i32,
+    y_scale: i32,
+    mut output: NetworkIo,
+) {
+    output.resize_scaled(input, x_scale, y_scale, no.to_u64())
+    if output.width() == 0 {
+        return
+    }
+    let out_map = clone_stride_map(output.stride_map())
+    let in_map = input.stride_map()
+
+    let dest_index = out_map.first_index()
+    if !dest_index.is_valid(out_map) {
+        return
+    }
+    while true {
+        let out_t = dest_index.t.to_u64()
+        let src_index = in_map.index_at(dest_index.batch, dest_index.y * y_scale, dest_index.x * x_scale)
+        output.copy_timestep_from(out_t, input, src_index.t.to_u64())
+        for x in 0..x_scale {
+            for y in 0..y_scale {
+                let src_xy = src_index
+                if src_xy.add_offset(in_map, x, .Width) && src_xy.add_offset(in_map, y, .Height) {
+                    output.maxpool_timestep(out_t, input, src_xy.t.to_u64())
+                }
+            }
+        }
+        if !dest_index.increment(out_map) {
+            break
+        }
+    }
+}
+
+priv fn forward_reconfig(
+    input: NetworkIo,
+    ni: i32,
+    no: i32,
+    x_scale: i32,
+    y_scale: i32,
+    mut output: NetworkIo,
+) {
+    output.resize_scaled(input, x_scale, y_scale, no.to_u64())
+    if output.width() == 0 {
+        return
+    }
+    let out_map = clone_stride_map(output.stride_map())
+    let in_map = input.stride_map()
+    let ni_u64 = ni.to_u64()
+
+    let dest_index = out_map.first_index()
+    if !dest_index.is_valid(out_map) {
+        return
+    }
+    while true {
+        let out_t = dest_index.t.to_u64()
+        let src_index = in_map.index_at(dest_index.batch, dest_index.y * y_scale, dest_index.x * x_scale)
+        for x in 0..x_scale {
+            for y in 0..y_scale {
+                let src_xy = src_index
+                if src_xy.add_offset(in_map, x, .Width) && src_xy.add_offset(in_map, y, .Height) {
+                    let offset = ((x * y_scale + y) * ni).to_u64()
+                    output.copy_timestep_general(out_t, offset, ni_u64, input, src_xy.t.to_u64(), 0)
+                }
+            }
+        }
+        if !dest_index.increment(out_map) {
+            break
+        }
+    }
+}
+
+priv fn reverse_network_io(kind: NetworkType, src: NetworkIo, mut dest: NetworkIo) {
+    match kind {
+        .XReversed => dest.copy_with_x_reversal(src)
+        .YReversed => dest.copy_with_y_reversal(src)
+        _ => dest.copy_with_xy_transpose(src)
+    }
+}
+
+priv fn forward_series(
+    mut net: Network,
+    u_idx: u64,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) fails { Error } {
+    let stack_size = net.nodes[u_idx].children.len()
+    if stack_size == 0 {
+        return
+    }
+    if stack_size == 1 {
+        let c0 = net.nodes[u_idx].children[0]
+        forward_node(mut net, c0, input, lut, mut rand, mut output)?
+        return
+    }
+    let buf1 = NetworkIo.new()
+    let buf2 = NetworkIo.new()
+    let c0 = net.nodes[u_idx].children[0]
+    forward_node(mut net, c0, input, lut, mut rand, mut buf1)?
+
+    let i: u64 = 1
+    while i < stack_size {
+        let ci = net.nodes[u_idx].children[i]
+        if i + 1 < stack_size {
+            forward_node(mut net, ci, buf1, lut, mut rand, mut buf2)?
+        } else {
+            forward_node(mut net, ci, buf1, lut, mut rand, mut output)?
+            return
+        }
+        let c_next = net.nodes[u_idx].children[i + 1]
+        if i + 2 < stack_size {
+            forward_node(mut net, c_next, buf2, lut, mut rand, mut buf1)?
+        } else {
+            forward_node(mut net, c_next, buf2, lut, mut rand, mut output)?
+            return
+        }
+        i += 2
+    }
+}
+
+priv fn forward_parallel(
+    mut net: Network,
+    u_idx: u64,
+    no: i32,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) fails { Error } {
+    let stack_size = net.nodes[u_idx].children.len()
+    let result = NetworkIo.new()
+    let out_offset: u64 = 0
+    for i in 0..stack_size {
+        let child = net.nodes[u_idx].children[i]
+        forward_node(mut net, child, input, lut, mut rand, mut result)?
+        if i == 0 {
+            output.resize_like(result, no.to_u64())
+        } else if result.width() != output.width() {
+            fail .DimensionMismatch { expected: output.width(), actual: result.width() }
+        }
+        out_offset = output.copy_packing(result, out_offset)
+    }
+}
+
+priv fn forward_fully_connected(
+    mut net: Network,
+    u_idx: u64,
+    kind: NetworkType,
+    no: i32,
+    input: NetworkIo,
+    lut: LutTables,
+    mut output: NetworkIo,
+) {
+    let no_u64 = no.to_u64()
+    let w_is_int = net.nodes[u_idx].weights[0].is_int_mode()
+    if kind is .Softmax {
+        output.resize_float_like(input, no_u64)
+        if w_is_int && !input.int_mode() {
+            net.nodes[u_idx].weights[0].init_float_from_int()
+        }
+    } else if w_is_int && !input.int_mode() {
+        // First weighted layer of an int model takes unclipped float input and switches
+        // activations to int8 for downstream layers (matching fullyconnected.cpp:137-143).
+        output.resize_to_map(true, input.stride_map(), no_u64)
+        net.nodes[u_idx].weights[0].init_float_from_int()
+    } else {
+        output.resize_like(input, no_u64)
+    }
+
+    let width = input.width()
+    if width == 0 {
+        return
+    }
+    let temp_line: Vec<f32> = Vec.filled(no_u64, 0.0f32)
+    let curr_in: Vec<f32> = if input.int_mode() && !w_is_int {
+        Vec.filled(net.nodes[u_idx].ni.to_u64(), 0.0f32)
+    } else {
+        []
+    }
+
+    let weights = net.nodes[u_idx].weights[0]
+    for t in 0..width {
+        let temp_slice = temp_line.slice_mut(0, no_u64)
+        if input.int_mode() && w_is_int {
+            weights.matrix_dot_vector_i8(input.i_row(t), mut temp_slice)
+        } else if !input.int_mode() {
+            weights.matrix_dot_vector_f32(input.f_row(t), mut temp_slice)
+        } else {
+            let in_slice = curr_in.slice_mut(0, curr_in.len())
+            input.read_timestep(t, mut in_slice)
+            weights.matrix_dot_vector_f32(curr_in.view_of(), mut temp_slice)
+        }
+        apply_fc_activation(kind, lut, mut temp_slice)
+        output.write_timestep(t, temp_line.view_of())
+    }
+    output.zero_invalid_elements()
+}
+
+priv fn apply_fc_activation(kind: NetworkType, lut: LutTables, mut line: [f32]) {
+    match kind {
+        .Tanh => lut.tanh_in_place(mut line)
+        .Logistic => lut.logistic_in_place(mut line)
+        .PosClip => clip_f_in_place(mut line)
+        .SymClip => clip_g_in_place(mut line)
+        .Relu => relu_in_place(mut line)
+        .Softmax | .SoftmaxNoCtc => softmax_in_place(mut line)
+        _ => ()
+    }
+}
+
+priv fn forward_lstm(
+    mut net: Network,
+    u_idx: u64,
+    kind: NetworkType,
+    ni: i32,
+    no: i32,
+    na: i32,
+    ns: i32,
+    nf: i32,
+    is_2d: bool,
+    softmax_node: Option<u32>,
+    input: NetworkIo,
+    lut: LutTables,
+    mut output: NetworkIo,
+) {
+    let ni_u64 = ni.to_u64()
+    let no_u64 = no.to_u64()
+    let na_u64 = na.to_u64()
+    let ns_u64 = ns.to_u64()
+    let nf_u64 = nf.to_u64()
+
+    if softmax_node.is_some() {
+        output.resize_float_like(input, no_u64)
+    } else if kind is .LstmSummary {
+        output.resize_x_to_1(input, no_u64)
+    } else {
+        output.resize_like(input, no_u64)
+    }
+
+    if input.width() == 0 {
+        return
+    }
+
+    let in_int = input.int_mode()
+    // Ensure float weights exist if a quantized LSTM ever receives float inputs.
+    if !in_int {
+        let num_gates = net.nodes[u_idx].weights.len()
+        for g in 0..num_gates {
+            if net.nodes[u_idx].weights[g].is_int_mode() {
+                net.nodes[u_idx].weights[g].init_float_from_int()
+            }
+        }
+        if softmax_node is .Some(sm_idx) {
+            let sm_u = sm_idx.to_u64()
+            if net.nodes[sm_u].weights[0].is_int_mode() {
+                net.nodes[sm_u].weights[0].init_float_from_int()
+            }
+        }
+    }
+
+    let in_map = input.stride_map()
+    let out_map = clone_stride_map(output.stride_map())
+
+    let tmp_ci: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
+    let tmp_gi: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
+    let tmp_gf1: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
+    let tmp_go: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
+    let tmp_gfs: Vec<f32> = if is_2d { Vec.filled(ns_u64, 0.0f32) } else { [] }
+
+    let curr_state: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
+    let curr_output: Vec<f32> = Vec.filled(ns_u64, 0.0f32)
+
+    let raw_w = in_map.size(.Width)
+    let buf_width: u64 = if is_2d && raw_w > 0 { raw_w.to_u64() } else { 1u64 }
+    let states_2d: Vec<f32> = if is_2d { Vec.filled(buf_width * ns_u64, 0.0f32) } else { [] }
+    let outputs_2d: Vec<f32> = if is_2d { Vec.filled(buf_width * ns_u64, 0.0f32) } else { [] }
+
+    let softmax_output: Vec<f32> = if softmax_node.is_some() { Vec.filled(no_u64, 0.0f32) } else { [] }
+    let softmax_i: Vec<i8> = if softmax_node.is_some() && in_int { Vec.filled(ns_u64, 0i8) } else { [] }
+
+    let src_i: Vec<i8> = if in_int { Vec.filled(na_u64, 0i8) } else { [] }
+    let src_f: Vec<f32> = if !in_int { Vec.filled(na_u64, 0.0f32) } else { [] }
+
+    let src_index = in_map.first_index()
+    if !src_index.is_valid(in_map) {
+        return
+    }
+    let dest_index = out_map.first_index()
+
+    let has_softmax = softmax_node.is_some()
+    let sm_u_idx: u64 = match softmax_node {
+        .Some(sm) => sm.to_u64()
+        .None => 0u64
+    }
+    let sm_kind = if has_softmax { net.nodes[sm_u_idx].kind } else { NetworkType.Softmax }
+
+    while true {
+        let t = src_index.t.to_u64()
+        let valid_2d = is_2d
+        if valid_2d {
+            let dim_index = src_index
+            if !dim_index.add_offset(in_map, -1, .Height) {
+                valid_2d = false
+            }
+        }
+        let mod_t = if is_2d { t % buf_width } else { 0u64 }
+        let base_2d = mod_t * ns_u64
+
+        // Assemble single-timestep source vector: [input, (softmax_fb), curr_output, (outputs_2d[mod_t])].
+        if in_int {
+            let in_row = input.i_row(t)
+            for j in 0..ni_u64 {
+                src_i[j] = in_row[j]
+            }
+            if has_softmax && nf_u64 > 0 {
+                let dst = src_i.slice_mut(ni_u64, ni_u64 + nf_u64)
+                float_to_i8_vec(softmax_output.view_of()[0..nf_u64], mut dst)
+            }
+            let out_off = ni_u64 + nf_u64
+            let dst_out = src_i.slice_mut(out_off, out_off + ns_u64)
+            float_to_i8_vec(curr_output.view_of(), mut dst_out)
+            if is_2d {
+                let d2_off = out_off + ns_u64
+                let dst_2d = src_i.slice_mut(d2_off, d2_off + ns_u64)
+                float_to_i8_vec(outputs_2d.view_of()[base_2d..base_2d + ns_u64], mut dst_2d)
+            }
+        } else {
+            let in_row = input.f_row(t)
+            for j in 0..ni_u64 {
+                src_f[j] = in_row[j]
+            }
+            if has_softmax && nf_u64 > 0 {
+                for j in 0..nf_u64 {
+                    src_f[ni_u64 + j] = softmax_output[j]
+                }
+            }
+            let out_off = ni_u64 + nf_u64
+            for j in 0..ns_u64 {
+                src_f[out_off + j] = curr_output[j]
+            }
+            if is_2d {
+                let d2_off = out_off + ns_u64
+                for j in 0..ns_u64 {
+                    src_f[d2_off + j] = outputs_2d[base_2d + j]
+                }
+            }
+        }
+
+        // Gate matrix-vector products and nonlinearities: CI (tanh), GI/GF1/GFS/GO (logistic).
+        let ci_slice = tmp_ci.slice_mut(0, ns_u64)
+        let gi_slice = tmp_gi.slice_mut(0, ns_u64)
+        let gf1_slice = tmp_gf1.slice_mut(0, ns_u64)
+        let go_slice = tmp_go.slice_mut(0, ns_u64)
+
+        if in_int {
+            let s_view = src_i.view_of()
+            net.nodes[u_idx].weights[0].matrix_dot_vector_i8(s_view, mut ci_slice)
+            net.nodes[u_idx].weights[1].matrix_dot_vector_i8(s_view, mut gi_slice)
+            net.nodes[u_idx].weights[2].matrix_dot_vector_i8(s_view, mut gf1_slice)
+            net.nodes[u_idx].weights[3].matrix_dot_vector_i8(s_view, mut go_slice)
+            if is_2d {
+                let gfs_slice = tmp_gfs.slice_mut(0, ns_u64)
+                net.nodes[u_idx].weights[4].matrix_dot_vector_i8(s_view, mut gfs_slice)
+                lut.logistic_in_place(mut gfs_slice)
+            }
+        } else {
+            let s_view = src_f.view_of()
+            net.nodes[u_idx].weights[0].matrix_dot_vector_f32(s_view, mut ci_slice)
+            net.nodes[u_idx].weights[1].matrix_dot_vector_f32(s_view, mut gi_slice)
+            net.nodes[u_idx].weights[2].matrix_dot_vector_f32(s_view, mut gf1_slice)
+            net.nodes[u_idx].weights[3].matrix_dot_vector_f32(s_view, mut go_slice)
+            if is_2d {
+                let gfs_slice = tmp_gfs.slice_mut(0, ns_u64)
+                net.nodes[u_idx].weights[4].matrix_dot_vector_f32(s_view, mut gfs_slice)
+                lut.logistic_in_place(mut gfs_slice)
+            }
+        }
+        lut.tanh_in_place(mut ci_slice)
+        lut.logistic_in_place(mut gi_slice)
+        lut.logistic_in_place(mut gf1_slice)
+        lut.logistic_in_place(mut go_slice)
+
+        // Apply forget gate(s) with 2D maxpool selection, accumulate CI * GI, and clip state.
+        for i in 0..ns_u64 {
+            curr_state[i] = curr_state[i] * tmp_gf1[i]
+        }
+        if is_2d && valid_2d {
+            for i in 0..ns_u64 {
+                if tmp_gf1[i] < tmp_gfs[i] {
+                    curr_state[i] = tmp_gfs[i] * states_2d[base_2d + i]
+                }
+            }
+        }
+        for i in 0..ns_u64 {
+            let next_s = curr_state[i] + tmp_ci[i] * tmp_gi[i]
+            curr_state[i] = if next_s < -LSTM_STATE_CLIP {
+                -LSTM_STATE_CLIP
+            } else if next_s > LSTM_STATE_CLIP {
+                LSTM_STATE_CLIP
+            } else {
+                next_s
+            }
+        }
+
+        let out_slice = curr_output.slice_mut(0, ns_u64)
+        lut.tanh_multiply(curr_state.view_of(), tmp_go.view_of(), mut out_slice)
+
+        if has_softmax {
+            let sm_slice = softmax_output.slice_mut(0, no_u64)
+            if in_int {
+                let sm_i_slice = softmax_i.slice_mut(0, ns_u64)
+                float_to_i8_vec(curr_output.view_of(), mut sm_i_slice)
+                net.nodes[sm_u_idx].weights[0].matrix_dot_vector_i8(softmax_i.view_of(), mut sm_slice)
+            } else {
+                net.nodes[sm_u_idx].weights[0].matrix_dot_vector_f32(curr_output.view_of(), mut sm_slice)
+            }
+            apply_fc_activation(sm_kind, lut, mut sm_slice)
+            output.write_timestep(t, softmax_output.view_of())
+            if kind is .LstmSoftmaxEncoded {
+                let sm_bin = softmax_output.slice_mut(0, no_u64)
+                code_in_binary(mut sm_bin, nf_u64)
+            }
+        } else if kind is .LstmSummary {
+            if src_index.is_last(in_map, .Width) {
+                output.write_timestep(dest_index.t.to_u64(), curr_output.view_of())
+                let _ = dest_index.increment(out_map)
+            }
+        } else {
+            output.write_timestep(t, curr_output.view_of())
+        }
+
+        if is_2d {
+            for i in 0..ns_u64 {
+                states_2d[base_2d + i] = curr_state[i]
+                outputs_2d[base_2d + i] = curr_output[i]
+            }
+        }
+        if src_index.is_last(in_map, .Width) {
+            for i in 0..ns_u64 {
+                curr_state[i] = 0.0f32
+                curr_output[i] = 0.0f32
+            }
+        }
+
+        if !src_index.increment(in_map) {
+            break
+        }
+    }
+}
+
+priv fn forward_dropout(input: NetworkIo, no: i32, mut output: NetworkIo) {
+    output.resize_like(input, no.to_u64())
+    for t in 0..input.width() {
+        output.copy_timestep_from(t, input, t)
+    }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn clone_stride_map(map: StrideMap) -> StrideMap {
+    map.clone()
+}
+
+@inline
+priv fn is_fully_connected_type(kind: NetworkType) -> bool {
+    kind is .Logistic | .PosClip | .SymClip | .Tanh | .Relu | .Linear | .Softmax | .SoftmaxNoCtc
+}
+
+priv fn ceil_log2(n: u32) -> u32 {
+    if n <= 1u32 {
+        return 0u32
+    }
+    let val = n
+    let l2 = 0u32
+    while val > 1u32 {
+        val = val >> 1u32
+        l2 += 1u32
+    }
+    if n == (1u32 << l2) { l2 } else { l2 + 1u32 }
+}
+
+priv fn net_read_i8(mut r: tess.data.Reader) -> i8 fails { Error } {
+    try { r.next_i8()? } catch { e => fail .Data(e) }
+}
+
+priv fn net_read_u32(mut r: tess.data.Reader) -> u32 fails { Error } {
+    try { r.next_u32()? } catch { e => fail .Data(e) }
+}
+
+priv fn net_read_i32(mut r: tess.data.Reader) -> i32 fails { Error } {
+    try { r.next_i32()? } catch { e => fail .Data(e) }
+}
+
+priv fn net_read_f32(mut r: tess.data.Reader) -> f32 fails { Error } {
+    try { r.next_f32()? } catch { e => fail .Data(e) }
+}
+
+priv fn net_read_str(mut r: tess.data.Reader) -> str fails { Error } {
+    try { r.next_str()? } catch { e => fail .Data(e) }
+}
+
+priv fn net_read_f32_vec(mut r: tess.data.Reader) -> Vec<f32> fails { Error } {
+    try { r.next_f32_vec()? } catch { e => fail .Data(e) }
+}

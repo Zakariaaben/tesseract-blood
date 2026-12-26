@@ -1,5 +1,5 @@
 /// Workspace for the pure-Blood Tesseract OCR engine.
 Workspace {
     toolchain: "0.0.24"
-    members: ["pkg/tess/*"]
+    members: ["pkg/tess/*", "apps/*"]
 }

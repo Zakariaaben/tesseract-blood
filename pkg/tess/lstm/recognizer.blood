@@ -1,0 +1,522 @@
+namespace tess.lstm
+
+/// Training flag indicating quantized 8-bit integer inference mode (`TF_INT_MODE`).
+pub const TF_INT_MODE: i32 = 1
+
+/// Training flag indicating unicharset recoding is enabled (`TF_COMPRESS_UNICHARSET`).
+pub const TF_COMPRESS_UNICHARSET: i32 = 64
+
+/// Maximum input height for variable-height networks before prescaling (`kMaxInputHeight`).
+pub const MAX_INPUT_HEIGHT: i32 = 48
+
+/// Default confidence threshold below which auto-inversion is attempted.
+pub const DEFAULT_INVERT_THRESHOLD: f32 = 0.7f32
+
+/// Result of single-line LSTM recognition including intermediate tensors for verification.
+pub struct LineRecognition {
+    pub text: str
+    pub labels: Vec<i32>
+    pub prescaled: tess.img.GrayImage
+    pub inputs: NetworkIo
+    pub outputs: NetworkIo
+    pub layers: Vec<(str, str, NetworkIo)>
+    pub scale_factor: f32
+    pub inverted: bool
+}
+
+/// Top-level single-line LSTM recognizer matching `tesseract::LSTMRecognizer`.
+pub struct Recognizer {
+    priv network: Network
+    priv unicharset: tess.data.Unicharset
+    priv recoder: tess.data.Recoder
+    priv lut: LutTables
+    priv network_str: str
+    priv training_flags: i32
+    priv training_iteration: i32
+    priv sample_iteration: i32
+    priv null_char: i32
+    priv learning_rate: f32
+    priv momentum: f32
+    priv adam_beta: f32
+}
+
+/// Loads an `Recognizer` from a parsed `.traineddata` container, matching
+/// `LSTMRecognizer::Load` and `LSTMRecognizer::DeSerialize`.
+pub fn Recognizer.from_tessdata(td: tess.data.Tessdata) -> Recognizer fails { Error } {
+    let r = open_td_reader(td, .Lstm)?
+    let network = Network.parse(mut r)?
+
+    let include_charsets = !td.has_component(.LstmRecoder) || !td.has_component(.LstmUnicharset)
+    let embedded_unicharset: Option<tess.data.Unicharset> = if include_charsets {
+        .Some(parse_unicharset_reader(mut r)?)
+    } else {
+        .None
+    }
+
+    let network_str = rec_read_str(mut r)?
+    let training_flags = rec_read_i32(mut r)?
+    let training_iteration = rec_read_i32(mut r)?
+    let sample_iteration = rec_read_i32(mut r)?
+    let null_char = rec_read_i32(mut r)?
+    if null_char < 0 || null_char >= network.num_outputs() {
+        fail .NullCharOutOfRange { null_char, num_outputs: network.num_outputs() }
+    }
+    let adam_beta = rec_read_f32(mut r)?
+    let learning_rate = rec_read_f32(mut r)?
+    let momentum = rec_read_f32(mut r)?
+
+    let unicharset = match move embedded_unicharset {
+        .Some(u) => move u
+        .None => {
+            let .Some(u_bytes) = td.component(.LstmUnicharset) else {
+                fail .Data(.MissingComponent { kind: .LstmUnicharset })
+            }
+            parse_unicharset_slice(u_bytes)?
+        }
+    }
+
+    let is_recoding = (training_flags & TF_COMPRESS_UNICHARSET) != 0
+    let recoder = if is_recoding {
+        let parsed = if include_charsets {
+            parse_recoder_reader(mut r)?
+        } else {
+            let rec_r = open_td_reader(td, .LstmRecoder)?
+            parse_recoder_reader(mut rec_r)?
+        }
+        validate_recoder_space(parsed)?
+        move parsed
+    } else {
+        training_flags = training_flags | TF_COMPRESS_UNICHARSET
+        build_pass_through_recoder(unicharset.len(), unicharset.has_special_codes())?
+    }
+
+    let num_outputs = network.num_outputs()
+    if num_outputs > 0 && recoder.code_range() > num_outputs {
+        fail .RecoderOutOfRange { code_range: recoder.code_range(), num_outputs }
+    }
+
+    let x_scale = network.x_scale_factor()
+    network.cache_x_scale_factor(x_scale)
+
+    Recognizer {
+        network
+        unicharset
+        recoder
+        lut: LutTables.new()
+        network_str
+        training_flags
+        training_iteration
+        sample_iteration
+        null_char
+        learning_rate
+        momentum
+        adam_beta
+    }
+}
+
+/// Borrows the underlying LSTM `Network`.
+@inline
+pub fn Recognizer.network(rec: Recognizer) -> view Network {
+    rec.network
+}
+
+/// Borrows the recognizer's `Unicharset`.
+@inline
+pub fn Recognizer.unicharset(rec: Recognizer) -> view tess.data.Unicharset {
+    rec.unicharset
+}
+
+/// Borrows the recognizer's `Recoder`.
+@inline
+pub fn Recognizer.recoder(rec: Recognizer) -> view tess.data.Recoder {
+    rec.recoder
+}
+
+/// Returns the VGSL network specification string serialized in the model.
+@inline
+pub fn Recognizer.network_str(rec: Recognizer) -> str {
+    rec.network_str.clone()
+}
+
+/// Returns `true` if the model uses quantized int8 weights (`TF_INT_MODE`).
+@inline
+pub fn Recognizer.is_int_mode(rec: Recognizer) -> bool {
+    (rec.training_flags & TF_INT_MODE) != 0
+}
+
+/// Returns `true` if input pixels must be quantized to `i8` before entering the network,
+/// matching `LSTMRecognizer::IntInput`.
+pub fn Recognizer.int_input(rec: Recognizer) -> bool {
+    rec.is_int_mode() && rec.network.first_weights_are_fully_connected() != 1
+}
+
+/// Returns `true` if the unicharset recoder is active (`TF_COMPRESS_UNICHARSET`).
+@inline
+pub fn Recognizer.is_recoding(rec: Recognizer) -> bool {
+    (rec.training_flags & TF_COMPRESS_UNICHARSET) != 0
+}
+
+/// Returns the expected input height / depth (`network.num_inputs()`).
+@inline
+pub fn Recognizer.num_inputs(rec: Recognizer) -> i32 {
+    rec.network.num_inputs()
+}
+
+/// Returns the output softmax class count (`network.num_outputs()`).
+@inline
+pub fn Recognizer.num_outputs(rec: Recognizer) -> i32 {
+    rec.network.num_outputs()
+}
+
+/// Returns the CTC blank (`null_char`) class index.
+@inline
+pub fn Recognizer.null_char(rec: Recognizer) -> i32 {
+    rec.null_char
+}
+
+/// Returns the serialized training flags bitmask.
+@inline
+pub fn Recognizer.training_flags(rec: Recognizer) -> i32 {
+    rec.training_flags
+}
+
+/// Returns the recorded training iteration count.
+@inline
+pub fn Recognizer.training_iteration(rec: Recognizer) -> i32 {
+    rec.training_iteration
+}
+
+/// Returns the recorded sample iteration index (used to seed `TessRand`).
+@inline
+pub fn Recognizer.sample_iteration(rec: Recognizer) -> i32 {
+    rec.sample_iteration
+}
+
+/// Returns the recorded learning rate.
+@inline
+pub fn Recognizer.learning_rate(rec: Recognizer) -> f32 {
+    rec.learning_rate
+}
+
+/// Returns the recorded momentum.
+@inline
+pub fn Recognizer.momentum(rec: Recognizer) -> f32 {
+    rec.momentum
+}
+
+/// Returns the recorded Adam beta parameter.
+@inline
+pub fn Recognizer.adam_beta(rec: Recognizer) -> f32 {
+    rec.adam_beta
+}
+
+/// Returns the output `LossType` reported by the network graph.
+pub fn Recognizer.output_loss_type(rec: Recognizer) -> LossType {
+    rec.network.output_shape(StaticShape.new()).loss_type
+}
+
+/// Returns `true` for non-CTC simple softmax models (`LossType.Softmax`).
+pub fn Recognizer.simple_text_output(rec: Recognizer) -> bool {
+    rec.output_loss_type() is .Softmax
+}
+
+/// Prescales a single-line grayscale image to the network's expected height, matching
+/// `Input::PrepareLSTMInputs` and `ImageData::PreScale`.
+pub fn Recognizer.prepare_prescaled(
+    rec: Recognizer,
+    gray: tess.img.GrayImage,
+) -> (tess.img.GrayImage, f32) fails { Error } {
+    if gray.width == 0 || gray.height == 0 {
+        fail .EmptyImage
+    }
+    let net_inputs = rec.network.num_inputs()
+    let target_h = if net_inputs == 0 {
+        std.num.min(gray.height.to_i32(), MAX_INPUT_HEIGHT)
+    } else {
+        net_inputs
+    }
+    let im_factor = target_h.to_f32() / gray.height.to_f32()
+    let scaled = scale_gray_checked(gray, im_factor, im_factor)?
+    let min_width_i = rec.network.x_scale_factor()
+    let min_width = if min_width_i > 0 { min_width_i.to_u32() } else { 1u32 }
+    if scaled.width < min_width || scaled.height < min_width {
+        fail .ImageTooSmall { width: scaled.width, height: scaled.height, min_width }
+    }
+    (move scaled, im_factor)
+}
+
+/// Runs single-line LSTM recognition on `gray` with optional auto-inversion and
+/// top-level layer activation capture, matching `LSTMRecognizer::RecognizeLine`
+/// with `re_invert = true`.
+pub fn Recognizer.recognize_line(
+    mut rec: Recognizer,
+    gray: tess.img.GrayImage,
+    invert_threshold: f32,
+    dump_layers: bool,
+) -> LineRecognition fails { Error } {
+    let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
+    let min_width = rec.network.x_scale_factor().to_f32()
+    let scale_factor = min_width / im_factor
+    let input_shape = rec.network.input_shape()
+    let use_int_input = rec.int_input()
+
+    let inputs = NetworkIo.new()
+    let outputs = NetworkIo.new()
+    let rand = TessRand.new()
+    rand.set_sample_seed(rec.sample_iteration)
+    prepare_pix_input(input_shape, prescaled, use_int_input, mut rand, mut inputs)?
+    rec.network.forward(inputs, rec.lut, mut rand, mut outputs)?
+
+    let inverted = false
+    if invert_threshold > 0.0f32 {
+        let (_, pos_mean, _) = outputs.output_stats(rec.null_char.to_u32())
+        if pos_mean < invert_threshold {
+            let inv_gray = prescaled.inverted()
+            let inv_inputs = NetworkIo.new()
+            let inv_outputs = NetworkIo.new()
+            let inv_rand = TessRand.new()
+            inv_rand.set_sample_seed(rec.sample_iteration)
+            prepare_pix_input(input_shape, inv_gray, use_int_input, mut inv_rand, mut inv_inputs)?
+            rec.network.forward(inv_inputs, rec.lut, mut inv_rand, mut inv_outputs)?
+            let (_, inv_mean, _) = inv_outputs.output_stats(rec.null_char.to_u32())
+            if inv_mean > pos_mean {
+                inputs = move inv_inputs
+                outputs = move inv_outputs
+                inverted = true
+            } else {
+                // Match re_invert = true: re-run forward on the uninverted input with a fresh seed.
+                let re_rand = TessRand.new()
+                re_rand.set_sample_seed(rec.sample_iteration)
+                rec.network.forward(inputs, rec.lut, mut re_rand, mut outputs)?
+            }
+        }
+    }
+
+    let layers: Vec<(str, str, NetworkIo)> = if dump_layers {
+        let dump_rand = TessRand.new()
+        dump_rand.set_sample_seed(rec.sample_iteration)
+        let dump_out = NetworkIo.new()
+        rec.network.forward_dump_top_layers(inputs, rec.lut, mut dump_rand, mut dump_out)?
+    } else {
+        []
+    }
+
+    let labels = greedy_ctc_labels(outputs, rec.null_char)
+    let text = rec.decode_labels(labels.view_of())
+
+    LineRecognition {
+        text
+        labels
+        prescaled
+        inputs
+        outputs
+        layers
+        scale_factor
+        inverted
+    }
+}
+
+/// Extracts greedy argmax-CTC labels from a float softmax `NetworkIo`, collapsing
+/// consecutive duplicate labels and dropping `null_char`.
+pub fn greedy_ctc_labels(outputs: NetworkIo, null_char: i32) -> Vec<i32> {
+    let labels: Vec<i32> = []
+    let prev = -1i32
+    for t in 0..outputs.width() {
+        let (best_u32, _) = outputs.best_label(t)
+        let best = best_u32.to_i32()
+        if best != prev {
+            if best != null_char {
+                labels.push(best)
+            }
+            prev = best
+        }
+    }
+    labels
+}
+
+/// Decodes a sequence of raw softmax / recoded labels into a UTF-8 string,
+/// matching `LSTMRecognizer::DecodeLabels` and `LSTMRecognizer::DecodeLabel`.
+pub fn Recognizer.decode_labels(rec: Recognizer, labels: [i32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let n = labels.len()
+    while start < n {
+        if labels[start] == rec.null_char {
+            start += 1
+        } else {
+            let (piece, next_start) = decode_label_at(rec, labels, start)
+            out.push_str(piece)
+            start = next_start
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn decode_label_at(rec: Recognizer, labels: [i32], start: u64) -> (str, u64) {
+    let default_end = start + 1
+    let n = labels.len()
+    if rec.is_recoding() {
+        if labels[start] == rec.null_char {
+            return ("<null>", default_end)
+        }
+        let key = tess.data.RecodedKey.empty()
+        let index = start
+        while index < n && key.len() < tess.data.MAX_RECODED_LEN {
+            let .Some(next_key) = key.with_pushed(labels[index]) else {
+                break
+            }
+            key = next_key
+            index += 1
+            while index < n && labels[index] == rec.null_char {
+                index += 1
+            }
+            if rec.recoder.decode(key) is .Some(uni_id) {
+                if index == n
+                    || key.len() == tess.data.MAX_RECODED_LEN
+                    || rec.recoder.is_valid_first_code(labels[index])
+                {
+                    if uni_id == tess.data.UNICHAR_SPACE {
+                        return (" ", index)
+                    }
+                    let text = rec.unicharset.normed_of(uni_id) ?? ""
+                    return (move text, index)
+                }
+            }
+        }
+        return ("<Undecodable>", default_end)
+    }
+
+    let lbl = labels[start]
+    if lbl == rec.null_char {
+        return ("<null>", default_end)
+    }
+    if lbl == tess.data.UNICHAR_SPACE.to_i32() {
+        return (" ", default_end)
+    }
+    if lbl < 0 {
+        return ("", default_end)
+    }
+    let text = rec.unicharset.normed_of(lbl.to_u32()) ?? ""
+    (move text, default_end)
+}
+
+/// Converts a prescaled grayscale image into a `NetworkIo` matching `Input::PreparePixInput`.
+priv fn prepare_pix_input(
+    shape: StaticShape,
+    prescaled: tess.img.GrayImage,
+    use_int_input: bool,
+    mut rand: TessRand,
+    mut out_io: NetworkIo,
+) fails { Error } {
+    let target_height = if shape.height == 1 { shape.depth } else { shape.height }
+    out_io.set_int_mode(use_int_input)
+    if shape.depth == 3 {
+        let rgb = prescaled.to_rgb()
+        if target_height != 0 && target_height != rgb.height.to_i32() {
+            let factor = target_height.to_f32() / rgb.height.to_f32()
+            let scaled_rgb = scale_rgb_checked(rgb, factor, factor)?
+            out_io.from_rgb_image(shape, scaled_rgb, mut rand)
+        } else {
+            out_io.from_rgb_image(shape, rgb, mut rand)
+        }
+        return
+    }
+    if target_height != 0 && target_height != prescaled.height.to_i32() {
+        let factor = target_height.to_f32() / prescaled.height.to_f32()
+        let scaled = scale_gray_checked(prescaled, factor, factor)?
+        out_io.from_gray_image(shape, scaled, mut rand)
+    } else {
+        out_io.from_gray_image(shape, prescaled, mut rand)
+    }
+}
+
+priv fn scale_gray_checked(
+    img: tess.img.GrayImage,
+    scale_x: f32,
+    scale_y: f32,
+) -> tess.img.GrayImage fails { Error } {
+    try {
+        img.scaled(scale_x, scale_y)?
+    } catch {
+        e => fail .Img(e)
+    }
+}
+
+priv fn scale_rgb_checked(
+    img: tess.img.RgbImage,
+    scale_x: f32,
+    scale_y: f32,
+) -> tess.img.RgbImage fails { Error } {
+    try {
+        img.scaled(scale_x, scale_y)?
+    } catch {
+        e => fail .Img(e)
+    }
+}
+
+priv fn open_td_reader(
+    td: tess.data.Tessdata,
+    kind: tess.data.ComponentKind,
+) -> tess.data.Reader fails { Error } {
+    try {
+        td.reader(kind)?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+priv fn parse_unicharset_reader(mut r: tess.data.Reader) -> tess.data.Unicharset fails { Error } {
+    try {
+        tess.data.Unicharset.parse_from_reader(mut r)?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+priv fn parse_unicharset_slice(bytes: [u8]) -> tess.data.Unicharset fails { Error } {
+    try {
+        tess.data.Unicharset.parse(bytes)?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+priv fn parse_recoder_reader(mut r: tess.data.Reader) -> tess.data.Recoder fails { Error } {
+    try {
+        tess.data.Recoder.parse(mut r)?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+priv fn build_pass_through_recoder(
+    unichar_count: u64,
+    has_special: bool,
+) -> tess.data.Recoder fails { Error } {
+    try {
+        tess.data.Recoder.pass_through(unichar_count, has_special)?
+    } catch {
+        e => fail .Data(e)
+    }
+}
+
+priv fn validate_recoder_space(recoder: tess.data.Recoder) fails { Error } {
+    let .Some(code) = recoder.encode(tess.data.UNICHAR_SPACE) else {
+        fail .InvalidNetwork { reason: "space missing from recoder" }
+    }
+    if code.key.is_empty() || code.key.code_at(0) != tess.data.UNICHAR_SPACE.to_i32() {
+        fail .InvalidNetwork { reason: "space was garbled in recoder" }
+    }
+}
+
+priv fn rec_read_str(mut r: tess.data.Reader) -> str fails { Error } {
+    try { r.next_str()? } catch { e => fail .Data(e) }
+}
+
+priv fn rec_read_i32(mut r: tess.data.Reader) -> i32 fails { Error } {
+    try { r.next_i32()? } catch { e => fail .Data(e) }
+}
+
+priv fn rec_read_f32(mut r: tess.data.Reader) -> f32 fails { Error } {
+    try { r.next_f32()? } catch { e => fail .Data(e) }
+}
