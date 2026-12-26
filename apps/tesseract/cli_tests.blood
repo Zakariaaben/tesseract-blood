@@ -1,0 +1,123 @@
+namespace tesseract_cli
+
+priv fn settings_of(args: [str]) -> Settings needs { std.sys.Fs } fails { Error } {
+    settings_for(parse_command_line(args)?, "/models")?
+}
+
+test "options may stand anywhere and leave input, output, and configs" {
+    let command = parse_command_line([
+        "-l", "eng+fra+eng", "page.png", "--psm", "single_block", "out", "tsv", "--oem", "1", "pdf",
+        "--tessdata-dir", "/models", "--dpi", "150", "-c", "a=b=c", "--user-words", "words.txt", "--loglevel", "ERROR",
+    ])?
+    assert command.action == .Recognize && command.input == "page.png" && command.output_base == "out"
+    assert command.configs == ["tsv", "pdf"] && command.languages == ["eng", "fra"]
+    assert command.psm == .Some(.SingleBlock) && command.oem == .LstmOnly && command.dpi == 150
+    assert command.tessdata_dir is .Some(dir) && dir == "/models"
+    assert command.variables.len() == 2 && command.is_quiet
+    assert command.variables[0].0 == "a" && command.variables[0].1 == "b=c"
+    assert command.variables[1].0 == "user_words_file" && command.variables[1].1 == "words.txt"
+
+    let streams = parse_command_line(["-", "-"])?
+    assert streams.input == "-" && streams.output_base == "-" && streams.languages == ["eng"]
+}
+
+test "help and lists need no input" {
+    for (name, action) in [
+        ("-h", Action.Help),
+        ("--help-psm", Action.HelpPsm),
+        ("--help-oem", Action.HelpOem),
+        ("-v", Action.Version),
+        ("--list-langs", Action.ListLanguages),
+    ] {
+        assert parse_command_line([name.clone()])?.action == action
+    }
+}
+
+test "senseless command lines are refused" {
+    for args in [
+        [""].to_vec(),
+        ["page.png"].to_vec(),
+        ["page.png", "out", "--frobnicate"].to_vec(),
+        ["page.png", "out", "-l"].to_vec(),
+        ["page.png", "out", "-l", "+"].to_vec(),
+        ["page.png", "out", "-c", "novalue"].to_vec(),
+        ["page.png", "out", "-c", "=1"].to_vec(),
+        ["page.png", "out", "--psm", "14"].to_vec(),
+        ["page.png", "out", "--psm", "99999999999999999999"].to_vec(),
+        ["page.png", "out", "--oem", "4"].to_vec(),
+        ["page.png", "out", "--dpi", "4294967296"].to_vec(),
+        ["page.png", "out", "--dpi", "-1"].to_vec(),
+        ["page.png", "out", "--loglevel", "LOUD"].to_vec(),
+    ] {
+        let parsed = try parse_command_line(args)
+        assert parsed is .Err(.Usage { .. })
+    }
+}
+
+test "variables reach the engine" {
+    provide { std.sys.MemFs } {
+        let settings = settings_of([
+            "in", "out", "-c", "tessedit_char_whitelist=abc", "-c", "tessedit_char_blacklist=", "-c", "load_system_dawg=F",
+            "-c", "hocr_font_info=1", "-c", "hocr_char_boxes=T", "-c", "textonly_pdf=true", "-c", "invert_threshold=0.5",
+            "-c", "user_defined_dpi=200", "-c", "preserve_interword_spaces=1", "-c", "thresholding_method=2",
+            "-c", "lstm_choice_mode=2", "-c", "lstm_choice_iterations=3", "-c", "tessedit_create_tsv=1",
+            "-c", "tessedit_create_boxfile=1", "-c", "tessedit_create_tsv=0", "-c", "user_patterns_file=p", "-c", "page_separator=",
+        ])?
+        let config = settings.config
+        assert config.psm == .Auto && config.dpi == 200 && config.thresholding == .Sauvola
+        assert config.preserve_interword_spaces && config.page_separator.is_empty()
+        assert config.recognize.whitelist == "abc" && config.recognize.blacklist.is_empty()
+        assert config.recognize.invert_threshold == 0.5 && config.recognize.lstm_choice_mode == 2
+        assert config.recognize.lstm_choice_iterations == 3
+        assert config.render.hocr_font_info && config.render.hocr_char_boxes && config.render.text_only_pdf
+        assert settings.graphs == tess.lstm.DictOptions { words: false, ..tess.lstm.DictOptions.all() }
+        assert settings.formats == [tess.OutputFormat.Makebox] && settings.user_patterns == "p"
+        assert settings.warnings.is_empty()
+
+        assert settings_of(["in", "out", "-c", "tessedit_do_invert=0"])?.config.recognize.invert_threshold == 0.0
+        let unknown = settings_of(["in", "out", "-c", "textord_debug=1", "-c", "lstm_choice_mode=1", "--dpi", "10"])?
+        assert unknown.warnings.len() == 3 && unknown.config.dpi == 70
+        for setting in ["hocr_font_info=maybe", "thresholding_method=3", "invert_threshold=high", "lstm_choice_mode=3"] {
+            let refused = try settings_of(["in", "out", "-c", setting.clone()])
+            assert refused is .Err(.Usage { .. })
+        }
+    }
+}
+
+test "config names choose formats or files next to the models" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models/configs")?
+        std.sys.write_text("/models/configs/mine", "tessedit_create_hocr 1\nhocr_font_info 1\ntessedit_char_whitelist xyz\n")?
+        std.sys.write_text("/here", "tessedit_pageseg_mode 13\n")?
+        let settings = settings_of(["in", "out", "txt", "mine", "quiet", "missing", "-c", "hocr_font_info=0"])?
+        assert settings.formats == [tess.OutputFormat.Text, tess.OutputFormat.Hocr] && settings.is_quiet
+        // The command line beats the file.
+        assert !settings.config.render.hocr_font_info && settings.config.recognize.whitelist == "xyz"
+        assert settings.warnings == ["cannot open config file missing"]
+        assert settings_of(["in", "out", "digits"])?.config.recognize.whitelist == DIGITS_WHITELIST
+
+        // A mode from a file beats the command line, unless it is Tesseract's default.
+        assert settings_of(["in", "out", "--psm", "6", "/here"])?.config.psm == .RawLine
+        assert settings_of(["in", "out", "--psm", "4", "-c", "tessedit_pageseg_mode=6"])?.config.psm == .SingleColumn
+    }
+}
+
+test "models are listed by path below the directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models/script")?
+        for name in ["eng.traineddata", "script/Latin.traineddata", "pdf.ttf"] {
+            std.sys.write_text("/models/$name", "")?
+        }
+        let names: Vec<str> = []
+        collect_languages("/models", "", 0, mut names)?
+        names.sort()
+        assert names == ["eng", "script/Latin"]
+        let missing = try load_language(traineddata_path("/models", "fra"), "fra")
+        assert missing is .Err(.MissingModel { path }) && path == "/models/fra.traineddata"
+    }
+}
+
+test "messages say what to do" {
+    assert message_of(.Recognition(.UnsupportedOem { oem: 0 })).contains("--oem 1")
+    assert message_of(.MissingModel { path: "x" }).contains("TESSDATA_PREFIX")
+}

@@ -1,0 +1,198 @@
+namespace tesseract_cli
+
+/// Characters that Tesseract's `digits` config allows.
+priv const DIGITS_WHITELIST: str = "0123456789-."
+
+/// How to run, after config files and variables have had their say.
+priv struct Settings {
+    priv config: tess.Config
+    priv graphs: tess.lstm.DictOptions
+    /// Paths; empty for none.
+    priv user_words: str
+    priv user_patterns: str
+    /// Empty means plain text.
+    priv formats: Vec<tess.OutputFormat>
+    /// Page segmentation mode set by a variable.
+    priv psm: Option<tess.layout.Psm>
+    priv is_quiet: bool
+    priv warnings: Vec<str>
+}
+
+/// Tesseract's defaults.
+priv fn Settings.default() -> Settings {
+    Settings {
+        config: tess.Config.default()
+        graphs: tess.lstm.DictOptions.all()
+        user_words: ""
+        user_patterns: ""
+        formats: []
+        psm: .None
+        is_quiet: false
+        warnings: []
+    }
+}
+
+/// Combines the command line with the config files it names. As in Tesseract, variables from the
+/// command line override those from files.
+priv fn settings_for(command: CommandLine, tessdata_dir: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let settings = Settings.default()
+    settings.is_quiet = command.is_quiet
+    settings.config.oem = command.oem
+    for name in command.configs {
+        apply_config(mut settings, name, tessdata_dir)?
+    }
+    for (key, value) in command.variables {
+        apply_variable(mut settings, key, value)?
+    }
+    // A single block is the library's default in Tesseract, so there a variable that asks for it
+    // cannot be told from none at all and yields to the command line.
+    settings.config.psm = command.psm ?? .Auto
+    if settings.psm is .Some(psm) && psm != .SingleBlock {
+        settings.config.psm = psm
+    }
+    if command.dpi != 0 {
+        settings.config.dpi = command.dpi
+    }
+    let dpi = settings.config.dpi
+    if dpi != 0 && (dpi < tess.MIN_DPI || dpi > tess.MAX_DPI) {
+        settings.config.dpi = std.num.clamp(dpi, tess.MIN_DPI, tess.MAX_DPI)
+        settings.warnings.push("$dpi dpi is outside of the expected range (${tess.MIN_DPI} - ${tess.MAX_DPI}), using ${settings.config.dpi}")
+    }
+    settings
+}
+
+/// Prints a warning unless the user asked for silence.
+priv fn warn(settings: Settings, warning: str) needs { std.sys.Stdio } {
+    if !settings.is_quiet {
+        std.sys.Stdio.eprintln("Warning: $warning")
+    }
+}
+
+/// Applies a config named after the output base: an output format, `quiet`, `digits`, or a file of
+/// `variable value` lines, looked up like in Tesseract.
+priv fn apply_config(
+    mut settings: Settings,
+    name: str,
+    tessdata_dir: str,
+) needs { std.sys.Fs } fails { Error } {
+    if tess.OutputFormat.from_name(name) is .Some(format) {
+        return settings.toggle(format, true)
+    }
+    if name == "quiet" {
+        settings.is_quiet = true
+        return
+    }
+    if name == "digits" {
+        settings.config.recognize.whitelist = DIGITS_WHITELIST
+        return
+    }
+    for dir in ["configs", "tessconfigs", ""] {
+        let path = if dir.is_empty() { name.clone() } else { std.path.join(std.path.join(tessdata_dir, dir), name) }
+        let is_there = try { std.sys.Fs.exists(path)? } catch { e => fail .File { path, cause: e } }
+        if is_there {
+            let text = read_file(path)?
+            let file = try { tess.data.LangConfig.parse(text)? } catch { _ => fail .NotText { path } }
+            for key in file.keys() {
+                apply_variable(mut settings, key, (file.get_view(key) ?? "").to_owned())?
+            }
+            return
+        }
+    }
+    settings.warnings.push("cannot open config file $name")
+}
+
+/// Sets a Tesseract variable. Those without a meaning here only cause a warning.
+///
+/// Tesseract applies `load_system_dawg` and its siblings to its older engine only, while here they
+/// choose the LSTM model's own word graphs.
+priv fn apply_variable(mut settings: Settings, key: str, value: str) fails { Error } {
+    if created_format(key) is .Some(format) {
+        settings.toggle(format, parse_bool(value, key)?)
+        return
+    }
+    match key {
+        "tessedit_char_whitelist" => { settings.config.recognize.whitelist = value.clone() }
+        "tessedit_char_blacklist" => { settings.config.recognize.blacklist = value.clone() }
+        "load_system_dawg" => { settings.graphs.words = parse_bool(value, key)? }
+        "load_punc_dawg" => { settings.graphs.punctuation = parse_bool(value, key)? }
+        "load_number_dawg" => { settings.graphs.numbers = parse_bool(value, key)? }
+        "user_words_file" => { settings.user_words = value.clone() }
+        "user_patterns_file" => { settings.user_patterns = value.clone() }
+        "hocr_font_info" => { settings.config.render.hocr_font_info = parse_bool(value, key)? }
+        "hocr_char_boxes" => { settings.config.render.hocr_char_boxes = parse_bool(value, key)? }
+        "textonly_pdf" => { settings.config.render.text_only_pdf = parse_bool(value, key)? }
+        "document_title" => { settings.config.render.title = value.clone() }
+        "tessedit_pageseg_mode" => { settings.psm = .Some(parse_psm(value)?) }
+        "tessedit_do_invert" => {
+            if !parse_bool(value, key)? {
+                settings.config.recognize.invert_threshold = 0.0
+            }
+        }
+        "invert_threshold" => { settings.config.recognize.invert_threshold = parse_f32(value, key)? }
+        "user_defined_dpi" => { settings.config.dpi = parse_u32_arg(value, key)? }
+        "preserve_interword_spaces" => { settings.config.preserve_interword_spaces = parse_bool(value, key)? }
+        "page_separator" => { settings.config.page_separator = value.clone() }
+        "lstm_choice_mode" => {
+            let mode = parse_u32_arg(value, key)?
+            if mode > 2 {
+                fail .Usage { message: "$key expects 0, 1, or 2, not $value" }
+            }
+            if mode == 1 {
+                settings.warnings.push("$key 1 lists readings per timestep, which is not supported; using mode 2")
+            }
+            settings.config.recognize.lstm_choice_mode = std.num.min(mode * 2, 2).to_i32()
+        }
+        "lstm_choice_iterations" => { settings.config.recognize.lstm_choice_iterations = parse_u32_arg(value, key)? }
+        "thresholding_method" => {
+            let .Some(method) = tess.Thresholding.from_u32(parse_u32_arg(value, key)?) else {
+                fail .Usage { message: "$key expects 0, 1, or 2, not $value" }
+            }
+            settings.config.thresholding = method
+        }
+        "debug_file" => {
+            if value == "/dev/null" {
+                settings.is_quiet = true
+            }
+        }
+        _ => settings.warnings.push("the variable $key is not supported and has no effect")
+    }
+}
+
+/// The format that a `tessedit_create_*` variable turns on.
+priv fn created_format(key: str) -> Option<tess.OutputFormat> {
+    match key {
+        "tessedit_create_txt" => .Some(.Text)
+        "tessedit_create_tsv" => .Some(.Tsv)
+        "tessedit_create_hocr" => .Some(.Hocr)
+        "tessedit_create_alto" => .Some(.Alto)
+        "tessedit_create_pdf" => .Some(.Pdf)
+        "tessedit_create_boxfile" => .Some(.Makebox)
+        "tessedit_create_wordstrbox" => .Some(.WordStrBox)
+        "tessedit_create_lstmbox" => .Some(.LstmBox)
+        _ => .None
+    }
+}
+
+priv fn Settings.toggle(mut settings: Settings, format: tess.OutputFormat, is_wanted: bool) {
+    settings.formats.retain { known => known != format }
+    if is_wanted {
+        settings.formats.push(format)
+    }
+}
+
+/// Reads a boolean by its first letter, as Tesseract does.
+priv fn parse_bool(raw: str, label: str) -> bool fails { Error } {
+    match if raw.is_empty() { 0u8 } else { raw.byte(0) } {
+        '1' | 'T' | 't' | 'Y' | 'y' => true
+        '0' | 'F' | 'f' | 'N' | 'n' => false
+        _ => fail .Usage { message: "$label expects 0 or 1, not $raw" }
+    }
+}
+
+priv fn parse_f32(raw: str, label: str) -> f32 fails { Error } {
+    try {
+        std.num.parse_f64(raw)?.to_f32()
+    } catch {
+        std.Malformed { .. } => fail .Usage { message: "$label expects a number, not $raw" }
+    }
+}

@@ -1,0 +1,237 @@
+namespace tesseract_cli
+
+/// `--probe`: recognizes one line and dumps the network's activations, in the formats of
+/// `tools/compare/ref_probe.cpp`.
+priv fn run_probe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let invert_threshold = tess.lstm.DEFAULT_INVERT_THRESHOLD
+    let dump_layers = false
+    let use_raw_gray = false
+    let raw_w = 0u32
+    let raw_h = 0u32
+    let raw_gray_path = ""
+    let positional: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--no-invert" {
+            invert_threshold = 0.0f32
+            i += 1
+        } else if a == "--dump-layers" {
+            dump_layers = true
+            i += 1
+        } else if a == "--raw-gray" {
+            if i + 3 >= args.len() {
+                fail .Usage { message: "--raw-gray requires <w> <h> <raw_u8_path>" }
+            }
+            use_raw_gray = true
+            raw_w = parse_u32_arg(args[i + 1], "raw-gray width")?
+            raw_h = parse_u32_arg(args[i + 2], "raw-gray height")?
+            raw_gray_path = args[i + 3].clone()
+            i += 4
+        } else if a == "-h" || a == "--help" {
+            return std.sys.Stdio.eprintln(PROBE_USAGE)
+        } else {
+            positional.push(a.clone())
+            i += 1
+        }
+    }
+
+    let traineddata_path = ""
+    let image_path = ""
+    let out_prefix = ""
+    if use_raw_gray {
+        if positional.len() == 2 {
+            traineddata_path = positional[0].clone()
+            out_prefix = positional[1].clone()
+        } else if positional.len() == 3 {
+            traineddata_path = positional[0].clone()
+            image_path = positional[1].clone()
+            out_prefix = positional[2].clone()
+        } else {
+            fail .Usage { message: "expected <traineddata> [image] <out_prefix> with --raw-gray\n$PROBE_USAGE" }
+        }
+    } else {
+        if positional.len() != 3 {
+            fail .Usage { message: "expected <traineddata> <image_path> <out_prefix>\n$PROBE_USAGE" }
+        }
+        traineddata_path = positional[0].clone()
+        image_path = positional[1].clone()
+        out_prefix = positional[2].clone()
+    }
+
+    let rec = load_recognizer(traineddata_path)?
+    let gray = if use_raw_gray {
+        load_raw_gray(raw_w, raw_h, raw_gray_path)?
+    } else {
+        load_gray_image(image_path)?
+    }
+
+    let result = recognize_line(mut rec, gray, invert_threshold, dump_layers)?
+
+    write_pgm("${out_prefix}.prescaled.pgm", result.prescaled)?
+    write_network_io("${out_prefix}.input.bin", result.inputs)?
+    if dump_layers {
+        for idx in 0..result.layers.len() {
+            let layer_io: view tess.lstm.NetworkIo = result.layers[idx].2
+            write_network_io("${out_prefix}.layer_${idx}.bin", layer_io)?
+        }
+    }
+    write_network_io("${out_prefix}.output.bin", result.outputs)?
+
+    let beam_text = beam_text_of(mut rec, gray, result)?
+    let meta = build_meta_txt(rec, result, beam_text, dump_layers)
+    let meta_bytes = std.bytes.of_str(meta)
+    write_file("${out_prefix}.meta.txt", meta_bytes)?
+    write_stdout(std.bytes.of_str("${result.text}\n"))?
+}
+
+priv fn whole_image(gray: tess.img.GrayImage) -> tess.lstm.CharBox {
+    tess.lstm.CharBox { left: 0, top: 0, right: gray.width.to_i32(), bottom: gray.height.to_i32() }
+}
+
+/// Searches the outputs of a finished probe run for the best text.
+priv fn beam_text_of(
+    mut rec: tess.lstm.Recognizer,
+    gray: tess.img.GrayImage,
+    result: tess.lstm.LineRecognition,
+) -> str fails { Error } {
+    let options = tess.lstm.RecognizeOptions.default()
+    try {
+        rec.decode_outputs(result.outputs, result.scale_factor, whole_image(gray), options)?.text
+    } catch {
+        e => fail .Recognition(.Lstm(e))
+    }
+}
+
+priv fn load_recognizer(path: str) -> tess.lstm.Recognizer needs { std.sys.Fs } fails { Error } {
+    let language = load_language(path, "")?
+    try {
+        tess.lstm.Recognizer.from_tessdata(language.tessdata)?
+    } catch {
+        e => fail .Model { path: path.clone(), cause: .Lstm(e) }
+    }
+}
+
+priv fn load_gray_image(path: str) -> tess.img.GrayImage needs { std.sys.Fs } fails { Error } {
+    let raw = read_file(path)?
+    try {
+        tess.img.GrayImage.decode(raw)?
+    } catch {
+        e => fail .Image { path: path.clone(), cause: .Img(e) }
+    }
+}
+
+priv fn load_raw_gray(width: u32, height: u32, path: str) -> tess.img.GrayImage needs { std.sys.Fs } fails { Error } {
+    let raw = read_file(path)?
+    try {
+        tess.img.GrayImage.from_raw(width, height, move raw)?
+    } catch {
+        e => fail .Image { path: path.clone(), cause: .Img(e) }
+    }
+}
+
+priv fn recognize_line(
+    mut rec: tess.lstm.Recognizer,
+    gray: tess.img.GrayImage,
+    invert_threshold: f32,
+    dump_layers: bool,
+) -> tess.lstm.LineRecognition fails { Error } {
+    try {
+        rec.recognize_line(gray, invert_threshold, dump_layers)?
+    } catch {
+        e => fail .Recognition(.Lstm(e))
+    }
+}
+
+priv fn write_pgm(path: str, img: tess.img.GrayImage) needs { std.sys.Fs } fails { Error } {
+    let header = "P5\n${img.width} ${img.height}\n255\n"
+    let buf = std.bytes.Bytes.with_capacity(header.len() + img.pixels.len())
+    buf.push_str(header)
+    buf.push_bytes(img.pixels.view_of())
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    write_file(path, raw)?
+}
+
+/// Writes `io` in the exact binary format of `WriteNetworkIO` in `tools/compare/ref_probe.cpp`:
+/// six little-endian `i32` header fields (`int_mode, batch, height, width, total_t, depth`)
+/// followed by `total_t * depth` `i8` bytes (if `int_mode`) or little-endian `f32` values.
+priv fn write_network_io(path: str, io: tess.lstm.NetworkIo) needs { std.sys.Fs } fails { Error } {
+    let map = io.stride_map()
+    let int_mode_i32: i32 = if io.int_mode() { 1 } else { 0 }
+    let batch = map.size(.Batch)
+    let height = map.size(.Height)
+    let width = map.size(.Width)
+    let total_t = io.width()
+    let depth = io.num_features()
+    let payload_bytes = if io.int_mode() { total_t * depth } else { total_t * depth * 4 }
+
+    let buf = std.bytes.Bytes.with_capacity(24 + payload_bytes)
+    buf.push_u32_le(int_mode_i32.to_u32())
+    buf.push_u32_le(batch.to_u32())
+    buf.push_u32_le(height.to_u32())
+    buf.push_u32_le(width.to_u32())
+    buf.push_u32_le(total_t.to_u32())
+    buf.push_u32_le(depth.to_u32())
+
+    if io.int_mode() {
+        for t in 0..total_t {
+            let row = io.i_row(t)
+            for j in 0..depth {
+                buf.push_byte(row[j].to_u8())
+            }
+        }
+    } else {
+        for t in 0..total_t {
+            let row = io.f_row(t)
+            for j in 0..depth {
+                buf.push_u32_le(std.f32.to_bits(row[j]))
+            }
+        }
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    write_file(path, raw)?
+}
+
+priv fn build_meta_txt(
+    rec: tess.lstm.Recognizer,
+    result: tess.lstm.LineRecognition,
+    beam_text: str,
+    dump_layers: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let is_int: i32 = if rec.is_int_mode() { 1 } else { 0 }
+    let int_in: i32 = if rec.int_input() { 1 } else { 0 }
+    let inv: i32 = if result.inverted { 1 } else { 0 }
+    let in_map = result.inputs.stride_map()
+
+    out.push_str("network_str=${rec.network_str()}\n")
+    out.push_str("is_int_mode=${is_int}\n")
+    out.push_str("int_input=${int_in}\n")
+    out.push_str("num_inputs=${rec.num_inputs()}\n")
+    out.push_str("num_outputs=${rec.num_outputs()}\n")
+    out.push_str("null_char=${rec.null_char()}\n")
+    out.push_str("scale_factor=${result.scale_factor}\n")
+    out.push_str("prescaled_shape=${result.prescaled.width}x${result.prescaled.height}\n")
+    out.push_str("inverted=${inv}\n")
+    out.push_str(
+        "input_shape=${in_map.size(.Batch)}x${in_map.size(.Height)}x${in_map.size(.Width)}x${result.inputs.num_features()}\n",
+    )
+    out.push_str("output_shape=${result.outputs.width()}x${result.outputs.num_features()}\n")
+    if dump_layers {
+        out.push_str("num_layers=${result.layers.len()}\n")
+        for i in 0..result.layers.len() {
+            let spec = result.layers[i].0
+            let name = result.layers[i].1
+            let lio: view tess.lstm.NetworkIo = result.layers[i].2
+            let lm = lio.stride_map()
+            out.push_str(
+                "layer_${i}=${spec}|${name}|${lm.size(.Batch)}x${lm.size(.Height)}x${lm.size(.Width)}x${lio.num_features()}\n",
+            )
+        }
+    }
+    out.push_str("greedy_text=${result.text}\n")
+    out.push_str("beam_text=${beam_text}\n")
+    out.to_str() ?? ""
+}
+

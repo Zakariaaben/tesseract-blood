@@ -1,0 +1,40 @@
+namespace tesseract_cli
+
+/// Errors that end a run.
+@derive(Eq, Show)
+pub enum Error {
+    /// The command line makes no sense.
+    Usage { message: str }
+    /// A file or standard stream could not be read or written.
+    File { path: str, cause: std.sys.IoError }
+    /// A word list or config file is not UTF-8.
+    NotText { path: str }
+    /// A model could not be loaded.
+    Model { path: str, cause: tess.Error }
+    /// The model file does not exist.
+    MissingModel { path: str }
+    /// The input is no usable image.
+    Image { path: str, cause: tess.Error }
+    Recognition(tess.Error)
+}
+
+/// What to tell the user.
+priv fn message_of(error: Error) -> str {
+    match error {
+        .Usage { message } => "Error: $message"
+        .File { path, cause } => "Error: cannot access $path: ${cause.kind}"
+        .NotText { path } => "Error: $path is not UTF-8 text"
+        .Model { path, cause } => "Error: cannot load $path: $cause"
+        .MissingModel { path } => {
+            "Error: cannot open $path\nPlease set --tessdata-dir or TESSDATA_PREFIX to the directory that holds the .traineddata files."
+        }
+        .Image { path, cause } => "Error: cannot read image $path: $cause"
+        .Recognition(.UnsupportedOem { oem }) => {
+            "Error: --oem $oem asks for the legacy engine, which does not exist here. Use --oem 1 (LSTM) or leave the option out."
+        }
+        .Recognition(.Osd(.TooFewCharacters { found })) => {
+            "Error: found $found characters, too few to tell orientation and script"
+        }
+        .Recognition(cause) => "Error: recognition failed: $cause"
+    }
+}

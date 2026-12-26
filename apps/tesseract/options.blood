@@ -1,0 +1,183 @@
+namespace tesseract_cli
+
+/// What the command line asks for.
+@derive(Copy, Eq, Show)
+priv enum Action {
+    Recognize
+    Help
+    HelpPsm
+    HelpOem
+    Version
+    ListLanguages
+}
+
+/// The command line, taken apart but not yet combined with config files.
+priv struct CommandLine {
+    priv action: Action
+    priv input: str
+    priv output_base: str
+    /// Config files and output formats after the output base.
+    priv configs: Vec<str>
+    priv languages: Vec<str>
+    priv tessdata_dir: Option<str>
+    priv psm: Option<tess.layout.Psm>
+    priv oem: tess.Oem
+    /// 0 if not given.
+    priv dpi: u32
+    /// Variables set with `-c` and the options that stand for one.
+    priv variables: Vec<(str, str)>
+    priv is_quiet: bool
+}
+
+/// Takes the arguments apart. Options may stand anywhere; what is left over is the input, the output
+/// base, and any config files, in this order.
+priv fn parse_command_line(args: [str]) -> CommandLine fails { Error } {
+    let command = CommandLine {
+        action: .Recognize
+        input: ""
+        output_base: ""
+        configs: []
+        languages: ["eng"]
+        tessdata_dir: .None
+        psm: .None
+        oem: .Default
+        dpi: 0
+        variables: []
+        is_quiet: false
+    }
+    let positional: Vec<str> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let name = args[at]
+        at += 1
+        if !name.starts_with("-") || name == "-" {
+            positional.push(name.clone())
+            continue
+        }
+        if action_of(name) is .Some(action) {
+            command.action = action
+            continue
+        }
+        if at == args.len() && is_value_option(name) {
+            fail .Usage { message: "$name needs a value" }
+        }
+        if !is_value_option(name) {
+            fail .Usage { message: "unknown option $name\n\n$HELP" }
+        }
+        command.set_option(name, args[at])?
+        at += 1
+    }
+    if command.action != .Recognize {
+        return command
+    }
+    if positional.len() < 2 {
+        fail .Usage { message: "expected an image and an output base\n\n$HELP" }
+    }
+    command.input = positional[0].clone()
+    command.output_base = positional[1].clone()
+    command.configs = positional[2..].to_vec()
+    command
+}
+
+/// Options that replace recognition.
+priv fn action_of(name: str) -> Option<Action> {
+    match name {
+        "-h" | "--help" | "--help-extra" => .Some(.Help)
+        "--help-psm" => .Some(.HelpPsm)
+        "--help-oem" => .Some(.HelpOem)
+        "-v" | "--version" => .Some(.Version)
+        "--list-langs" => .Some(.ListLanguages)
+        _ => .None
+    }
+}
+
+priv fn is_value_option(name: str) -> bool {
+    match name {
+        "-l" | "-c" | "--tessdata-dir" | "--psm" | "--oem" | "--dpi" | "--user-words" | "--user-patterns" | "--loglevel" => true
+        _ => false
+    }
+}
+
+priv fn CommandLine.set_option(mut command: CommandLine, name: str, value: str) fails { Error } {
+    match name {
+        "-l" => { command.languages = parse_languages(value)? }
+        "-c" => command.variables.push(parse_assignment(value)?)
+        "--tessdata-dir" => { command.tessdata_dir = .Some(value.clone()) }
+        "--psm" => { command.psm = .Some(parse_psm(value)?) }
+        "--oem" => { command.oem = parse_oem(value)? }
+        "--dpi" => { command.dpi = parse_u32_arg(value, name)? }
+        "--user-words" => command.variables.push(("user_words_file", value.clone()))
+        "--user-patterns" => command.variables.push(("user_patterns_file", value.clone()))
+        "--loglevel" => { command.is_quiet = is_quiet_level(value)? }
+        _ => fail .Usage { message: "unknown option $name" }
+    }
+}
+
+/// Splits a list such as `eng+fra`, keeping the first mention of each language.
+priv fn parse_languages(raw: str) -> Vec<str> fails { Error } {
+    let languages: Vec<str> = []
+    for language in raw.split("+") {
+        if !language.is_empty() && !languages.contains(language) {
+            languages.push(language.clone())
+        }
+    }
+    if languages.is_empty() {
+        fail .Usage { message: "-l needs a language" }
+    }
+    languages
+}
+
+/// Splits `KEY=VALUE`. The value may be empty.
+priv fn parse_assignment(raw: str) -> (str, str) fails { Error } {
+    let at = raw.find("=") ?? 0
+    if at == 0 {
+        fail .Usage { message: "-c expects KEY=VALUE, not $raw" }
+    }
+    (raw[..at].clone(), raw[at + 1..].clone())
+}
+
+/// Reads a page segmentation mode given by number or name.
+priv fn parse_psm(raw: str) -> tess.layout.Psm fails { Error } {
+    if tess.layout.Psm.from_name(raw) is .Some(psm) {
+        return psm
+    }
+    let number = (try std.num.parse_u64(raw)).ok() ?? 14
+    let .Some(psm) = tess.layout.Psm.from_u32(std.num.min(number, 14).to_u32()) else {
+        fail .Usage { message: "invalid PSM $raw: expected 0 to 13 or a name\n\n$HELP_PSM" }
+    }
+    psm
+}
+
+/// Reads an engine mode given by number or name.
+priv fn parse_oem(raw: str) -> tess.Oem fails { Error } {
+    if tess.Oem.from_name(raw) is .Some(oem) {
+        return oem
+    }
+    let number = (try std.num.parse_u64(raw)).ok() ?? 4
+    let .Some(oem) = tess.Oem.from_u32(std.num.min(number, 4).to_u32()) else {
+        fail .Usage { message: "invalid OEM $raw: expected 0 to 3 or a name\n\n$HELP_OEM" }
+    }
+    oem
+}
+
+/// Tesseract's log levels. Those above warnings silence this program's.
+priv fn is_quiet_level(level: str) -> bool fails { Error } {
+    match level {
+        "ALL" | "TRACE" | "DEBUG" | "INFO" | "WARN" => false
+        "ERROR" | "FATAL" | "OFF" => true
+        _ => fail .Usage { message: "unsupported --loglevel $level" }
+    }
+}
+
+priv fn parse_u32_arg(raw: str, label: str) -> u32 fails { Error } {
+    let value = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail .Usage { message: "invalid $label: $raw" }
+        std.Overflow { .. } => fail .Usage { message: "$label is too large: $raw" }
+    }
+    if value > std.u32.MAX.to_u64() {
+        fail .Usage { message: "$label is too large: $raw" }
+    }
+    value.to_u32()
+}

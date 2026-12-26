@@ -1,0 +1,139 @@
+namespace tesseract_cli
+
+/// Where language models live unless told otherwise.
+priv const DEFAULT_TESSDATA_DIR: str = "/usr/share/tessdata"
+
+priv const MODEL_EXTENSION: str = ".traineddata"
+
+/// How deep `--list-langs` looks into subdirectories such as `script/`.
+priv const MAX_LISTING_DEPTH: u32 = 4
+
+/// True for `-` and for Tesseract's name of the stream, `stdin` or `stdout`.
+priv fn is_standard_stream(path: str, name: str) -> bool {
+    path == "-" || path == name
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(path)? } catch { e => fail .File { path: path.clone(), cause: e } }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let raw = read_file(path)?
+    try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail .NotText { path: path.clone() } }
+}
+
+/// Reads a list of user words or patterns; no path means no list.
+priv fn read_word_list(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() { "" } else { read_text(path)? }
+}
+
+/// Reads the image file, or standard input for `stdin` and `-`.
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if !is_standard_stream(path, "stdin") {
+        return read_file(path)?
+    }
+    try {
+        std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES)?.into_vec()
+    } catch {
+        e => fail .File { path: "standard input", cause: e }
+    }
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    // `Fs.write` would leave a new file unreadable to other users.
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        e => fail .File { path: path.clone(), cause: e }
+    }
+}
+
+/// Writes to standard output. A reader that went away, as in `| head`, is no error.
+priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { Error } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    } catch {
+        e => fail .File { path: "standard output", cause: e }
+    }
+}
+
+/// Writes a finished document to `<base>.<extension>`, or to standard output for `stdout` and `-`.
+priv fn write_output(
+    base: str,
+    extension: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if is_standard_stream(base, "stdout") {
+        write_stdout(bytes)?
+    } else {
+        write_file("$base.$extension", bytes)?
+    }
+}
+
+/// The directory of the language models: the user's, else the environment's, else the system's.
+priv fn tessdata_dir_of(command: CommandLine) -> str needs { std.sys.Env } {
+    command.tessdata_dir.clone() ?? std.sys.Env.var_non_empty("TESSDATA_PREFIX") ?? DEFAULT_TESSDATA_DIR
+}
+
+priv fn traineddata_path(tessdata_dir: str, language: str) -> str {
+    std.path.join(tessdata_dir, "$language$MODEL_EXTENSION")
+}
+
+/// Loads `<language>.traineddata` from `path`.
+priv fn load_language(path: str, language: str) -> tess.LanguageData needs { std.sys.Fs } fails { Error } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => fail .MissingModel { path: path.clone() }
+        e => fail .File { path: path.clone(), cause: e }
+    }
+    try {
+        tess.LanguageData.from_bytes(language, move raw)?
+    } catch {
+        e => fail .Model { path: path.clone(), cause: e }
+    }
+}
+
+/// Finds `osd.traineddata`. It often comes with the system only, so the usual places count too.
+priv fn osd_model_path(tessdata_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let from_environment = std.sys.Env.var_non_empty("TESSDATA_PREFIX") ?? DEFAULT_TESSDATA_DIR
+    for dir in [tessdata_dir.clone(), from_environment, DEFAULT_TESSDATA_DIR] {
+        let path = traineddata_path(dir, "osd")
+        let is_there = try { std.sys.Fs.exists(path)? } catch { e => fail .File { path, cause: e } }
+        if is_there {
+            return path
+        }
+    }
+    fail .MissingModel { path: traineddata_path(tessdata_dir, "osd") }
+}
+
+/// `--list-langs`: prints the name of every model, including those in subdirectories.
+priv fn list_languages(tessdata_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let names: Vec<str> = []
+    collect_languages(tessdata_dir, "", 0, mut names)?
+    names.sort()
+    let out = "List of available languages in \"$tessdata_dir\" (${names.len()}):\n"
+    for name in names {
+        out.push("$name\n")
+    }
+    write_stdout(std.bytes.of_str(out))?
+}
+
+priv fn collect_languages(
+    dir: str,
+    prefix: str,
+    depth: u32,
+    mut names: Vec<str>,
+) needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail .File { path: dir.clone(), cause: e } }
+    for entry in entries {
+        if entry.name.ends_with(MODEL_EXTENSION) {
+            let stem = entry.name.len() - MODEL_EXTENSION.len()
+            names.push("$prefix${entry.name[..stem]}")
+        } else if entry.kind is .Dir && depth < MAX_LISTING_DEPTH {
+            collect_languages(std.path.join(dir, entry.name), "$prefix${entry.name}/", depth + 1, mut names)?
+        }
+    }
+}

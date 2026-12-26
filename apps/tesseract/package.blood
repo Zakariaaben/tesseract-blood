@@ -1,14 +1,17 @@
-/// Command line for pure-Blood Tesseract: single-line recognition, and a probe that dumps
-/// network activations for comparison.
+/// Command line for pure-Blood Tesseract, compatible with that of `tesseract`, and a probe that
+/// dumps network activations for comparison.
 Package {
     name: "tesseract-cli"
     src: "."
     entry: "tesseract_cli.main"
     caps: [.Fs, .Env, .Stdio]
     deps: [
+        Dep { name: "tess" }
         Dep { name: "tess.data" }
-        Dep { name: "tess.dict" }
         Dep { name: "tess.img" }
+        Dep { name: "tess.layout" }
         Dep { name: "tess.lstm" }
+        Dep { name: "tess.osd" }
+        Dep { name: "tess.render" }
     ]
 }
