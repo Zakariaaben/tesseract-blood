@@ -54,6 +54,13 @@ pub enum TextDirection {
     Vertical
 }
 
+/// One possible reading of a grapheme.
+pub struct Choice {
+    pub text: str
+    /// Percent, `0.0` to `100.0`.
+    pub confidence: f32
+}
+
 /// One recognized grapheme.
 pub struct Symbol {
     pub text: str
@@ -63,6 +70,8 @@ pub struct Symbol {
     pub is_superscript: bool = false
     pub is_subscript: bool = false
     pub is_dropcap: bool = false
+    /// Possible readings including the chosen one, for hOCR (`lstm_choice_mode` 2). Usually empty.
+    pub choices: Vec<Choice> = []
 }
 
 /// One recognized word.
@@ -88,6 +97,9 @@ pub struct Word {
     pub font_size: i32 = 0
     pub is_bold: bool = false
     pub is_italic: bool = false
+    /// Spaces that plain text puts between the word and the one before it on the line. Other than
+    /// 1 only to keep the gaps of the page (`preserve_interword_spaces`).
+    pub spaces_before: u32 = 1
 }
 
 /// One text line, with its words in reading order.

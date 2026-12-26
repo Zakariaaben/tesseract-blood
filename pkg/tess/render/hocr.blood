@@ -111,7 +111,9 @@ priv fn push_line_hocr(mut out: str, line: Line, paragraph_is_ltr: bool, options
     // The baseline of a vertical line has no slope to report.
     if line.direction != .Vertical && line.box.width() > 0 {
         out.push("; baseline ")
-        push_general(mut out, round_to_thousandths(line.baseline_slope.to_f64()))
+        let slope = round_to_thousandths(line.baseline_slope.to_f64())
+        // Never as a negative zero.
+        push_general(mut out, if slope == 0.0f64 { 0.0f64 } else { slope })
         out.push(" ${line.baseline_intercept}")
     }
     out.push("; x_size ")
@@ -164,9 +166,10 @@ priv fn push_word_hocr(
     if word.is_italic {
         out.push("<em>")
     }
+    let choice_ids = ChoiceIds { page: ids.page, word: ids.word }
     let has_boxes = options.hocr_char_boxes && !word.symbols.is_empty()
     if has_boxes {
-        push_symbols_hocr(mut out, word.symbols, flow)
+        push_symbols_hocr(mut out, word.symbols, flow, mut choice_ids)
     } else {
         push_prefix_mark(mut out, flow)
         push_escaped(mut out, word.text)
@@ -178,15 +181,47 @@ priv fn push_word_hocr(
     if word.is_bold {
         out.push("</strong>")
     }
-    if options.hocr_char_boxes {
+    if !has_boxes {
+        for symbol in word.symbols {
+            push_choices_hocr(mut out, symbol.choices, "       ", mut choice_ids)
+        }
+    }
+    if options.hocr_char_boxes || choice_ids.group > 1 {
         out.push("\n      ")
     }
     out.push("</span>")
     ids.word += 1
 }
 
+/// Running 1-based numbers of the readings listed within one word.
+@derive(Copy)
+priv struct ChoiceIds {
+    priv page: u32
+    priv word: u32
+    priv group: u32 = 1
+    priv choice: u32 = 1
+}
+
+/// The possible readings of a symbol, if there are any, as nested `ocrx_cinfo` elements.
+priv fn push_choices_hocr(mut out: str, choices: [Choice], indent: str, mut ids: ChoiceIds) {
+    if choices.is_empty() {
+        return
+    }
+    out.push("\n$indent<span class='ocrx_cinfo' id='lstm_choices_${ids.page}_${ids.word}_${ids.group}'>")
+    for choice in choices {
+        out.push("\n$indent <span class='ocrx_cinfo' id='choice_${ids.page}_${ids.word}_${ids.choice}' title='x_confs ")
+        push_general(mut out, choice.confidence.to_f64())
+        out.push("'>")
+        push_escaped(mut out, choice.text)
+        out.push("</span>")
+        ids.choice += 1
+    }
+    out.push("</span>")
+    ids.group += 1
+}
+
 /// One `ocrx_cinfo` box per symbol, with the word's directional marks inside the outer ones.
-priv fn push_symbols_hocr(mut out: str, symbols: [Symbol], flow: WordFlow) {
+priv fn push_symbols_hocr(mut out: str, symbols: [Symbol], flow: WordFlow, mut choice_ids: ChoiceIds) {
     for i in 0..symbols.len() {
         if symbols[i].text.is_empty() {
             continue
@@ -203,6 +238,7 @@ priv fn push_symbols_hocr(mut out: str, symbols: [Symbol], flow: WordFlow) {
             push_suffix_mark(mut out, flow)
         }
         out.push("</span>")
+        push_choices_hocr(mut out, symbols[i].choices, "        ", mut choice_ids)
     }
 }
 

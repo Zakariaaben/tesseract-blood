@@ -60,6 +60,27 @@ pub fn Psm.from_number(n: u32) -> Psm fails { Error } {
     psm
 }
 
+/// The mode that Tesseract's `--psm` calls `name`, such as `single_block`.
+pub fn Psm.from_name(name: str) -> Option<Psm> {
+    match name {
+        "osd_only" => .Some(.OsdOnly)
+        "auto_osd" => .Some(.AutoOsd)
+        "auto_only" => .Some(.AutoOnly)
+        "auto" => .Some(.Auto)
+        "single_column" => .Some(.SingleColumn)
+        "single_block_vert_text" => .Some(.SingleBlockVertText)
+        "single_block" => .Some(.SingleBlock)
+        "single_line" => .Some(.SingleLine)
+        "single_word" => .Some(.SingleWord)
+        "circle_word" => .Some(.CircleWord)
+        "single_char" => .Some(.SingleChar)
+        "sparse_text" => .Some(.SparseText)
+        "sparse_text_osd" => .Some(.SparseTextOsd)
+        "raw_line" => .Some(.RawLine)
+        _ => .None
+    }
+}
+
 /// Tesseract's number for the mode.
 pub fn Psm.to_u32(psm: Psm) -> u32 {
     match psm {

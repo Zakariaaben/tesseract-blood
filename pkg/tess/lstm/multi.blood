@@ -49,6 +49,19 @@ pub fn MultiRecognizer.recognize_line_decoded(
     line_box: CharBox,
     options: RecognizeOptions,
 ) -> DecodedLine fails { Error } {
+    let reading = multi.recognize_line_unordered(gray, line_box, options)?
+    let is_ltr = reading.is_ltr()
+    reading.into_line(is_ltr)
+}
+
+/// Recognizes a line like `recognize_line_decoded`, but leaves its words as they lie on the page,
+/// for callers that take the reading direction from the whole paragraph.
+pub fn MultiRecognizer.recognize_line_unordered(
+    mut multi: MultiRecognizer,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> LineReading fails { Error } {
     let order: Vec<u64> = [multi.preferred]
     for i in 0..multi.recognizers.len() {
         if i != multi.preferred {
@@ -67,7 +80,7 @@ pub fn MultiRecognizer.recognize_line_decoded(
             multi.preferred = i
         }
     }
-    read_line(move best)
+    LineReading { words: move best }
 }
 
 /// Merges two readings of a line, given from left to right (`SelectBestWords`). Each stretch

@@ -97,6 +97,42 @@ priv struct LineWord {
     priv is_acceptable: bool
 }
 
+/// A recognized line whose words still lie from left to right as on the page. Their reading order
+/// depends on the direction of the paragraph around them.
+pub struct LineReading {
+    priv words: Vec<LineWord>
+}
+
+/// True if nothing was recognized.
+pub fn LineReading.is_empty(reading: LineReading) -> bool {
+    reading.words.is_empty()
+}
+
+/// Adds the reading of a stretch further to the right, separated by a space.
+pub fn LineReading.append(mut reading: LineReading, move next: LineReading) {
+    let LineReading { words } = move next
+    if !reading.words.is_empty() && !words.is_empty() {
+        words[0].word.leading_space = true
+    }
+    reading.words.append_move(move words)
+}
+
+/// Direction of each word, from left to right.
+pub fn LineReading.directions(reading: LineReading) -> Vec<tess.dict.WordDirection> {
+    [entry.word.direction for entry in reading.words]
+}
+
+/// Whether the line would read left to right if it were a paragraph of its own.
+pub fn LineReading.is_ltr(reading: LineReading) -> bool {
+    tess.dict.is_paragraph_ltr(reading.directions(), [])
+}
+
+/// Puts the words into the reading order of a paragraph with the given direction.
+pub fn LineReading.into_line(move reading: LineReading, is_ltr: bool) -> DecodedLine {
+    let LineReading { words } = move reading
+    order_line(move words, is_ltr)
+}
+
 /// Confidence from 0 to 100 for a certainty (`LTRResultIterator::Confidence`).
 priv fn confidence_of(certainty: f32) -> f32 {
     std.num.clamp(100.0f32 + 5.0f32 * certainty, 0.0f32, 100.0f32)
@@ -261,14 +297,20 @@ priv fn shortest_letter_run(unicharset: tess.data.Unicharset, ids: [u32]) -> u64
     shortest
 }
 
-/// Puts words given from left to right into reading order and prints the line
+/// Puts words given from left to right into reading order, taking the line for a paragraph.
+priv fn read_line(move words: Vec<LineWord>) -> DecodedLine {
+    let reading = LineReading { words: move words }
+    let is_ltr = reading.is_ltr()
+    reading.into_line(is_ltr)
+}
+
+/// Puts words given from left to right into the reading order of a paragraph and prints the line
 /// (`ResultIterator::GetUTF8Text`).
 ///
 /// It gives the same text as `tess.dict.logical_text`, which cannot be used here because the
 /// words of one line may come from models with different unicharsets.
-priv fn read_line(move words: Vec<LineWord>) -> DecodedLine {
+priv fn order_line(move words: Vec<LineWord>, is_ltr: bool) -> DecodedLine {
     let directions = [entry.word.direction for entry in words]
-    let is_ltr = tess.dict.is_paragraph_ltr(directions, [])
     let total: f32 = 0.0
     for entry in words {
         total += entry.word.certainty

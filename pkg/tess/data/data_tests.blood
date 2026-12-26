@@ -207,3 +207,9 @@ test "loads real system eng.traineddata unicharset and recoder" {
         }
     }
 }
+
+test "config parameters keep the order of the file" {
+    let config = LangConfig.parse(b"tessedit_create_tsv 1\n# note\nuser_defined_dpi\t150\ntessedit_create_tsv 0\n")?
+    assert config.keys() == ["tessedit_create_tsv", "user_defined_dpi"]
+    assert config.get_view("tessedit_create_tsv") is .Some(value) && value == "0"
+}

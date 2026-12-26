@@ -5,8 +5,9 @@ priv const PAGE_SEPARATOR: str = "\x0c"
 
 /// Renders `pages` as UTF-8 plain text, matching `TessTextRenderer`.
 ///
-/// Words are joined by one space and every line ends in a newline. A paragraph is followed by an
-/// empty line unless nothing comes after it on its page, and pages are separated by a form feed.
+/// Words are joined by one space, unless `Word.spaces_before` says otherwise, and every line ends in
+/// a newline. A paragraph is followed by an empty line unless nothing comes after it on its page, and
+/// pages are separated by a form feed.
 pub fn render_text(pages: [Page]) -> str {
     let out = ""
     for i in 0..pages.len() {
@@ -55,7 +56,9 @@ priv fn push_line_text(mut out: str, line: Line, paragraph_is_ltr: bool) {
             continue
         }
         if !is_first {
-            out.push(" ")
+            for _ in 0..line.words[i].spaces_before {
+                out.push(" ")
+            }
         }
         push_marked_text(mut out, line.words[i].text, flow.words[i])
         is_first = false

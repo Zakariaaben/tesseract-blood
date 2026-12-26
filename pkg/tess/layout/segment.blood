@@ -60,16 +60,10 @@ pub fn Page.source_rect(page: Page, rect: tess.img.Rect) -> tess.img.Rect {
     let (width, height) = (page.width.to_i32(), page.height.to_i32())
     let box = edges_of(rect)
     if page.skew_angle_deg != 0.0f32 {
-        // The page was turned clockwise around its center; turn the corners back.
-        let angle = page.skew_angle_deg.to_f64() * 3.141592653589793 / 180.0
-        let (sin, cos) = (angle.sin(), angle.cos())
-        let (mid_x, mid_y) = ((page.width / 2).to_f64(), (page.height / 2).to_f64())
         let (left, top, right, bottom) = (std.f64.MAX, std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
         for x in [box.left, box.right] {
             for y in [box.top, box.bottom] {
-                let (across, down) = (x.to_f64() - mid_x, y.to_f64() - mid_y)
-                let from_x = mid_x + across * cos + down * sin
-                let from_y = mid_y + down * cos - across * sin
+                let (from_x, from_y) = skewed_back(page, x.to_f64(), y.to_f64())
                 left = std.num.min(left, from_x)
                 right = std.num.max(right, from_x)
                 top = std.num.min(top, from_y)
@@ -89,6 +83,30 @@ pub fn Page.source_rect(page: Page, rect: tess.img.Rect) -> tess.img.Rect {
         3 => Edges { left: height - box.bottom, top: box.left, right: height - box.top, bottom: box.right }
         _ => box
     })
+}
+
+/// Maps a point on `page.deskewed_gray`, such as one on a baseline, back to the input image. The
+/// result may lie outside the image.
+pub fn Page.source_point(page: Page, x: f64, y: f64) -> (f64, f64) {
+    let (across, down) = skewed_back(page, x, y)
+    match page.quarter_turns % 4 {
+        1 => (down, page.width.to_f64() - across)
+        2 => (page.width.to_f64() - across, page.height.to_f64() - down)
+        3 => (page.height.to_f64() - down, across)
+        _ => (across, down)
+    }
+}
+
+/// Undoes the leveling of a point: the page was turned clockwise around its center.
+priv fn skewed_back(page: Page, x: f64, y: f64) -> (f64, f64) {
+    if page.skew_angle_deg == 0.0f32 {
+        return (x, y)
+    }
+    let angle = page.skew_angle_deg.to_f64() * 3.141592653589793 / 180.0
+    let (sin, cos) = (angle.sin(), angle.cos())
+    let (mid_x, mid_y) = ((page.width / 2).to_f64(), (page.height / 2).to_f64())
+    let (across, down) = (x - mid_x, y - mid_y)
+    (mid_x + across * cos + down * sin, mid_y + down * cos - across * sin)
 }
 
 priv fn check_input(gray: tess.img.GrayImage, options: Options) -> () fails { Error } {

@@ -406,6 +406,28 @@ test "words are acceptable by certainty, length, and case" {
     assert !is_acceptable(u, context, [lower, lower, lower], -2.5)
 }
 
+test "a line follows the direction of its paragraph" {
+    let u = mixed_unicharset()?
+    // On its own, a number with a bracket seems to read left to right.
+    let alone = read_line(words_of(u, "(14 Aa")?)
+    assert alone.is_ltr && alone.text == "(14 Aa"
+    let reading = LineReading { words: words_of(u, "(14")? }
+    assert !reading.is_empty() && reading.is_ltr() && reading.directions() == [tess.dict.WordDirection.Neutral]
+    let line = reading.into_line(false)
+    assert !line.is_ltr && line.text == "14("
+}
+
+test "stretches of a line join with a space between them" {
+    let u = mixed_unicharset()?
+    let whole = LineReading { words: words_of(u, "Aa")? }
+    let next = words_of(u, "14")?
+    assert !next[0].word.leading_space
+    whole.append(LineReading { words: move next })
+    whole.append(LineReading { words: [] })
+    let line = whole.into_line(true)
+    assert line.text == "Aa 14" && line.words[1].leading_space
+}
+
 /// Builds words from text as seen on the page, from left to right.
 priv fn words_of(unicharset: tess.data.Unicharset, line: str) -> Vec<LineWord> fails { std.NotFound, tess.data.Error } {
     let symbols: Vec<BeamSymbol> = []

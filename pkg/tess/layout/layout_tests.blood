@@ -171,6 +171,40 @@ test "modes convert to and from Tesseract's numbers" {
 
 priv fn every_mode() -> Vec<Psm> { [Psm.from_u32(n) ?? .RawLine for n in 0..14u32] }
 
+test "modes go by the names that Tesseract's command line takes" {
+    let names = [
+        "osd_only", "auto_osd", "auto_only", "auto", "single_column", "single_block_vert_text", "single_block",
+        "single_line", "single_word", "circle_word", "single_char", "sparse_text", "sparse_text_osd", "raw_line",
+    ]
+    for number in 0..14u32 {
+        assert Psm.from_name(names[number.to_u64()]) == Psm.from_u32(number)
+    }
+    assert Psm.from_name("Auto").is_none() && Psm.from_name("").is_none()
+}
+
+test "points map back like the corners of boxes" {
+    for (turns, skew) in [(0u32, 0.0f32), (1u32, 0.0f32), (2u32, 0.0f32), (3u32, 0.0f32), (0u32, 2.5f32), (3u32, -2.5f32)] {
+        let gray = tess.img.GrayImage.filled(300, 200, 255)?
+        let page = page_of(move gray, blank(300, 200)?, [], Options.default(), 300, skew)
+        page.quarter_turns = turns
+        let box = tess.img.Rect { x: 100, y: 60, width: 50, height: 30 }
+        let source = page.source_rect(box)
+        let (left, top, right, bottom) = (std.f64.MAX, std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+        for x in [100.0f64, 150.0f64] {
+            for y in [60.0f64, 90.0f64] {
+                let (from_x, from_y) = page.source_point(x, y)
+                left = std.num.min(left, from_x)
+                top = std.num.min(top, from_y)
+                right = std.num.max(right, from_x)
+                bottom = std.num.max(bottom, from_y)
+            }
+        }
+        assert (left - source.x.to_f64()).abs() <= 1.0 && (top - source.y.to_f64()).abs() <= 1.0
+        assert (right - (source.x + source.width).to_f64()).abs() <= 1.0
+        assert (bottom - (source.y + source.height).to_f64()).abs() <= 1.0
+    }
+}
+
 test "bad input is refused" {
     let empty = tess.img.GrayImage { width: 0, height: 0, pixels: [] }
     let nothing = try segment(empty, Options.default())

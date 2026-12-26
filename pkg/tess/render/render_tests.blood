@@ -237,6 +237,41 @@ test "text separates words, lines, paragraphs, and pages" {
     assert render_text([first_page, second_page]) == "a b\nc\n\nd\n\x0ce\n\n"
 }
 
+test "text can keep the width of gaps" {
+    let words = [plain("a", .LeftToRight, 0, 10), plain("b", .LeftToRight, 60, 70), plain("c", .LeftToRight, 70, 80)]
+    words[0].spaces_before = 9
+    words[1].spaces_before = 5
+    words[2].spaces_before = 0
+    assert render_text([line_page(true, words.to_vec())]) == "a     bc\n"
+}
+
+test "hOCR lists possible readings of symbols" {
+    let word = plain("a", .LeftToRight, 0, 10)
+    word.symbols = [
+        Symbol {
+            text: "a"
+            box: word.box
+            confidence: 90.0f32
+            choices: [Choice { text: "a", confidence: 90.5f32 }, Choice { text: "<", confidence: 0.0f32 }]
+        },
+    ]
+    let page = line_page(true, [word.clone(), plain("b", .LeftToRight, 20, 30)])
+    let inside = render_hocr([page.clone()], Options.default())
+    assert inside.contains(
+        "'>a\n       <span class='ocrx_cinfo' id='lstm_choices_1_1_1'>\n        <span class='ocrx_cinfo' id='choice_1_1_1' title='x_confs 90.5'>a</span>\n        <span class='ocrx_cinfo' id='choice_1_1_2' title='x_confs 0'>&lt;</span></span>\n      </span>",
+    )
+    assert_well_formed(inside)
+    let boxed = render_hocr([page], Options { hocr_char_boxes: true, ..Options.default() })
+    assert boxed.contains("x_conf 90'>a</span>\n        <span class='ocrx_cinfo' id='lstm_choices_1_1_1'>")
+    assert_well_formed(boxed)
+}
+
+test "hOCR has no negative zero slopes" {
+    let page = line_page(true, [plain("a", .LeftToRight, 0, 10)])
+    page.blocks[0].paragraphs[0].lines[0].baseline_slope = -0.0001f32
+    assert render_hocr([page], Options.default()).contains("; baseline 0 ")
+}
+
 test "reading order of mixed directions matches CalculateTextlineOrder" {
     // Compared with C++ Tesseract over all 43,688 sequences of up to seven words; these are the
     // distinct cases.

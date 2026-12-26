@@ -52,3 +52,8 @@ pub fn LangConfig.len(config: LangConfig) -> u64 {
 pub fn LangConfig.get_view(config: LangConfig, key: str) -> Option<view str> {
     config.params.get_view(key)
 }
+
+/// Borrows the names of all parameters, in the order in which the file first sets them.
+pub fn LangConfig.keys(config: LangConfig) -> [str] {
+    config.params.keys_view()
+}
