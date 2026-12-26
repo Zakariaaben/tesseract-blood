@@ -1,6 +1,6 @@
 namespace tesseract_cli
 
-/// Errors surfaced by the Phase 1 `tesseract-cli` executable.
+/// Errors surfaced by the `tesseract-cli` executable.
 @derive(Eq, Show)
 pub enum Error {
     Usage { message: str }
@@ -14,7 +14,17 @@ pub enum Error {
 pub fn main() fails { Error } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        run_cli(args.view_of())?
+        try {
+            run_cli(args.view_of())?
+        } catch {
+            e => {
+                // Other errors have been explained where they arose.
+                if e is .Usage { message } {
+                    std.sys.Stdio.eprintln(message)
+                }
+                fail e
+            }
+        }
     }
 }
 
@@ -36,7 +46,7 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fa
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "Usage:\n  tesseract-cli <image_path> <outputbase|stdout> [-l LANG] [--tessdata-dir DIR] [--psm N] [--oem N]\n  tesseract-cli --probe <traineddata> <image_path> <out_prefix> [--dump-layers] [--no-invert] [--raw-gray <w> <h> <path>]",
+        "Usage:\n  tesseract-cli <image_path> <outputbase|stdout> [-l LANG[+LANG...]] [--tessdata-dir DIR] [--psm N] [--oem N] [-c KEY=VALUE]... [--user-words PATH] [--user-patterns PATH]\n  tesseract-cli --probe <traineddata> <image_path> <out_prefix> [--dump-layers] [--no-invert] [--raw-gray <w> <h> <path>]",
     )
 }
 
@@ -60,8 +70,7 @@ priv fn run_probe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Error
             i += 1
         } else if a == "--raw-gray" {
             if i + 3 >= args.len() {
-                std.sys.Stdio.eprintln("--raw-gray requires <w> <h> <raw_u8_path>")
-                fail .Usage { message: "--raw-gray missing arguments" }
+                fail .Usage { message: "--raw-gray requires <w> <h> <raw_u8_path>" }
             }
             use_raw_gray = true
             raw_w = parse_u32_arg(args[i + 1], "raw-gray width")?
@@ -121,71 +130,215 @@ priv fn run_probe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Error
     }
     write_network_io("${out_prefix}.output.bin", result.outputs)?
 
-    let meta = build_meta_txt(rec, result, dump_layers)
+    let beam_text = decode_outputs_cli(mut rec, gray, result)?
+    let meta = build_meta_txt(rec, result, beam_text, dump_layers)
     let meta_bytes = std.bytes.of_str(meta)
     write_file_bytes("${out_prefix}.meta.txt", meta_bytes)?
     write_stdout("${result.text}\n")?
 }
 
-priv fn run_standard(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
-    let lang = "eng"
-    let tessdata_dir = std.sys.Env.var_non_empty("TESSDATA_PREFIX") ?? "/usr/share/tessdata"
-    let positional: Vec<str> = []
+/// Arguments of the standard mode.
+priv struct CommandLine {
+    priv image_path: str
+    priv output_base: str
+    priv languages: Vec<str>
+    priv tessdata_dir: str
+    priv user_words: Option<str>
+    priv user_patterns: Option<str>
+    priv dict_options: tess.lstm.DictOptions
+    priv options: tess.lstm.RecognizeOptions
+}
 
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "-l" {
-            if i + 1 >= args.len() {
-                fail .Usage { message: "-l requires a language argument" }
-            }
-            lang = args[i + 1].clone()
-            i += 2
-        } else if a == "--tessdata-dir" {
-            if i + 1 >= args.len() {
-                fail .Usage { message: "--tessdata-dir requires a directory argument" }
-            }
-            tessdata_dir = args[i + 1].clone()
-            i += 2
-        } else if a == "--psm" || a == "--oem" {
-            if i + 1 >= args.len() {
-                fail .Usage { message: "$a requires a numeric argument" }
-            }
-            let _ = parse_u32_arg(args[i + 1], a)?
-            i += 2
-        } else if a == "-h" || a == "--help" {
+/// Recognizes the image as a single line of text. Page segmentation does not exist yet, so
+/// `--psm` and `--oem` are checked but change nothing.
+priv fn run_standard(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
             print_usage()
             return
-        } else {
-            positional.push(a.clone())
-            i += 1
+        }
+    }
+    let command = parse_command_line(args)?
+    let recognizers: Vec<tess.lstm.Recognizer> = []
+    for language in command.languages {
+        recognizers.push(load_language(command, language)?)
+    }
+    let gray = load_gray_image(command.image_path)?
+    let line = try {
+        let multi = tess.lstm.MultiRecognizer.new(move recognizers)?
+        multi.recognize_line_decoded(gray, whole_image(gray), command.options)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Line cannot be recognized: ${e}")
+            fail .Lstm(e)
         }
     }
 
+    let line_out = "${line.text}\n"
+    if command.output_base == "stdout" || command.output_base == "-" {
+        write_stdout(line_out)?
+    } else {
+        let out_bytes = std.bytes.of_str(line_out)
+        write_file_bytes("${command.output_base}.txt", out_bytes)?
+    }
+}
+
+priv fn parse_command_line(args: [str]) -> CommandLine needs { std.sys.Env, std.sys.Stdio } fails { Error } {
+    let command = CommandLine {
+        image_path: ""
+        output_base: ""
+        languages: ["eng"]
+        tessdata_dir: std.sys.Env.var_non_empty("TESSDATA_PREFIX") ?? "/usr/share/tessdata"
+        user_words: .None
+        user_patterns: .None
+        dict_options: tess.lstm.DictOptions.all()
+        options: tess.lstm.RecognizeOptions.default()
+    }
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        if !(name.starts_with("-") && name.len() > 1) {
+            positional.push(name.clone())
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() {
+            fail .Usage { message: "$name requires an argument" }
+        }
+        let value = args[i + 1]
+        if name == "-l" {
+            command.languages = parse_languages(value)?
+        } else if name == "--tessdata-dir" {
+            command.tessdata_dir = value.clone()
+        } else if name == "--psm" || name == "--oem" {
+            let _ = parse_u32_arg(value, name)?
+        } else if name == "--user-words" {
+            command.user_words = .Some(value.clone())
+        } else if name == "--user-patterns" {
+            command.user_patterns = .Some(value.clone())
+        } else if name == "-c" {
+            command.set_variable(value)?
+        } else {
+            print_usage()
+            fail .Usage { message: "unknown option $name" }
+        }
+        i += 2
+    }
     if positional.len() != 2 {
         print_usage()
         fail .Usage { message: "expected <image_path> <outputbase|stdout>" }
     }
-    let image_path = positional[0].clone()
-    let output_base = positional[1].clone()
-    let traineddata_path = std.path.join(tessdata_dir, "${lang}.traineddata")
+    command.image_path = positional[0].clone()
+    command.output_base = positional[1].clone()
+    command
+}
 
-    let rec = load_recognizer(traineddata_path)?
-    let gray = load_gray_image(image_path)?
-    let result = recognize_line_cli(mut rec, gray, tess.lstm.DEFAULT_INVERT_THRESHOLD, false)?
+/// Splits a list such as `eng+fra`, keeping the first mention of each language.
+priv fn parse_languages(raw: str) -> Vec<str> fails { Error } {
+    let languages: Vec<str> = []
+    for language in raw.split("+") {
+        if !language.is_empty() && !languages.contains(language) {
+            languages.push(language.clone())
+        }
+    }
+    if languages.is_empty() {
+        fail .Usage { message: "-l requires a language" }
+    }
+    languages
+}
 
-    let line_out = "${result.text}\n"
-    if output_base == "stdout" {
-        write_stdout(line_out)?
+/// Applies a `-c KEY=VALUE` setting. Only those that affect line recognition exist so far; any
+/// other is an error rather than silently ignored.
+///
+/// The reference applies `load_system_dawg` and its siblings to its older engine only, while here
+/// they choose the LSTM model's own word graphs.
+priv fn CommandLine.set_variable(mut command: CommandLine, setting: str) fails { Error } {
+    let at = setting.find("=") ?? setting.len()
+    if at == 0 || at == setting.len() {
+        fail .Usage { message: "-c expects KEY=VALUE, not $setting" }
+    }
+    let key: view str = setting[0..at]
+    let value: view str = setting[at + 1..]
+    if key == "tessedit_char_whitelist" {
+        command.options.whitelist = value.to_owned()
+    } else if key == "tessedit_char_blacklist" {
+        command.options.blacklist = value.to_owned()
+    } else if key == "load_system_dawg" {
+        command.dict_options.words = parse_bool_arg(value, key)?
+    } else if key == "load_punc_dawg" {
+        command.dict_options.punctuation = parse_bool_arg(value, key)?
+    } else if key == "load_number_dawg" {
+        command.dict_options.numbers = parse_bool_arg(value, key)?
+    } else if key == "user_words_file" {
+        command.user_words = .Some(value.to_owned())
+    } else if key == "user_patterns_file" {
+        command.user_patterns = .Some(value.to_owned())
     } else {
-        let out_bytes = std.bytes.of_str(line_out)
-        write_file_bytes("${output_base}.txt", out_bytes)?
+        fail .Usage { message: "unknown variable $key" }
     }
 }
 
-priv fn load_recognizer(path: str) -> tess.lstm.Recognizer needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+/// Loads a language with the word graphs, user words, and user patterns asked for.
+priv fn load_language(
+    command: CommandLine,
+    language: str,
+) -> tess.lstm.Recognizer needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let path = std.path.join(command.tessdata_dir, "${language}.traineddata")
+    let td = load_tessdata(path)?
+    let rec = try {
+        let is_whole_dict = command.dict_options == tess.lstm.DictOptions.all()
+        let loaded = tess.lstm.Recognizer.from_tessdata_with_dict(td, is_whole_dict)?
+        if !is_whole_dict {
+            loaded.reload_dict(td, command.dict_options)?
+        }
+        loaded
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Failed to load LSTM model ${path}: ${e}")
+            fail .Lstm(e)
+        }
+    }
+    if command.user_words is .Some(words_path) {
+        report_skipped(words_path, rec.add_user_words(read_text_file(words_path)?))
+    }
+    if command.user_patterns is .Some(patterns_path) {
+        report_skipped(patterns_path, rec.add_user_patterns(read_text_file(patterns_path)?))
+    }
+    rec
+}
+
+/// Warns about lines of a user list that the model has no characters for.
+priv fn report_skipped(path: str, summary: tess.dict.ListSummary) needs { std.sys.Stdio } {
+    if summary.rejected > 0 {
+        std.sys.Stdio.eprintln("Skipped ${summary.rejected} unusable lines of ${path}")
+    }
+}
+
+priv fn whole_image(gray: tess.img.GrayImage) -> tess.lstm.CharBox {
+    tess.lstm.CharBox { left: 0, top: 0, right: gray.width.to_i32(), bottom: gray.height.to_i32() }
+}
+
+/// Searches the outputs of a finished probe run for the best text.
+priv fn decode_outputs_cli(
+    mut rec: tess.lstm.Recognizer,
+    gray: tess.img.GrayImage,
+    result: tess.lstm.LineRecognition,
+) -> str needs { std.sys.Stdio } fails { Error } {
+    let options = tess.lstm.RecognizeOptions.default()
+    try {
+        rec.decode_outputs(result.outputs, result.scale_factor, whole_image(gray), options)?.text
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Beam search failed: ${e}")
+            fail .Lstm(e)
+        }
+    }
+}
+
+priv fn load_tessdata(path: str) -> tess.data.Tessdata needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let raw = read_file_bytes(path)?
-    let td = try {
+    try {
         tess.data.Tessdata.from_bytes(move raw)?
     } catch {
         e => {
@@ -193,6 +346,10 @@ priv fn load_recognizer(path: str) -> tess.lstm.Recognizer needs { std.sys.Fs, s
             fail .Data(e)
         }
     }
+}
+
+priv fn load_recognizer(path: str) -> tess.lstm.Recognizer needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let td = load_tessdata(path)?
     try {
         tess.lstm.Recognizer.from_tessdata(td)?
     } catch {
@@ -299,6 +456,7 @@ priv fn write_network_io(path: str, io: tess.lstm.NetworkIo) needs { std.sys.Fs,
 priv fn build_meta_txt(
     rec: tess.lstm.Recognizer,
     result: tess.lstm.LineRecognition,
+    beam_text: str,
     dump_layers: bool,
 ) -> str {
     let out = std.bytes.Bytes.new()
@@ -333,6 +491,7 @@ priv fn build_meta_txt(
         }
     }
     out.push_str("greedy_text=${result.text}\n")
+    out.push_str("beam_text=${beam_text}\n")
     out.to_str() ?? ""
 }
 
@@ -344,6 +503,15 @@ priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.eprintln("Failed to read ${path}: ${e}")
             fail .Io(e)
         }
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let raw = read_file_bytes(path)?
+    try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail .Usage { message: "$path is not UTF-8 text" }
     }
 }
 
@@ -377,4 +545,12 @@ priv fn parse_u32_arg(raw: str, label: str) -> u32 fails { Error } {
         fail .Usage { message: "${label} out of u32 range: ${raw}" }
     }
     v.to_u32()
+}
+
+priv fn parse_bool_arg(raw: str, label: str) -> bool fails { Error } {
+    match raw {
+        "1" | "true" | "T" => true
+        "0" | "false" | "F" => false
+        _ => fail .Usage { message: "$label expects 0 or 1, not $raw" }
+    }
 }

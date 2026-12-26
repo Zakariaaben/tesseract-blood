@@ -1,0 +1,87 @@
+namespace tess.lstm
+
+/// Something a `MinHeap` can rank.
+priv trait Ranked {
+    fn rank(item: Self) -> f32
+}
+
+/// Binary heap with the lowest rank on top, so the entry to drop first is always at hand.
+///
+/// Its steps follow the reference's `GenericHeap` exactly, because the order of `items` decides
+/// which of two equally good paths the beam search keeps.
+priv struct MinHeap<T> {
+    priv items: Vec<T>
+}
+
+priv fn heap_new<T: Ranked + std.Copy>() -> MinHeap<T> {
+    MinHeap { items: [] }
+}
+
+/// True if an entry ranked `rank` would enter a heap holding at most `limit` entries.
+@inline
+priv fn heap_accepts<T: Ranked + std.Copy>(heap: MinHeap<T>, limit: u64, rank: f32) -> bool {
+    heap.items.len() < limit || rank > Ranked.rank(heap.items[0])
+}
+
+/// Adds `item`, then drops the lowest entry if that makes more than `limit`.
+priv fn heap_push<T: Ranked + std.Copy>(mut heap: MinHeap<T>, limit: u64, item: T) {
+    heap.items.push(item.clone())
+    let hole = sift_up(mut heap.items, heap.items.len() - 1, Ranked.rank(item))
+    heap.items[hole] = item.clone()
+    if heap.items.len() > limit {
+        heap_drop_lowest(mut heap)
+    }
+}
+
+/// Removes the lowest entry, if any.
+priv fn heap_drop_lowest<T: Ranked + std.Copy>(mut heap: MinHeap<T>) {
+    if heap.items.is_empty() {
+        return
+    }
+    let last = heap.items.len() - 1
+    let item = heap.items[last].clone()
+    heap.items.truncate(last)
+    if last > 0 {
+        let hole = sift_down(mut heap.items, 0, Ranked.rank(item))
+        heap.items[hole] = move item
+    }
+}
+
+/// Puts `item` in place of the entry at `at` and restores the heap order.
+priv fn heap_replace<T: Ranked + std.Copy>(mut heap: MinHeap<T>, at: u64, item: T) {
+    let hole = sift_down(mut heap.items, at, Ranked.rank(item))
+    hole = sift_up(mut heap.items, hole, Ranked.rank(item))
+    heap.items[hole] = item.clone()
+}
+
+/// Moves the hole at `at` up to where an entry ranked `rank` belongs and returns its position.
+priv fn sift_up<T: Ranked + std.Copy>(mut items: Vec<T>, at: u64, rank: f32) -> u64 {
+    let hole = at
+    while hole > 0 {
+        let parent = (hole + 1) / 2 - 1
+        if !(rank < Ranked.rank(items[parent])) {
+            break
+        }
+        items[hole] = items[parent].clone()
+        hole = parent
+    }
+    hole
+}
+
+/// Moves the hole at `at` down to where an entry ranked `rank` belongs and returns its position.
+priv fn sift_down<T: Ranked + std.Copy>(mut items: Vec<T>, at: u64, rank: f32) -> u64 {
+    let count = items.len()
+    let hole = at
+    while hole * 2 + 1 < count {
+        let child = hole * 2 + 1
+        if child + 1 < count && Ranked.rank(items[child + 1]) < Ranked.rank(items[child]) {
+            child += 1
+        }
+        if !(Ranked.rank(items[child]) < rank) {
+            break
+        }
+        items[hole] = items[child].clone()
+        hole = child
+    }
+    hole
+}

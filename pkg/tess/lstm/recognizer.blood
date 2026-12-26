@@ -24,11 +24,65 @@ pub struct LineRecognition {
     pub inverted: bool
 }
 
+/// Choices for `Recognizer.recognize_line_decoded`.
+pub struct RecognizeOptions {
+    /// Confidence from 0 to 1 below which the line is also tried inverted. 0 turns that off.
+    pub invert_threshold: f32
+    /// Let the model's dictionary guide the search.
+    pub use_dict: bool
+    pub dict_ratio: f64
+    pub cert_offset: f64
+    pub worst_dict_cert: f64
+    /// If not empty, the only characters to read (`tessedit_char_whitelist`). Spaces are left out
+    /// too, unless listed.
+    pub whitelist: str
+    /// Characters never to read (`tessedit_char_blacklist`).
+    pub blacklist: str
+    /// Any value but 0 also collects other readings of each character.
+    pub lstm_choice_mode: i32
+    /// Number of further searches for other readings.
+    pub lstm_choice_iterations: u32
+}
+
+/// The reference's settings for LSTM recognition.
+pub fn RecognizeOptions.default() -> RecognizeOptions {
+    RecognizeOptions {
+        invert_threshold: DEFAULT_INVERT_THRESHOLD
+        use_dict: true
+        dict_ratio: K_DICT_RATIO
+        cert_offset: K_CERT_OFFSET
+        worst_dict_cert: K_WORST_DICT_CERT
+        whitelist: ""
+        blacklist: ""
+        lstm_choice_mode: 0
+        lstm_choice_iterations: 5
+    }
+}
+
+/// Which word graphs of a model to load.
+@derive(Copy, Eq, Show)
+pub struct DictOptions {
+    pub punctuation: bool
+    pub words: bool
+    pub numbers: bool
+}
+
+pub fn DictOptions.all() -> DictOptions {
+    DictOptions { punctuation: true, words: true, numbers: true }
+}
+
+pub fn DictOptions.none() -> DictOptions {
+    DictOptions { punctuation: false, words: false, numbers: false }
+}
+
 /// Top-level single-line LSTM recognizer matching `tesseract::LSTMRecognizer`.
 pub struct Recognizer {
     priv network: Network
     priv unicharset: tess.data.Unicharset
     priv recoder: tess.data.Recoder
+    /// Empty if the model has no word graphs or none were wanted.
+    priv dict: tess.dict.Dict
+    priv search: BeamSearch
     priv lut: LutTables
     priv network_str: str
     priv training_flags: i32
@@ -40,9 +94,18 @@ pub struct Recognizer {
     priv adam_beta: f32
 }
 
-/// Loads an `Recognizer` from a parsed `.traineddata` container, matching
-/// `LSTMRecognizer::Load` and `LSTMRecognizer::DeSerialize`.
+/// Loads a `Recognizer` with whatever word graphs the model contains.
 pub fn Recognizer.from_tessdata(td: tess.data.Tessdata) -> Recognizer fails { Error } {
+    Recognizer.from_tessdata_with_dict(td, true)?
+}
+
+/// Loads a `Recognizer` from a parsed `.traineddata` container, matching
+/// `LSTMRecognizer::Load` and `LSTMRecognizer::DeSerialize`. Its dictionary stays empty unless
+/// `load_dict`.
+pub fn Recognizer.from_tessdata_with_dict(
+    td: tess.data.Tessdata,
+    load_dict: bool,
+) -> Recognizer fails { Error } {
     let r = open_td_reader(td, .Lstm)?
     let network = Network.parse(mut r)?
 
@@ -98,10 +161,18 @@ pub fn Recognizer.from_tessdata(td: tess.data.Tessdata) -> Recognizer fails { Er
     let x_scale = network.x_scale_factor()
     network.cache_x_scale_factor(x_scale)
 
+    let dict = if load_dict {
+        load_dict_graphs(td, unicharset, DictOptions.all())?
+    } else {
+        tess.dict.Dict.new(unicharset)
+    }
+
     Recognizer {
         network
         unicharset
         recoder
+        dict
+        search: BeamSearch.new()
         lut: LutTables.new()
         network_str
         training_flags
@@ -130,6 +201,32 @@ pub fn Recognizer.unicharset(rec: Recognizer) -> view tess.data.Unicharset {
 @inline
 pub fn Recognizer.recoder(rec: Recognizer) -> view tess.data.Recoder {
     rec.recoder
+}
+
+/// Borrows the dictionary, which is empty if none is loaded.
+@inline
+pub fn Recognizer.dict(rec: Recognizer) -> view tess.dict.Dict {
+    rec.dict
+}
+
+/// Replaces the dictionary with the chosen word graphs of `td`, dropping user words and patterns.
+/// `td` must hold the model that `rec` was loaded from.
+pub fn Recognizer.reload_dict(
+    mut rec: Recognizer,
+    td: tess.data.Tessdata,
+    options: DictOptions,
+) fails { Error } {
+    rec.dict = load_dict_graphs(td, rec.unicharset, options)?
+}
+
+/// Adds the lines of `text` as user words.
+pub fn Recognizer.add_user_words(mut rec: Recognizer, text: str) -> tess.dict.ListSummary {
+    rec.dict.add_user_words(text, rec.unicharset)
+}
+
+/// Adds the lines of `text` as user patterns.
+pub fn Recognizer.add_user_patterns(mut rec: Recognizer, text: str) -> tess.dict.ListSummary {
+    rec.dict.add_user_patterns(text, rec.unicharset)
 }
 
 /// Returns the VGSL network specification string serialized in the model.
@@ -255,46 +352,12 @@ pub fn Recognizer.recognize_line(
     dump_layers: bool,
 ) -> LineRecognition fails { Error } {
     let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
-    let min_width = rec.network.x_scale_factor().to_f32()
-    let scale_factor = min_width / im_factor
-    let input_shape = rec.network.input_shape()
-    let use_int_input = rec.int_input()
-
-    let inputs = NetworkIo.new()
-    let outputs = NetworkIo.new()
-    let rand = TessRand.new()
-    rand.set_sample_seed(rec.sample_iteration)
-    prepare_pix_input(input_shape, prescaled, use_int_input, mut rand, mut inputs)?
-    rec.network.forward(inputs, rec.lut, mut rand, mut outputs)?
-
-    let inverted = false
-    if invert_threshold > 0.0f32 {
-        let (_, pos_mean, _) = outputs.output_stats(rec.null_char.to_u32())
-        if pos_mean < invert_threshold {
-            let inv_gray = prescaled.inverted()
-            let inv_inputs = NetworkIo.new()
-            let inv_outputs = NetworkIo.new()
-            let inv_rand = TessRand.new()
-            inv_rand.set_sample_seed(rec.sample_iteration)
-            prepare_pix_input(input_shape, inv_gray, use_int_input, mut inv_rand, mut inv_inputs)?
-            rec.network.forward(inv_inputs, rec.lut, mut inv_rand, mut inv_outputs)?
-            let (_, inv_mean, _) = inv_outputs.output_stats(rec.null_char.to_u32())
-            if inv_mean > pos_mean {
-                inputs = move inv_inputs
-                outputs = move inv_outputs
-                inverted = true
-            } else {
-                // Match re_invert = true: re-run forward on the uninverted input with a fresh seed.
-                let re_rand = TessRand.new()
-                re_rand.set_sample_seed(rec.sample_iteration)
-                rec.network.forward(inputs, rec.lut, mut re_rand, mut outputs)?
-            }
-        }
-    }
+    let scale_factor = rec.network.x_scale_factor().to_f32() / im_factor
+    let LineOutputs { inputs, outputs, inverted } =
+        run_network(mut rec, prescaled, invert_threshold, true)?
 
     let layers: Vec<(str, str, NetworkIo)> = if dump_layers {
-        let dump_rand = TessRand.new()
-        dump_rand.set_sample_seed(rec.sample_iteration)
+        let dump_rand = rec.seeded_rand()
         let dump_out = NetworkIo.new()
         rec.network.forward_dump_top_layers(inputs, rec.lut, mut dump_rand, mut dump_out)?
     } else {
@@ -314,6 +377,168 @@ pub fn Recognizer.recognize_line(
         scale_factor
         inverted
     }
+}
+
+/// Recognizes a single line of text: runs the network, searches its outputs for the best text
+/// with the help of the dictionary, and puts the words into reading order.
+///
+/// `gray` is the image of the line alone, and `line_box` tells where it lies on the page. All
+/// boxes in the result are page coordinates.
+pub fn Recognizer.recognize_line_decoded(
+    mut rec: Recognizer,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> DecodedLine fails { Error } {
+    read_line(recognize_words(mut rec, gray, line_box, options)?)
+}
+
+/// Searches network outputs, such as those in `LineRecognition`, for the best text. See
+/// `Recognizer.recognize_line_decoded`.
+pub fn Recognizer.decode_outputs(
+    mut rec: Recognizer,
+    outputs: NetworkIo,
+    scale_factor: f32,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> DecodedLine fails { Error } {
+    read_line(decode_words(mut rec, outputs, scale_factor, line_box, options)?)
+}
+
+/// Recognizes the words of a line, from left to right.
+priv fn recognize_words(
+    mut rec: Recognizer,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> Vec<LineWord> fails { Error } {
+    let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
+    let scale_factor = rec.network.x_scale_factor().to_f32() / im_factor
+    let line = run_network(mut rec, prescaled, options.invert_threshold, false)?
+    decode_words(mut rec, line.outputs, scale_factor, line_box, options)?
+}
+
+/// Searches network outputs for words, from left to right.
+priv fn decode_words(
+    mut rec: Recognizer,
+    outputs: NetworkIo,
+    scale_factor: f32,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> Vec<LineWord> fails { Error } {
+    let has_lists = !options.whitelist.is_empty() || !options.blacklist.is_empty()
+    let enabled = enabled_unichars(rec.unicharset, options.whitelist, options.blacklist)
+    let context = BeamContext {
+        recoder: rec.recoder
+        dict: rec.dict
+        use_dict: options.use_dict && !rec.dict.is_empty()
+        enabled: if has_lists { .Some(enabled.view_of()) } else { .None }
+        null_char: rec.null_char.to_u32()
+        is_simple_text: rec.simple_text_output()
+        dict_ratio: options.dict_ratio
+        cert_offset: options.cert_offset
+        worst_dict_cert: options.worst_dict_cert
+    }
+    rec.search.decode(outputs, context)?
+    let symbols = extract_path_as_unichar_ids(rec.search.extract_best_paths(context).best)
+    let choices: Vec<Vec<BeamChoice>> = if options.lstm_choice_mode != 0 {
+        rec.search.symbol_choices(outputs, context, symbols, options.lstm_choice_iterations)
+    } else {
+        []
+    }
+    line_words(rec.unicharset, context, symbols, choices, scale_factor, line_box)
+}
+
+/// Tells by unichar id which characters may be read (`UNICHARSET::set_black_and_whitelist`).
+priv fn enabled_unichars(
+    unicharset: tess.data.Unicharset,
+    whitelist: str,
+    blacklist: str,
+) -> Vec<bool> {
+    let enabled: Vec<bool> = Vec.filled(unicharset.len(), whitelist.is_empty())
+    for id in listed_unichars(unicharset, whitelist) {
+        enabled[id.to_u64()] = true
+    }
+    for id in listed_unichars(unicharset, blacklist) {
+        enabled[id.to_u64()] = false
+    }
+    enabled
+}
+
+/// Ids of the characters in `text`, passing over those the model does not know.
+priv fn listed_unichars(unicharset: tess.data.Unicharset, text: str) -> Vec<u32> {
+    if tess.dict.encode_text(unicharset, text) is .Some(ids) {
+        return ids
+    }
+    let ids: Vec<u32> = []
+    let start: u64 = 0
+    for end in 1..=text.len() {
+        if text.is_char_boundary(end) {
+            if unicharset.id_of(text[start..end]) is .Some(id) {
+                ids.push(id)
+            }
+            start = end
+        }
+    }
+    ids
+}
+
+/// What the network made of a line.
+priv struct LineOutputs {
+    priv inputs: NetworkIo
+    priv outputs: NetworkIo
+    priv inverted: bool
+}
+
+/// Runs the network on a prescaled line, and also on its inverse if the first result has a mean
+/// confidence below `invert_threshold`.
+///
+/// Edge noise makes a second pass over the same inputs differ slightly from the first. The
+/// reference makes one with `re_invert` if inverting did not help.
+priv fn run_network(
+    mut rec: Recognizer,
+    prescaled: tess.img.GrayImage,
+    invert_threshold: f32,
+    re_invert: bool,
+) -> LineOutputs fails { Error } {
+    let input_shape = rec.network.input_shape()
+    let use_int_input = rec.int_input()
+    let null_char = rec.null_char.to_u32()
+
+    let inputs = NetworkIo.new()
+    let outputs = NetworkIo.new()
+    let rand = rec.seeded_rand()
+    prepare_pix_input(input_shape, prescaled, use_int_input, mut rand, mut inputs)?
+    rec.network.forward(inputs, rec.lut, mut rand, mut outputs)?
+    if invert_threshold <= 0.0f32 {
+        return LineOutputs { inputs, outputs, inverted: false }
+    }
+    let (_, pos_mean, _) = outputs.output_stats(null_char)
+    if pos_mean >= invert_threshold {
+        return LineOutputs { inputs, outputs, inverted: false }
+    }
+
+    let inv_inputs = NetworkIo.new()
+    let inv_outputs = NetworkIo.new()
+    let inv_rand = rec.seeded_rand()
+    prepare_pix_input(input_shape, prescaled.inverted(), use_int_input, mut inv_rand, mut inv_inputs)?
+    rec.network.forward(inv_inputs, rec.lut, mut inv_rand, mut inv_outputs)?
+    let (_, inv_mean, _) = inv_outputs.output_stats(null_char)
+    if inv_mean > pos_mean {
+        return LineOutputs { inputs: inv_inputs, outputs: inv_outputs, inverted: true }
+    }
+    if re_invert {
+        let re_rand = rec.seeded_rand()
+        rec.network.forward(inputs, rec.lut, mut re_rand, mut outputs)?
+    }
+    LineOutputs { inputs, outputs, inverted: false }
+}
+
+/// Random source for one pass over the network, always starting from the model's own seed.
+priv fn Recognizer.seeded_rand(rec: Recognizer) -> TessRand {
+    let rand = TessRand.new()
+    rand.set_sample_seed(rec.sample_iteration)
+    rand
 }
 
 /// Extracts greedy argmax-CTC labels from a float softmax `NetworkIo`, collapsing
@@ -487,6 +712,49 @@ priv fn parse_recoder_reader(mut r: tess.data.Reader) -> tess.data.Recoder fails
     } catch {
         e => fail .Data(e)
     }
+}
+
+/// Loads the chosen word graphs that `td` contains.
+priv fn load_dict_graphs(
+    td: tess.data.Tessdata,
+    unicharset: tess.data.Unicharset,
+    options: DictOptions,
+) -> tess.dict.Dict fails { Error } {
+    try {
+        if options == DictOptions.all() {
+            tess.dict.Dict.load_lstm(td, unicharset)?
+        } else {
+            collect_dict_graphs(td, unicharset, options)?
+        }
+    } catch {
+        e => fail .Dict(e)
+    }
+}
+
+/// Adds the chosen graphs one by one, in the order of `Dict::LoadLSTM`.
+priv fn collect_dict_graphs(
+    td: tess.data.Tessdata,
+    unicharset: tess.data.Unicharset,
+    options: DictOptions,
+) -> tess.dict.Dict fails { tess.dict.Error } {
+    let dict = tess.dict.Dict.new(unicharset)
+    let graphs: [(bool, tess.data.ComponentKind, tess.dict.DawgKind, tess.dict.PermuterKind); 3] = [
+        (options.punctuation, .LstmPuncDawg, .Punctuation, .PuncPerm),
+        (options.words, .LstmSystemDawg, .Word, .SystemDawg),
+        (options.numbers, .LstmNumberDawg, .Number, .NumberPerm),
+    ]
+    for (is_wanted, component, kind, permuter) in graphs {
+        if !is_wanted || !td.has_component(component) {
+            continue
+        }
+        let reader = try {
+            td.reader(component)?
+        } catch {
+            e => fail .Data(e)
+        }
+        dict.add_dawg(.Squished(tess.dict.SquishedDawg.from_reader(reader, kind, permuter)?))
+    }
+    dict
 }
 
 priv fn build_pass_through_recoder(

@@ -1,0 +1,350 @@
+namespace tess.lstm
+
+/// Worst scaled certainty of an acceptable word outside the dictionary
+/// (`stopper_nondict_certainty_base`).
+priv const NON_DICT_CERTAINTY: f64 = -2.5
+
+/// Dictionary words up to this length get no allowance (`stopper_smallword_size`).
+priv const SMALL_WORD_LEN: u64 = 2
+
+/// Allowance for each further letter of a dictionary word (`stopper_certainty_per_char`).
+priv const CERTAINTY_PER_LETTER: f64 = -0.5
+
+/// Rectangle in image pixels, counted from the top left. `right` and `bottom` lie just outside.
+@derive(Copy, Eq, Show)
+pub struct CharBox {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+/// Smallest rectangle around both.
+pub fn CharBox.union(a: CharBox, b: CharBox) -> CharBox {
+    CharBox {
+        left: std.num.min(a.left, b.left)
+        top: std.num.min(a.top, b.top)
+        right: std.num.max(a.right, b.right)
+        bottom: std.num.max(a.bottom, b.bottom)
+    }
+}
+
+/// Another reading of a character. A lower rating is better.
+pub struct SymbolChoice {
+    pub unichar_id: u32
+    pub text: str
+    pub rating: f32
+}
+
+/// A recognized character.
+pub struct DecodedSymbol {
+    pub unichar_id: u32
+    pub text: str
+    pub box: CharBox
+    /// Lowest log probability of its timesteps.
+    pub certainty: f32
+    /// Sum of its negated log probabilities.
+    pub rating: f32
+    /// From 0 to 100.
+    pub confidence: f32
+    /// Readings of the character in the order found, starting with the likeliest. Empty unless
+    /// `RecognizeOptions.lstm_choice_mode` is set.
+    pub choices: Vec<SymbolChoice>
+}
+
+/// A recognized word. Its characters are in reading order, so in right-to-left text their boxes
+/// run leftwards.
+///
+/// Boxes come from network timesteps and span the full height of the line. The reference later
+/// fits them to the connected components that page layout found.
+pub struct DecodedWord {
+    /// The word alone, without direction marks.
+    pub text: str
+    pub unichar_ids: Vec<u32>
+    pub symbols: Vec<DecodedSymbol>
+    pub box: CharBox
+    /// Lowest certainty of its characters and the spaces around it, times `K_CERTAINTY_SCALE`.
+    pub certainty: f32
+    /// From 0 to 100.
+    pub confidence: f32
+    /// Dictionary that holds the word, or `TopChoice` if none does.
+    pub permuter: tess.dict.PermuterKind
+    /// A space was read left of the word.
+    pub leading_space: bool
+    pub direction: tess.dict.WordDirection
+}
+
+/// A recognized line, with its words in reading order.
+pub struct DecodedLine {
+    /// Text in reading order. Words are separated by single spaces, and runs against the
+    /// direction of the line are fenced with U+200E or U+200F marks.
+    pub text: str
+    pub words: Vec<DecodedWord>
+    pub is_ltr: bool
+    /// Confidence in the words on average, from 0 to 100.
+    pub mean_confidence: f32
+}
+
+/// A word as the search found it, before the direction of its line is known.
+priv struct LineWord {
+    /// Its characters run from left to right here.
+    priv word: DecodedWord
+    /// Reading order of the characters in right-to-left context.
+    priv rtl_order: Vec<u64>
+    /// Sum of the characters' ratings.
+    priv rating: f32
+    /// Certain enough not to try another language.
+    priv is_acceptable: bool
+}
+
+/// Confidence from 0 to 100 for a certainty (`LTRResultIterator::Confidence`).
+priv fn confidence_of(certainty: f32) -> f32 {
+    std.num.clamp(100.0f32 + 5.0f32 * certainty, 0.0f32, 100.0f32)
+}
+
+/// Turns the characters on a path into words placed within `line_box`. `scale` converts
+/// timesteps to pixels, and `choices` holds the readings of each symbol, if any were asked for.
+priv fn line_words(
+    unicharset: tess.data.Unicharset,
+    context: BeamContext,
+    symbols: [BeamSymbol],
+    choices: [Vec<BeamChoice>],
+    scale: f32,
+    line_box: CharBox,
+) -> Vec<LineWord> {
+    let words: Vec<LineWord> = []
+    for span in extract_words(symbols, context.dict) {
+        let unichar_ids = [symbol.unichar_id for symbol in symbols[span.first..span.end]]
+        let decoded: Vec<DecodedSymbol> = Vec.with_capacity(unichar_ids.len())
+        let text = ""
+        let certainty = span.space_certainty
+        let rating: f32 = 0.0
+        for i in span.first..span.end {
+            let symbol = symbols[i]
+            certainty = std.num.min(certainty, symbol.certainty)
+            rating += symbol.rating
+            let symbol_text = text_of(unicharset, symbol.unichar_id)
+            text.push(symbol_text)
+            decoded.push(DecodedSymbol {
+                unichar_id: symbol.unichar_id
+                text: symbol_text
+                box: symbol_box(symbol, scale, line_box)
+                certainty: symbol.certainty
+                rating: symbol.rating
+                confidence: confidence_of(symbol.certainty)
+                choices: if i < choices.len() { readings_of(unicharset, choices[i]) } else { [] }
+            })
+        }
+        certainty = certainty * K_CERTAINTY_SCALE
+        let box = decoded[0].box.union(decoded[decoded.len() - 1].box)
+        words.push(LineWord {
+            rtl_order: tess.dict.symbol_order(unicharset, unichar_ids, false)
+            rating
+            is_acceptable: is_acceptable(unicharset, context, unichar_ids, certainty)
+            word: DecodedWord {
+                text
+                direction: tess.dict.word_direction(unicharset, unichar_ids)
+                unichar_ids
+                symbols: decoded
+                box
+                certainty
+                confidence: confidence_of(certainty)
+                permuter: span.permuter
+                leading_space: span.leading_space
+            }
+        })
+    }
+    words
+}
+
+priv fn symbol_box(symbol: BeamSymbol, scale: f32, line_box: CharBox) -> CharBox {
+    CharBox {
+        left: line_box.left + std.f32.floor(symbol.left.to_f32() * scale).to_i32()
+        right: line_box.left + std.f32.ceil(symbol.right.to_f32() * scale).to_i32()
+        ..line_box
+    }
+}
+
+priv fn readings_of(unicharset: tess.data.Unicharset, choices: [BeamChoice]) -> Vec<SymbolChoice> {
+    [
+        SymbolChoice {
+            unichar_id: choice.unichar_id
+            text: text_of(unicharset, choice.unichar_id)
+            rating: choice.rating
+        }
+        for choice in choices
+    ]
+}
+
+priv fn text_of(unicharset: tess.data.Unicharset, unichar_id: u32) -> str {
+    unicharset.text_of(unichar_id) ?? ""
+}
+
+/// True if a word is certain enough to stop trying other languages (`Dict::AcceptableResult`).
+/// Longer dictionary words may be less certain.
+priv fn is_acceptable(
+    unicharset: tess.data.Unicharset,
+    context: BeamContext,
+    ids: [u32],
+    certainty: f32,
+) -> bool {
+    let threshold = NON_DICT_CERTAINTY
+    if context.use_dict && !(context.dict.valid_word(ids) is .NoPerm) && has_usual_case(unicharset, ids) {
+        let letters = shortest_letter_run(unicharset, ids)
+        if letters > SMALL_WORD_LEN {
+            threshold += (letters - SMALL_WORD_LEN).to_f64() * CERTAINTY_PER_LETTER
+        }
+    }
+    certainty.to_f64() > threshold
+}
+
+/// What came before the current character, for `has_usual_case`.
+@derive(Copy)
+priv enum CaseState {
+    Start
+    InitialCapital
+    AfterLower
+    AfterUpper
+    AfterDigit
+    SingleLower
+}
+
+/// True if capitals appear as in ordinary text: `word`, `Word`, or `WORD`, with punctuation
+/// starting afresh (`Dict::case_ok`). A lone lower-case letter does not pass.
+priv fn has_usual_case(unicharset: tess.data.Unicharset, ids: [u32]) -> bool {
+    let state = CaseState.Start
+    for id in ids {
+        let .Some(entry) = unicharset.entry(id) else {
+            return false
+        }
+        state = if entry.is_upper() {
+            match state {
+                .Start => .InitialCapital
+                .InitialCapital | .AfterUpper => .AfterUpper
+                .AfterLower | .AfterDigit | .SingleLower => return false
+            }
+        } else if entry.is_lower() {
+            match state {
+                .Start => .SingleLower
+                .InitialCapital | .AfterLower | .SingleLower => .AfterLower
+                .AfterUpper | .AfterDigit => return false
+            }
+        } else if entry.is_digit() {
+            match state {
+                .Start | .InitialCapital | .AfterUpper | .AfterDigit => .AfterDigit
+                .AfterLower | .SingleLower => return false
+            }
+        } else {
+            .Start
+        }
+    }
+    !(state is .SingleLower)
+}
+
+/// Length of the shortest run of letters, or 0 without letters
+/// (`Dict::LengthOfShortestAlphaRun`).
+priv fn shortest_letter_run(unicharset: tess.data.Unicharset, ids: [u32]) -> u64 {
+    let shortest: u64 = 0
+    let current: u64 = 0
+    for i in 0..=ids.len() {
+        let is_letter = false
+        if i < ids.len() && unicharset.entry(ids[i]) is .Some(entry) {
+            is_letter = entry.is_alpha()
+        }
+        if is_letter {
+            current += 1
+        } else if current > 0 {
+            shortest = if shortest == 0 { current } else { std.num.min(shortest, current) }
+            current = 0
+        }
+    }
+    shortest
+}
+
+/// Puts words given from left to right into reading order and prints the line
+/// (`ResultIterator::GetUTF8Text`).
+///
+/// It gives the same text as `tess.dict.logical_text`, which cannot be used here because the
+/// words of one line may come from models with different unicharsets.
+priv fn read_line(move words: Vec<LineWord>) -> DecodedLine {
+    let directions = [entry.word.direction for entry in words]
+    let is_ltr = tess.dict.is_paragraph_ltr(directions, [])
+    let total: f32 = 0.0
+    for entry in words {
+        total += entry.word.certainty
+    }
+    let mean_confidence: f32 = if words.is_empty() {
+        0.0
+    } else {
+        confidence_of(total / words.len().to_f32())
+    }
+
+    let order = tess.dict.line_order(directions, is_ltr)
+    let slots = into_slots(move words)
+    let text = ""
+    let read: Vec<DecodedWord> = Vec.with_capacity(slots.len())
+    let context_is_ltr = is_ltr
+    for i in 0..order.len() {
+        let index: u64 = match order[i] {
+            .Word { index } => index
+            .MinorRunStart => {
+                context_is_ltr = !is_ltr
+                continue
+            }
+            .MinorRunEnd => {
+                context_is_ltr = is_ltr
+                continue
+            }
+            .ComplexWord => continue
+        }
+        let .Some(entry) = std.mem.take(mut slots[index]) else {
+            continue
+        }
+        let word = if context_is_ltr { move entry.word } else { into_rtl(move entry) }
+        if !read.is_empty() {
+            text.push(" ")
+        }
+        if i > 0 && order[i - 1] is .MinorRunStart {
+            text.push(direction_mark(context_is_ltr))
+        }
+        text.push(word.text)
+        text.push(closing_mark(order[i + 1..], context_is_ltr, is_ltr))
+        read.push(move word)
+    }
+    DecodedLine { text, words: read, is_ltr, mean_confidence }
+}
+
+/// The word with its characters in the reading order of right-to-left context.
+priv fn into_rtl(move entry: LineWord) -> DecodedWord {
+    let LineWord { word, rtl_order, .. } = move entry
+    let symbols = [word.symbols[i].clone() for i in rtl_order]
+    let text = ""
+    for symbol in symbols {
+        text.push(symbol.text)
+    }
+    DecodedWord {
+        text
+        unichar_ids: [symbol.unichar_id for symbol in symbols]
+        symbols
+        ..word
+    }
+}
+
+/// Mark to print after a word, given what follows it in the line's order: one that closes a run
+/// against the line's direction or a word mixing both directions.
+priv fn closing_mark(rest: [tess.dict.OrderItem], context_is_ltr: bool, is_ltr: bool) -> str {
+    let mark = ""
+    for item in rest {
+        match item {
+            .Word { .. } => break
+            .MinorRunStart => mark = ""
+            .MinorRunEnd => mark = direction_mark(is_ltr)
+            .ComplexWord => mark = direction_mark(context_is_ltr)
+        }
+    }
+    mark
+}
+
+priv fn direction_mark(is_ltr: bool) -> str {
+    if is_ltr { "\u{200E}" } else { "\u{200F}" }
+}

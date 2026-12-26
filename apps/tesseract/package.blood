@@ -1,4 +1,5 @@
-/// Phase 1 CLI and activation comparison probe for pure-Blood Tesseract.
+/// Command line for pure-Blood Tesseract: single-line recognition, and a probe that dumps
+/// network activations for comparison.
 Package {
     name: "tesseract-cli"
     src: "."
@@ -6,6 +7,7 @@ Package {
     caps: [.Fs, .Env, .Stdio]
     deps: [
         Dep { name: "tess.data" }
+        Dep { name: "tess.dict" }
         Dep { name: "tess.img" }
         Dep { name: "tess.lstm" }
     ]

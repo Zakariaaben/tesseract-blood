@@ -4,6 +4,7 @@ namespace tess.lstm
 @derive(Eq, Show)
 pub enum Error {
     Data(tess.data.Error)
+    Dict(tess.dict.Error)
     Img(tess.img.Error)
     InvalidNetwork { reason: str }
     UnsupportedLayer { kind: str }
@@ -11,6 +12,8 @@ pub enum Error {
     InvalidWeightMatrix { reason: str }
     NullCharOutOfRange { null_char: i32, num_outputs: i32 }
     RecoderOutOfRange { code_range: i32, num_outputs: i32 }
+    /// A `MultiRecognizer` needs at least one language.
+    NoLanguages
     EmptyImage
     ImageTooSmall { width: u32, height: u32, min_width: u32 }
     DimensionMismatch { expected: u64, actual: u64 }

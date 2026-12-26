@@ -1,0 +1,732 @@
+namespace tess.lstm
+
+/// Unichar ids of `letters_unicharset`, in order.
+priv const A: u32 = 1
+priv const B: u32 = 2
+priv const C: u32 = 3
+priv const O: u32 = 4
+
+/// The null that `Recoder.pass_through` adds after the letters.
+priv const NULL: u32 = 6
+
+/// Space, four letters, and a digit.
+priv fn letters_unicharset() -> tess.data.Unicharset fails { tess.data.Error } {
+    tess.data.Unicharset.parse(
+        "6\nNULL 0 Common 0\na 3 Latin 1 0 1 a\nb 3 Latin 2 0 2 b\nc 3 Latin 3 0 3 c\no 3 Latin 4 0 4 o\n1 8 Common 5 2 5 1\n",
+    )?
+}
+
+/// Space, Arabic letters and digits, Latin letters, and punctuation.
+priv fn mixed_unicharset() -> tess.data.Unicharset fails { tess.data.Error } {
+    tess.data.Unicharset.parse(
+        "13\nNULL 0 Common 0 9 0\nك 1 Arabic 1 13 1\nت 1 Arabic 2 13 2\nا 1 Arabic 3 13 3\nب 1 Arabic 4 13 4\n١ 8 Arabic 5 5 5\n٠ 8 Arabic 6 5 6\n1 8 Common 7 2 7\n4 8 Common 8 2 8\n: 10 Common 9 6 9\nA 5 Latin 11 0 10\na 3 Latin 10 0 11\n( 10 Common 12 10 12\n",
+    )?
+}
+
+priv fn id_in(unicharset: tess.data.Unicharset, text: str) -> u32 fails { std.NotFound } {
+    let .Some(id) = unicharset.id_of(text) else {
+        fail std.NotFound {}
+    }
+    id
+}
+
+/// Network outputs with one row per timestep, given as pairs of code and probability.
+priv fn outputs_of(depth: u64, rows: [Vec<(u32, f32)>]) -> NetworkIo {
+    let io = NetworkIo.new()
+    io.resize_2d(false, rows.len(), depth)
+    io.zero()
+    for t in 0..rows.len() {
+        let row = io.f_row_mut(t)
+        for (code, probability) in rows[t] {
+            row[code.to_u64()] = probability
+        }
+    }
+    io
+}
+
+/// Context without offset and with equal terms for text in and out of the dictionary, so that
+/// certainties are plain log probabilities.
+priv fn plain_context(recoder: tess.data.Recoder, dict: tess.dict.Dict) -> BeamContext {
+    BeamContext {
+        recoder
+        dict
+        use_dict: !dict.is_empty()
+        enabled: .None
+        null_char: NULL
+        is_simple_text: false
+        dict_ratio: 1.0
+        cert_offset: 0.0
+        worst_dict_cert: K_WORST_DICT_CERT
+    }
+}
+
+/// Context with the terms the reference uses.
+priv fn default_context(recoder: tess.data.Recoder, dict: tess.dict.Dict) -> BeamContext {
+    BeamContext {
+        dict_ratio: K_DICT_RATIO
+        cert_offset: K_CERT_OFFSET
+        ..plain_context(recoder, dict)
+    }
+}
+
+priv fn best_symbols(outputs: NetworkIo, context: BeamContext) -> Vec<BeamSymbol> fails { Error } {
+    let search = BeamSearch.new()
+    search.decode(outputs, context)?
+    extract_path_as_unichar_ids(search.extract_best_paths(context).best)
+}
+
+priv fn spelling(unicharset: tess.data.Unicharset, symbols: [BeamSymbol]) -> str {
+    let text = ""
+    for symbol in symbols {
+        text.push(text_of(unicharset, symbol.unichar_id))
+    }
+    text
+}
+
+priv fn lowest_certainty(symbols: [BeamSymbol]) -> f32 {
+    let lowest: f32 = 0.0
+    for symbol in symbols {
+        lowest = std.num.min(lowest, symbol.certainty)
+    }
+    lowest
+}
+
+priv fn assert_near(actual: f32, expected: f32, tolerance: f32) {
+    assert std.f32.abs(actual - expected) <= tolerance
+}
+
+test "heap keeps the greatest entries with the lowest on top" {
+    let heap: MinHeap<RankedCode> = heap_new()
+    let ranks: [f32; 9] = [0.3, 0.9, 0.1, 0.5, 0.7, 0.2, 0.8, 0.4, 0.6]
+    for i in 0..ranks.len() {
+        if heap_accepts(heap, 4, ranks[i]) {
+            heap_push(mut heap, 4, RankedCode { code: i.to_u32(), probability: ranks[i] })
+        }
+    }
+    assert heap.items.len() == 4 && !heap_accepts(heap, 4, 0.6) && heap_accepts(heap, 4, 0.65)
+    // Raising the lowest entry moves it down.
+    heap_replace(mut heap, 0, RankedCode { code: 99, probability: 1.0 })
+    let drained: Vec<u32> = []
+    while !heap.items.is_empty() {
+        drained.push(heap.items[0].code)
+        heap_drop_lowest(mut heap)
+    }
+    assert drained == [4, 6, 1, 99]
+    heap_drop_lowest(mut heap)
+    assert heap.items.is_empty()
+}
+
+test "outputs are ranked with null always among the top two" {
+    let top = new_top_codes()
+    let outputs: [f32; 9] = [0.05, 0.3, 0.02, 0.25, 0.1, 0.08, 0.001, 0.15, 0.04]
+    compute_top_n(mut top, outputs, 6, [])
+    assert top.best == .Some(1) && top.second == .Some(3)
+    assert top.states == [.AlsoRan, .Top2, .AlsoRan, .Top2, .TopN, .TopN, .Top2, .TopN, .AlsoRan]
+    assert are_top_two(top, 3, 1) && !are_top_two(top, 1, 7)
+    // Barred codes leave their place to the next ones.
+    compute_top_n(mut top, outputs, 6, [1, 7])
+    assert top.best == .Some(3) && top.second == .Some(4)
+    assert top.states == [.TopN, .AlsoRan, .AlsoRan, .Top2, .Top2, .TopN, .Top2, .AlsoRan, .TopN]
+}
+
+test "probabilities add up where one character gives way to another" {
+    // The example that the reference explains `NodeContinuation` with: each weak timestep lies
+    // between strong ones, so the text is only as doubtful as its weakest strong timestep.
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    let a: [f32; 9] = [0.01, 0.55, 0.98, 0.42, 0.01, 0.01, 0.40, 0.95, 0.01]
+    let b: [f32; 9] = [0.00, 0.01, 0.01, 0.01, 0.01, 0.97, 0.59, 0.04, 0.01]
+    let null: [f32; 9] = [0.99, 0.44, 0.01, 0.57, 0.98, 0.02, 0.01, 0.01, 0.98]
+    let rows: Vec<Vec<(u32, f32)>> = [[(A, a[t]), (B, b[t]), (NULL, null[t])] for t in 0u64..9]
+    let symbols = best_symbols(outputs_of(7, rows), plain_context(recoder, dict))?
+    assert spelling(u, symbols) == "aba"
+    assert_near(lowest_certainty(symbols), std.f32.ln(0.95), 1e-5)
+    // Characters meet halfway between their timesteps.
+    assert [symbol.left for symbol in symbols] == [0, 4, 6]
+    assert [symbol.right for symbol in symbols] == [4, 6, 9]
+}
+
+test "a sum of probabilities needs a timestep standing alone" {
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    let context = plain_context(recoder, dict)
+
+    // Only one weak timestep: a + null would be certain, but nothing confirms the letter.
+    let lone = best_symbols(outputs_of(7, [[(A, 0.6), (NULL, 0.4)], [(NULL, 1.0)]]), context)?
+    assert spelling(u, lone) == "a"
+    assert_near(lone[0].certainty, std.f32.ln(0.6), 1e-6)
+
+    // Between two strong timesteps, a + null could mean `a` or `aa`, so they stay apart.
+    let strong: Vec<(u32, f32)> = [(A, 0.98), (NULL, 0.02)]
+    let joined = best_symbols(outputs_of(7, [strong.clone(), [(A, 0.7), (NULL, 0.3)], strong.clone()]), context)?
+    assert spelling(u, joined) == "a"
+    assert_near(joined[0].certainty, std.f32.ln(0.7), 1e-6)
+    let split = best_symbols(outputs_of(7, [strong.clone(), [(A, 0.3), (NULL, 0.7)], strong.clone()]), context)?
+    assert spelling(u, split) == "aa"
+    assert_near(lowest_certainty(split), std.f32.ln(0.7), 1e-6)
+
+    // After a strong timestep, a weak one may be summed, but then no `a` may follow directly.
+    let fading = best_symbols(outputs_of(7, [strong.clone(), [(A, 0.5), (NULL, 0.5)], [(NULL, 1.0)]]), context)?
+    assert spelling(u, fading) == "a"
+    assert_near(fading[0].certainty, std.f32.ln(0.98), 1e-6)
+
+    // Without CTC, every timestep is a character.
+    let simple = BeamContext { is_simple_text: true, ..plain_context(recoder, dict) }
+    assert spelling(u, best_symbols(outputs_of(7, [strong.clone(), strong.clone()]), simple)?) == "aa"
+}
+
+/// A recoder in which `b` and `c` take two codes with the same start.
+priv fn two_step_recoder() -> tess.data.Recoder fails { tess.data.Error } {
+    let bytes = std.bytes.Bytes.new()
+    let codes: [Vec<u32>; 5] = [[0], [1], [2, 3], [2, 4], [5]]
+    bytes.push_u32_le(codes.len().to_u32())
+    for code in codes {
+        bytes.push_byte(1u8)
+        bytes.push_u32_le(code.len().to_u32())
+        for part in code {
+            bytes.push_u32_le(part)
+        }
+    }
+    let r = tess.data.Reader.new(bytes)
+    tess.data.Recoder.parse(mut r)?
+}
+
+test "characters of several codes come out whole" {
+    let u = letters_unicharset()?
+    let recoder = two_step_recoder()?
+    let dict = tess.dict.Dict.new(u)
+    let context = plain_context(recoder, dict)
+    // Nulls and repeats may fall between the two codes of a character.
+    let outputs = outputs_of(
+        7,
+        [
+            [(1, 0.9), (NULL, 0.1)],
+            [(2, 0.9), (NULL, 0.1)],
+            [(2, 0.8), (NULL, 0.2)],
+            [(NULL, 0.9), (5, 0.1)],
+            [(4, 0.9), (3, 0.1)],
+            [(2, 0.9), (NULL, 0.1)],
+            [(3, 0.9), (4, 0.1)],
+        ],
+    )
+    let symbols = best_symbols(outputs, context)?
+    assert spelling(u, symbols) == "acb"
+    assert [symbol.at for symbol in symbols] == [0, 4, 6]
+
+    // The likeliest second code cannot follow the first, so the next best is taken.
+    let blocked = outputs_of(7, [[(2, 0.99)], [(1, 0.6), (3, 0.4)]])
+    assert spelling(u, best_symbols(blocked, context)?) == "b"
+    // A character that never ends is not reported.
+    assert best_symbols(outputs_of(7, [[(2, 1.0)]]), default_context(recoder, dict))?.is_empty()
+}
+
+test "white- and blacklists leave the next best reading" {
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    let outputs = outputs_of(7, [[(A, 0.7), (B, 0.3)], [(NULL, 1.0)], [(C, 0.8), (O, 0.2)]])
+    for (whitelist, blacklist, expected) in [
+        ("", "", "ac"),
+        ("bo", "", "bo"),
+        ("", "a", "bc"),
+        // The blacklist wins, and unknown characters are passed over.
+        ("abc", "xa", "bc"),
+        ("zzb", "", "b"),
+    ] {
+        let enabled = enabled_unichars(u, whitelist, blacklist)
+        let context = BeamContext {
+            enabled: .Some(enabled.view_of())
+            ..plain_context(recoder, dict)
+        }
+        assert spelling(u, best_symbols(outputs, context)?) == expected
+    }
+}
+
+test "the dictionary overrules a slightly likelier misreading" {
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    assert dict.add_user_words("cab\n", u).accepted == 1
+    let context = default_context(recoder, dict)
+    let rows: Vec<Vec<(u32, f32)>> = [[(C, 0.99)], [(O, 0.55), (A, 0.44)], [(B, 0.99)]]
+    let guided = best_symbols(outputs_of(7, rows), context)?
+    assert spelling(u, guided) == "cab"
+    assert guided[2].permuter is .UserDawg && guided[0].start_of_word
+    // Dictionary text keeps its certainty, less the offset.
+    assert_near(guided[1].certainty, std.f32.ln(0.44) + K_CERT_OFFSET.to_f32(), 1e-5)
+
+    let unguided = best_symbols(outputs_of(7, rows), BeamContext { use_dict: false, ..default_context(recoder, dict) })?
+    assert spelling(u, unguided) == "cob" && unguided[2].permuter is .TopChoice
+    let scaled = (std.f32.ln(0.55) + K_CERT_OFFSET.to_f32()) * K_DICT_RATIO.to_f32()
+    assert_near(unguided[1].certainty, scaled, 1e-5)
+
+    // No dictionary word may rest on a character this unlikely.
+    let faint = outputs_of(7, [[(C, 0.99)], [(O, 0.9), (A, 0.02)], [(B, 0.99)]])
+    assert spelling(u, best_symbols(faint, context)?) == "cob"
+    // A path that stops inside a word does not count as one.
+    let cut = best_symbols(outputs_of(7, [[(C, 0.99)], [(A, 0.99)]]), context)?
+    assert spelling(u, cut) == "ca" && cut[1].permuter is .TopChoice
+}
+
+test "spaces divide a line and count toward the words beside them" {
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    assert dict.add_user_words("cab\n", u).accepted == 1
+    let outputs = outputs_of(
+        7,
+        [[(C, 1.0)], [(A, 1.0)], [(B, 1.0)], [(0, 0.8)], [(O, 1.0)], [(0, 0.9)], [(C, 1.0)], [(A, 1.0)], [(B, 1.0)]],
+    )
+    let context = default_context(recoder, dict)
+    let symbols = best_symbols(outputs, context)?
+    assert spelling(u, symbols) == "cab o cab"
+    let words = extract_words(symbols, dict)
+    assert [(word.first, word.end) for word in words] == [(0, 3), (4, 5), (6, 9)]
+    assert [word.leading_space for word in words] == [false, true, true]
+    assert words[0].permuter is .UserDawg && words[1].permuter is .TopChoice && words[2].permuter is .UserDawg
+    // Both spaces touch a dictionary word, so neither is scored as text outside the dictionary.
+    let first_space = std.f32.ln(0.8) + K_CERT_OFFSET.to_f32()
+    let second_space = std.f32.ln(0.9) + K_CERT_OFFSET.to_f32()
+    assert_near(words[0].space_certainty, first_space, 1e-6)
+    assert_near(words[1].space_certainty, first_space, 1e-6)
+    assert_near(words[2].space_certainty, second_space, 1e-6)
+
+    let placed = line_words(
+        u,
+        context,
+        symbols,
+        [],
+        2.5,
+        CharBox { left: 100, top: 20, right: 125, bottom: 50 },
+    )
+    assert placed[1].word.box == CharBox { left: 110, top: 20, right: 113, bottom: 50 }
+    assert_near(placed[1].word.certainty, first_space * 7.0f32, 1e-5)
+    assert_near(placed[1].word.confidence, 100.0f32 + 35.0f32 * first_space, 1e-4)
+}
+
+test "characters of scripts without spaces are words of their own" {
+    let u = tess.data.Unicharset.parse("4\nNULL 0 Common 0\na 3 Latin 1 0 1 a\n中 1 Han 2 0 2 中\n文 1 Han 3 0 3 文\n")?
+    let dict = tess.dict.Dict.new(u)
+    let symbols: Vec<BeamSymbol> = [
+        BeamSymbol {
+            unichar_id: id
+            at: 0
+            left: 0
+            right: 1
+            certainty: 0.0
+            rating: 0.0
+            permuter: .TopChoice
+            start_of_word: false
+        }
+        for id in [1u32, 1, 2, 3, 1]
+    ]
+    assert [(word.first, word.end) for word in extract_words(symbols, dict)] == [(0, 2), (2, 3), (3, 4), (4, 5)]
+    // Inside a dictionary word they stay together.
+    for i in 2u64..4 {
+        symbols[i].permuter = .SystemDawg
+    }
+    symbols[2].start_of_word = true
+    assert [(word.first, word.end) for word in extract_words(symbols, dict)] == [(0, 2), (2, 4), (4, 5)]
+    assert extract_words([], dict).is_empty()
+}
+
+test "further searches find other readings of a character" {
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    let context = plain_context(recoder, dict)
+    let outputs = outputs_of(7, [[(A, 0.7), (B, 0.2), (C, 0.1)], [(NULL, 1.0)], [(O, 0.9), (C, 0.1)], [(NULL, 1.0)]])
+    let search = BeamSearch.new()
+    search.decode(outputs, context)?
+    let symbols = extract_path_as_unichar_ids(search.extract_best_paths(context).best)
+    assert spelling(u, symbols) == "ao"
+    let choices = search.symbol_choices(outputs, context, symbols, 2)
+    assert [choice.unichar_id for choice in choices[0]] == [A, B, C]
+    assert choices[1][0].unichar_id == O && choices[1][1].unichar_id == C
+    assert_near(choices[0][1].rating, -std.f32.ln(0.2), 1e-5)
+    // The main result is left alone.
+    assert spelling(u, extract_path_as_unichar_ids(search.extract_best_paths(context).best)) == "ao"
+    assert search.symbol_choices(outputs, context, [], 2).is_empty()
+}
+
+test "outputs that do not suit the model are refused" {
+    let u = letters_unicharset()?
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    let context = plain_context(recoder, dict)
+    let search = BeamSearch.new()
+    let narrow = try search.decode(outputs_of(6, [[(A, 1.0)]]), context)
+    assert narrow is .Err(.RecoderOutOfRange { code_range: 7, num_outputs: 6 })
+    let no_null = try search.decode(outputs_of(7, [[(A, 1.0)]]), BeamContext { null_char: 7, ..plain_context(recoder, dict) })
+    assert no_null is .Err(.NullCharOutOfRange { null_char: 7, num_outputs: 7 })
+    let quantized = NetworkIo.new()
+    quantized.resize_2d(true, 2, 7)
+    assert (try search.decode(quantized, context)) is .Err(.InvalidShape { .. })
+
+    // Nothing to read is fine, though.
+    assert best_symbols(outputs_of(7, []), context)?.is_empty()
+    assert best_symbols(outputs_of(7, [[(NULL, 1.0)], [(NULL, 1.0)]]), context)?.is_empty()
+    let empty = read_line([])
+    assert empty.text == "" && empty.words.is_empty() && empty.is_ltr && empty.mean_confidence == 0.0
+}
+
+test "words are acceptable by certainty, length, and case" {
+    let u = mixed_unicharset()?
+    let upper = id_in(u, "A")?
+    let lower = id_in(u, "a")?
+    let digit = id_in(u, "1")?
+    for (word, is_usual) in [
+        ([lower, lower], true),
+        ([upper, lower], true),
+        ([upper, upper], true),
+        ([lower, upper], false),
+        ([lower, digit], false),
+        ([digit, lower], false),
+        ([upper, digit], true),
+        ([digit, digit], true),
+    ] {
+        assert has_usual_case(u, word) == is_usual
+    }
+    let bracket = id_in(u, "(")?
+    assert !has_usual_case(u, [lower]) && has_usual_case(u, [upper]) && has_usual_case(u, [])
+    assert has_usual_case(u, [lower, lower, bracket, upper]) && !has_usual_case(u, [999])
+    assert shortest_letter_run(u, [lower, lower, lower, bracket, lower, lower, digit]) == 2
+    assert shortest_letter_run(u, [digit]) == 0 && shortest_letter_run(u, []) == 0
+
+    let recoder = tess.data.Recoder.pass_through(u.len(), false)?
+    let dict = tess.dict.Dict.new(u)
+    assert dict.add_user_words("aaaa\n", u).accepted == 1
+    let context = plain_context(recoder, dict)
+    // Two letters above the limit of two allow for 1.0 more.
+    assert is_acceptable(u, context, [lower, lower, lower, lower], -3.4)
+    assert !is_acceptable(u, context, [lower, lower, lower, lower], -3.5)
+    assert is_acceptable(u, context, [lower, lower, lower], -2.4)
+    assert !is_acceptable(u, context, [lower, lower, lower], -2.5)
+}
+
+/// Builds words from text as seen on the page, from left to right.
+priv fn words_of(unicharset: tess.data.Unicharset, line: str) -> Vec<LineWord> fails { std.NotFound, tess.data.Error } {
+    let symbols: Vec<BeamSymbol> = []
+    let position: u64 = 0
+    for start in 0..line.len() {
+        if !line.is_char_boundary(start) {
+            continue
+        }
+        let end = start + 1
+        while !line.is_char_boundary(end) {
+            end += 1
+        }
+        symbols.push(BeamSymbol {
+            unichar_id: id_in(unicharset, line[start..end])?
+            at: position
+            left: position
+            right: position + 1
+            certainty: -0.1
+            rating: 0.1
+            permuter: .TopChoice
+            start_of_word: false
+        })
+        position += 1
+    }
+    let recoder = tess.data.Recoder.pass_through(unicharset.len(), false)?
+    let dict = tess.dict.Dict.new(unicharset)
+    let line_box = CharBox { left: 0, top: 0, right: 10 * position.to_i32(), bottom: 20 }
+    line_words(unicharset, plain_context(recoder, dict), symbols, [], 10.0, line_box)
+}
+
+test "lines print in reading order just as tess.dict prints them" {
+    let u = mixed_unicharset()?
+    for seen in [
+        "باتك",
+        "باتك ا",
+        "14:14 باتك",
+        "باتك Aa باتك",
+        "باتك Aa 14",
+        "Aa باتك ا Aa",
+        "Aa باتك Aa",
+        "١٠ باتك ١٠",
+        "ك١ باتك",
+        "باتك ك١ Aa",
+        "باتك( Aa( ا Aa ك١",
+        "Aa 14 a",
+        "14",
+    ] {
+        let words = words_of(u, seen)?
+        let ids = [entry.word.unichar_ids.clone() for entry in words]
+        let line = read_line(move words)
+        let directions = [tess.dict.word_direction(u, word) for word in ids]
+        let is_ltr = tess.dict.is_paragraph_ltr(directions, [])
+        assert line.is_ltr == is_ltr
+        assert line.text == tess.dict.logical_text(u, ids, is_ltr, .Logical)
+    }
+}
+
+test "boxes stay with their characters when a line is put into reading order" {
+    let u = mixed_unicharset()?
+    let line = read_line(words_of(u, "14:4 باتك")?)
+    assert !line.is_ltr && line.text == "كتاب 14:4"
+    assert [word.text.clone() for word in line.words] == ["كتاب", "14:4"]
+    let arabic = line.words[0]
+    assert arabic.direction is .RightToLeft && arabic.leading_space
+    assert arabic.box == CharBox { left: 50, top: 0, right: 90, bottom: 20 }
+    assert [symbol.text.clone() for symbol in arabic.symbols] == ["ك", "ت", "ا", "ب"]
+    assert [symbol.box.left for symbol in arabic.symbols] == [80, 70, 60, 50]
+    assert arabic.unichar_ids == [1, 2, 3, 4]
+    // The time still runs left to right.
+    let time = line.words[1]
+    assert time.direction is .Neutral && !time.leading_space
+    assert [symbol.box.left for symbol in time.symbols] == [0, 10, 20, 30]
+}
+
+/// A word covering `left..right`, for comparing readings of a line.
+priv fn placed_word(text: str, left: i32, right: i32, rating: f32, certainty: f32, is_valid: bool) -> LineWord {
+    LineWord {
+        word: DecodedWord {
+            text: text.clone()
+            unichar_ids: []
+            symbols: []
+            box: CharBox { left, top: 0, right, bottom: 10 }
+            certainty
+            confidence: confidence_of(certainty)
+            permuter: if is_valid { .SystemDawg } else { .TopChoice }
+            leading_space: false
+            direction: .LeftToRight
+        }
+        rtl_order: []
+        rating
+        is_acceptable: false
+    }
+}
+
+priv fn merged_text(move old: Vec<LineWord>, move new: Vec<LineWord>) -> (str, bool) {
+    let (merged, is_mostly_new) = select_best_words(move old, move new)
+    (std.text.join([entry.word.text.clone() for entry in merged], " "), is_mostly_new)
+}
+
+test "each stretch of a line goes to the language that reads it better" {
+    // Better on both counts wins; better on one count does not, except for dictionary words
+    // that are not much worse.
+    for (rating, certainty, is_valid, wins) in [
+        (1.9f32, -2.9f32, false, true),
+        (1.9, -3.1, false, false),
+        (2.1, -2.9, false, false),
+        (2.9, -8.4, true, true),
+        (3.1, -8.4, true, false),
+        (2.9, -8.6, true, false),
+    ] {
+        let old: Vec<LineWord> = [placed_word("old", 0, 50, 2.0, -3.0, false)]
+        let new: Vec<LineWord> = [placed_word("new", 2, 48, rating, certainty, is_valid)]
+        let (text, is_mostly_new) = merged_text(move old, move new)
+        assert is_mostly_new == wins && (text == "new") == wins
+    }
+
+    // One reading splits a word that the other joins, so both parts are judged together.
+    let old: Vec<LineWord> = [
+        placed_word("a", 0, 20, 1.0, -1.0, true),
+        placed_word("bc", 30, 70, 4.0, -6.0, false),
+        placed_word("d", 80, 99, 1.0, -1.0, true),
+    ]
+    let new: Vec<LineWord> = [
+        placed_word("A", 0, 20, 2.0, -2.0, true),
+        placed_word("b", 30, 48, 1.0, -2.0, true),
+        placed_word("c", 52, 70, 1.0, -2.0, true),
+        placed_word("D", 80, 99, 2.0, -2.0, true),
+    ]
+    assert [(at.old, at.new) for at in shared_breaks(old, new)] == [(1, 1), (2, 3), (3, 4)]
+    assert merged_text(move old, move new) == ("a b c d", false)
+
+    // Something is better than nothing.
+    assert merged_text([], [placed_word("new", 0, 9, 9.0, -20.0, false)]) == ("new", true)
+    assert merged_text([placed_word("old", 0, 9, 9.0, -20.0, false)], []) == ("old", false)
+    assert merged_text([], []) == ("", false)
+}
+
+test "at least one language is needed" {
+    assert (try MultiRecognizer.new([])) is .Err(.NoLanguages)
+}
+
+/// Loads a model file with its dictionary.
+priv fn load_model(path: str) -> Recognizer needs { std.sys.Fs } fails { std.sys.IoError, tess.data.Error, Error } {
+    Recognizer.from_tessdata(tess.data.Tessdata.from_bytes(std.sys.Fs.read(path)?)?)?
+}
+
+priv fn load_line(path: str) -> tess.img.GrayImage needs { std.sys.Fs } fails { std.sys.IoError, tess.img.Error } {
+    tess.img.GrayImage.decode(std.sys.Fs.read(path)?)?
+}
+
+priv fn full_box(gray: tess.img.GrayImage) -> CharBox {
+    CharBox { left: 0, top: 0, right: gray.width.to_i32(), bottom: gray.height.to_i32() }
+}
+
+/// A word as the reference reports it for the same image.
+priv struct ReferenceWord {
+    priv text: str
+    priv permuter: tess.dict.PermuterKind
+    priv confidence: f32
+}
+
+/// Checks text, dictionary verdict, and confidence of each word.
+priv fn assert_words_match(line: DecodedLine, expected: [ReferenceWord]) {
+    assert line.words.len() == expected.len()
+    for i in 0..expected.len() {
+        assert line.words[i].text == expected[i].text
+        assert line.words[i].permuter == expected[i].permuter
+        assert_near(line.words[i].confidence, expected[i].confidence, 0.002)
+    }
+}
+
+test "an English line matches the reference in text, dictionary use, and confidence" {
+    provide { std.sys.Host } {
+        let rec = load_model("/usr/share/tessdata/eng.traineddata")?
+        // This image already has the height the model wants, so no scaling is involved.
+        let gray = load_line("pkg/tess/lstm/testdata/en_line.png")?
+        let options = RecognizeOptions.default()
+        let line = rec.recognize_line_decoded(gray, full_box(gray), options)?
+        assert line.text == "‘The quick brown fox jumps over the lazy dog." && line.is_ltr
+        let expected: Vec<ReferenceWord> = [
+            ReferenceWord { text: text.clone(), permuter: .SystemDawg, confidence }
+            for (text, confidence) in [
+                ("‘The", 73.343987f32),
+                ("quick", 96.788307),
+                ("brown", 92.645432),
+                ("fox", 96.425697),
+                ("jumps", 95.190086),
+                ("over", 96.838867),
+                ("the", 96.964905),
+                ("lazy", 96.829918),
+                ("dog.", 84.406708),
+            ]
+        ]
+        assert_words_match(line, expected)
+        assert_near(line.mean_confidence, 92.159323, 0.002)
+        let quick = line.words[1]
+        for i in 0..5u64 {
+            assert_near(quick.symbols[i].certainty, [-0.091f32, -0.085, -0.086, -0.086, -0.085][i], 0.001)
+        }
+
+        // Words follow each other without overlap, and the ink of `lazy` lies at 327..360.
+        for i in 1..line.words.len() {
+            assert line.words[i - 1].box.right <= line.words[i].box.left
+            assert line.words[i].leading_space
+        }
+        let lazy = line.words[7].box
+        assert lazy.left <= 330 && lazy.right >= 357 && lazy.left > 317 && lazy.right < 370
+        // The same line elsewhere on a page.
+        let moved = rec.recognize_line_decoded(gray, CharBox { left: 500, top: 70, right: 911, bottom: 106 }, options)?
+        assert moved.words[7].box == CharBox { left: lazy.left + 500, top: 70, right: lazy.right + 500, bottom: 106 }
+
+        // Other readings of the first two characters, with the ratings behind the reference's
+        // hOCR confidences.
+        let choosy = RecognizeOptions { lstm_choice_mode: 2, ..RecognizeOptions.default() }
+        let with_choices = rec.recognize_line_decoded(gray, full_box(gray), choosy)?
+        assert with_choices.text == line.text
+        let first = with_choices.words[0].symbols[0].choices
+        assert [choice.text.clone() for choice in first] == ["‘", "“", "'", "\"", "*", "T"]
+        for i in 0..first.len() {
+            let confidence = [90.46907f32, 71.873001, 63.17754, 58.590069, 32.300816, 29.256306][i]
+            assert_near(first[i].rating, (100.0f32 - confidence) / 5.0f32, 0.001)
+        }
+        let second = with_choices.words[0].symbols[1].choices
+        assert [choice.text.clone() for choice in second] == ["T", "“", "‘", "\"", "'", "7"]
+        assert_near(second[3].rating, (100.0f32 - 45.889893f32) / 5.0f32, 0.001)
+
+        // Without the dictionary, no word is marked as known.
+        let unaided = rec.recognize_line_decoded(gray, full_box(gray), RecognizeOptions { use_dict: false, ..RecognizeOptions.default() })?
+        assert !unaided.words.is_empty() && !(unaided.words.any { word => !(word.permuter is .TopChoice) })
+
+        // Graphs can be chosen one by one, and user words take the place of the model's.
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?)?
+        rec.reload_dict(td, DictOptions { words: false, ..DictOptions.all() })?
+        assert rec.dict().len() == 2
+        assert rec.add_user_words("quick\n").accepted == 1
+        let own = rec.recognize_line_decoded(gray, full_box(gray), options)?
+        assert own.words[1].permuter is .UserDawg && own.words[2].permuter is .TopChoice
+        rec.reload_dict(td, DictOptions.none())?
+        assert rec.dict().is_empty()
+    }
+}
+
+test "a digit whitelist leaves nothing but digits" {
+    provide { std.sys.Host } {
+        let rec = load_model("/usr/share/tessdata/eng.traineddata")?
+        let digits = RecognizeOptions { whitelist: "0123456789", ..RecognizeOptions.default() }
+        let letters = load_line("pkg/tess/lstm/testdata/en_line.png")?
+        assert rec.recognize_line_decoded(letters, full_box(letters), digits)?.text == ""
+        let path = "testdata/generated/lines/en_02_digits.png"
+        if std.sys.Fs.exists(path)? {
+            let gray = load_line(path)?
+            // The space is not on the list either, so the numbers run together.
+            assert rec.recognize_line_decoded(gray, full_box(gray), digits)?.text == "4829112345620261226"
+            let no_digits = RecognizeOptions { blacklist: "0123456789", ..RecognizeOptions.default() }
+            assert rec.recognize_line_decoded(gray, full_box(gray), no_digits)?.text == "Invoice #A: Total $$L,. on --."
+        }
+    }
+}
+
+test "Arabic lines read right to left and match the reference" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists("pkg/tess/lstm/testdata/ar_line.png")?
+        let model = "testdata/tessdata/ara.traineddata"
+        if std.sys.Fs.exists(model)? {
+            let rec = load_model(model)?
+            let options = RecognizeOptions.default()
+            let gray = load_line("pkg/tess/lstm/testdata/ar_line.png")?
+            let line = rec.recognize_line_decoded(gray, full_box(gray), options)?
+            assert !line.is_ltr && line.text == "تاريخ اليوم 1 ديسمير \u{200E}٠١٠7\u{200F} الساعة 14:30"
+            assert_words_match(
+                line,
+                [
+                    ReferenceWord { text: "تاريخ", permuter: .SystemDawg, confidence: 96.046234 },
+                    ReferenceWord { text: "اليوم", permuter: .TopChoice, confidence: 90.133018 },
+                    ReferenceWord { text: "1", permuter: .NumberPerm, confidence: 62.363632 },
+                    ReferenceWord { text: "ديسمير", permuter: .TopChoice, confidence: 83.226898 },
+                    ReferenceWord { text: "٠١٠7", permuter: .NumberPerm, confidence: 53.303761 },
+                    ReferenceWord { text: "الساعة", permuter: .TopChoice, confidence: 92.912857 },
+                    ReferenceWord { text: "14:30", permuter: .NumberPerm, confidence: 80.796875 },
+                ],
+            )
+            // Reading order runs leftwards across the page, but not inside a number.
+            for i in 1..line.words.len() {
+                assert line.words[i].box.right <= line.words[i - 1].box.left
+            }
+            let word = line.words[0].symbols
+            let time = line.words[6].symbols
+            assert word[1].box.left < word[0].box.left && time[1].box.left > time[0].box.left
+
+            let greeting = "testdata/generated/lines/ar_01_greeting.png"
+            if std.sys.Fs.exists(greeting)? {
+                let page = load_line(greeting)?
+                assert rec.recognize_line_decoded(page, full_box(page), options)?.text
+                    == "مرحبا بكم في محرك التعرف الضوئي على الحروف"
+            }
+        }
+    }
+}
+
+test "English and French lines are both read well with both languages loaded" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists("/usr/share/tessdata/eng.traineddata")?
+        let french = "testdata/tessdata/fra.traineddata"
+        let lines = "testdata/generated/lines"
+        if std.sys.Fs.exists(french)? && std.sys.Fs.exists(lines)? {
+            let languages: Vec<Recognizer> = []
+            languages.push(load_model("/usr/share/tessdata/eng.traineddata")?)
+            languages.push(load_model(french)?)
+            let multi = MultiRecognizer.new(move languages)?
+            assert multi.len() == 2 && multi.preferred() == 0
+            let options = RecognizeOptions.default()
+            let accents = load_line("$lines/fr_02_phrase.png")?
+            assert multi.recognize_line_decoded(accents, full_box(accents), options)?.text
+                == "L'été dernier, François a acheté cinq œufs à 4,50 €."
+            // French did better, so it comes first on the next line.
+            assert multi.preferred() == 1
+            multi.reset()
+            let pangram = load_line("$lines/en_01_pangram.png")?
+            assert multi.recognize_line_decoded(pangram, full_box(pangram), options)?.text
+                .ends_with("The quick brown fox jumps over the lazy dog.")
+            assert multi.preferred() == 0
+        }
+    }
+}

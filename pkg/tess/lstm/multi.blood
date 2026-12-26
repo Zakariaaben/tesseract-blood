@@ -1,0 +1,203 @@
+namespace tess.lstm
+
+/// How much worse a dictionary word's rating may be than that of a word outside the dictionary
+/// and still replace it (`classify_max_rating_ratio`).
+priv const MAX_RATING_RATIO: f64 = 1.5
+
+/// The same for its certainty (`classify_max_certainty_margin`).
+priv const MAX_CERTAINTY_MARGIN: f64 = 5.5
+
+/// Recognizers for text in several languages, such as `eng+fra`.
+///
+/// As in the reference, each line first goes to the language that did best on the line before.
+/// The others are tried only as long as some word is not acceptable, and each may replace the
+/// words that it reads better.
+pub struct MultiRecognizer {
+    priv recognizers: Vec<Recognizer>
+    /// Language to try first.
+    priv preferred: u64
+}
+
+/// Combines at least one recognizer. The first is the main language.
+pub fn MultiRecognizer.new(move recognizers: Vec<Recognizer>) -> MultiRecognizer fails { Error } {
+    if recognizers.is_empty() {
+        fail .NoLanguages
+    }
+    MultiRecognizer { recognizers, preferred: 0 }
+}
+
+/// Number of languages.
+pub fn MultiRecognizer.len(multi: MultiRecognizer) -> u64 {
+    multi.recognizers.len()
+}
+
+/// Position of the language to try first on the next line.
+pub fn MultiRecognizer.preferred(multi: MultiRecognizer) -> u64 {
+    multi.preferred
+}
+
+/// Goes back to the main language. Call it between pages.
+pub fn MultiRecognizer.reset(mut multi: MultiRecognizer) {
+    multi.preferred = 0
+}
+
+/// Recognizes a line in whichever languages fit it best. See `Recognizer.recognize_line_decoded`
+/// for the parameters.
+pub fn MultiRecognizer.recognize_line_decoded(
+    mut multi: MultiRecognizer,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> DecodedLine fails { Error } {
+    let order: Vec<u64> = [multi.preferred]
+    for i in 0..multi.recognizers.len() {
+        if i != multi.preferred {
+            order.push(i)
+        }
+    }
+    let best: Vec<LineWord> = []
+    for i in order {
+        if !best.is_empty() && !(best.any { entry => !entry.is_acceptable }) {
+            break
+        }
+        let words = recognize_words(mut multi.recognizers[i], gray, line_box, options)?
+        let (merged, is_mostly_new) = select_best_words(move best, move words)
+        best = move merged
+        if is_mostly_new {
+            multi.preferred = i
+        }
+    }
+    read_line(move best)
+}
+
+/// Merges two readings of a line, given from left to right (`SelectBestWords`). Each stretch
+/// between two word breaks that both readings share goes to the better one. Also tells whether
+/// more words were taken from `new` than kept from `old`.
+priv fn select_best_words(
+    move old: Vec<LineWord>,
+    move new: Vec<LineWord>,
+) -> (Vec<LineWord>, bool) {
+    let breaks = shared_breaks(old, new)
+    let takes_new: Vec<bool> = Vec.with_capacity(breaks.len())
+    let from = WordBreak { old: 0, new: 0 }
+    for to in breaks {
+        takes_new.push(is_new_better(old[from.old..to.old], new[from.new..to.new]))
+        from = to
+    }
+    let old_slots = into_slots(move old)
+    let new_slots = into_slots(move new)
+    let merged: Vec<LineWord> = []
+    let kept: u64 = 0
+    let taken: u64 = 0
+    from = WordBreak { old: 0, new: 0 }
+    for i in 0..breaks.len() {
+        let to = breaks[i]
+        if takes_new[i] {
+            move_slots(mut new_slots, from.new, to.new, mut merged)
+            taken += to.new - from.new
+        } else {
+            move_slots(mut old_slots, from.old, to.old, mut merged)
+            kept += to.old - from.old
+        }
+        from = to
+    }
+    (move merged, taken > kept)
+}
+
+/// A gap between words that two readings of a line share, as the number of words before it in
+/// each.
+@derive(Copy, Eq, Show)
+priv struct WordBreak {
+    priv old: u64
+    priv new: u64
+}
+
+/// Finds the word breaks that overlap in both readings, ending with the end of the line.
+priv fn shared_breaks(old: [LineWord], new: [LineWord]) -> Vec<WordBreak> {
+    let breaks: Vec<WordBreak> = []
+    let at = WordBreak { old: 0, new: 0 }
+    while at.old < old.len() || at.new < new.len() {
+        while at.old < old.len() || at.new < new.len() {
+            let (old_right, old_next) = gap_after(old, at.old)
+            let (new_right, new_next) = gap_after(new, at.new)
+            if std.num.max(old_right, new_right) < std.num.min(old_next, new_next) {
+                break
+            }
+            if (old_right < new_right && at.old < old.len()) || at.new == new.len() {
+                at.old += 1
+            } else {
+                at.new += 1
+            }
+        }
+        at = WordBreak {
+            old: std.num.min(at.old + 1, old.len())
+            new: std.num.min(at.new + 1, new.len())
+        }
+        breaks.push(at)
+    }
+    breaks
+}
+
+/// Right edge of word `at` and left edge of the word after it (`WordGap`).
+priv fn gap_after(words: [LineWord], at: u64) -> (i32, i32) {
+    let right = if at < words.len() { words[at].word.box.right } else { std.i32.MIN }
+    let next = if at + 1 < words.len() { words[at + 1].word.box.left } else { std.i32.MAX }
+    (right, next)
+}
+
+/// True if `new` should replace `old` over the same stretch of a line: it is better in both
+/// rating and certainty, or it alone is in the dictionary and not much worse.
+priv fn is_new_better(old: [LineWord], new: [LineWord]) -> bool {
+    if new.is_empty() || old.is_empty() {
+        return !new.is_empty()
+    }
+    let a = StretchScore.of(old)
+    let b = StretchScore.of(new)
+    (b.certainty > a.certainty && b.rating < a.rating)
+        || (!a.is_valid
+            && b.is_valid
+            && b.rating.to_f64() < a.rating.to_f64() * MAX_RATING_RATIO
+            && b.certainty.to_f64() > a.certainty.to_f64() - MAX_CERTAINTY_MARGIN)
+}
+
+/// How well some neighbouring words were read (`EvaluateWordSpan`).
+@derive(Copy)
+priv struct StretchScore {
+    priv rating: f32
+    priv certainty: f32
+    /// All of them are dictionary words.
+    priv is_valid: bool
+}
+
+priv fn StretchScore.of(words: [LineWord]) -> StretchScore {
+    let score = StretchScore { rating: 0.0, certainty: 0.0, is_valid: true }
+    for entry in words {
+        score.rating += entry.rating
+        score.certainty = std.num.min(score.certainty, entry.word.certainty)
+        score.is_valid = score.is_valid && entry.word.permuter.is_valid_word(false)
+    }
+    score
+}
+
+/// Wraps each word so that it can be moved out on its own.
+priv fn into_slots(move words: Vec<LineWord>) -> Vec<Option<LineWord>> {
+    let slots: Vec<Option<LineWord>> = Vec.with_capacity(words.len())
+    for entry in move words {
+        slots.push(.Some(move entry))
+    }
+    slots
+}
+
+/// Moves the words at `from..to` to the end of `out`.
+priv fn move_slots(
+    mut slots: Vec<Option<LineWord>>,
+    from: u64,
+    to: u64,
+    mut out: Vec<LineWord>,
+) {
+    for i in from..to {
+        if std.mem.take(mut slots[i]) is .Some(entry) {
+            out.push(move entry)
+        }
+    }
+}

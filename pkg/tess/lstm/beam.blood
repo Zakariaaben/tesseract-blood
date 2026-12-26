@@ -1,0 +1,1118 @@
+namespace tess.lstm
+
+/// How many paths each beam keeps, by the number of codes already read of an unfinished
+/// character (`kBeamWidths`).
+pub const BEAM_WIDTHS: [u64; 10] = [5, 10, 16, 16, 16, 16, 16, 16, 16, 16]
+
+/// Factor on the certainty of text outside the dictionary (`kDictRatio`).
+pub const K_DICT_RATIO: f64 = 2.25
+
+/// Added to every certainty to give the dictionary a chance (`kCertOffset`).
+pub const K_CERT_OFFSET: f64 = -0.085
+
+/// Factor from the search's certainties to the ones reported for words (`kCertaintyScale`).
+pub const K_CERTAINTY_SCALE: f32 = 7.0
+
+/// Certainty below which a character cannot belong to a dictionary word
+/// (`kWorstDictCertainty / kCertaintyScale`).
+pub const K_WORST_DICT_CERT: f64 = -25.0 / 7.0
+
+/// Number of possible lengths of an unfinished character's code.
+priv const LENGTH_COUNT: u64 = 10
+
+/// One beam for each choice of dictionary or not, `NodeContinuation`, and code length.
+priv const BEAM_COUNT: u64 = 60
+
+/// Entries in `Lattice.bounds` for each timestep.
+priv const BOUNDS_PER_STEP: u64 = 61
+
+/// Entry of `Lattice.dawg_arena` that holds the dictionary state at the start of a word.
+priv const INITIAL_DAWGS: u32 = 0
+
+/// What may follow a node.
+///
+/// Where one character gives way to another, the search adds up the probabilities of classes
+/// that decode to the same text: `X` with the null `N`, or `X`, `Y`, and `N` between `X` and `Y`.
+/// That is only sound when each character also has a timestep standing alone, so nodes carry the
+/// duty or the ban that follows from their sum.
+@derive(Copy, Eq, Show)
+pub enum NodeContinuation {
+    /// The node used its own probability only.
+    Anything
+    /// A sum without a timestep standing alone before it: only a plain duplicate may follow.
+    OnlyDup
+    /// A sum after a timestep standing alone: anything but a duplicate may follow.
+    NoDup
+}
+
+/// How an output ranks within its timestep.
+@derive(Copy, Eq, Show)
+pub enum TopNState {
+    Top2
+    TopN
+    AlsoRan
+}
+
+/// One step of a path through the network outputs (`RecodeNode`).
+@derive(Copy, Eq, Show)
+pub struct BeamNode {
+    /// Index of the network output.
+    pub code: u32
+    /// The character this code completes, if any.
+    pub unichar_id: Option<u32>
+    /// Dictionary source of the word so far.
+    pub permuter: tess.dict.PermuterKind
+    /// A new dictionary word may start after this node.
+    pub start_of_dawg: bool
+    pub start_of_word: bool
+    /// A dictionary word may end here, though it may also go on.
+    pub end_of_word: bool
+    /// Repeats the code of the previous node, so it adds no character.
+    pub duplicate: bool
+    pub certainty: f32
+    /// Sum of the certainties up to here.
+    pub score: f32
+    /// Position of the previous node in the lattice.
+    pub prev: Option<u32>
+    /// Position of the dictionary state in the lattice.
+    pub dawgs_idx: Option<u32>
+    /// Hash of the codes up to here, for finding paths that read the same.
+    pub code_hash: u64
+}
+
+impl Ranked for BeamNode {
+    fn rank(node: BeamNode) -> f32 {
+        node.score
+    }
+}
+
+/// The model and settings a search runs with, borrowed for one line.
+pub struct BeamContext {
+    pub recoder: view tess.data.Recoder
+    /// Also tells which scripts are written with spaces, so it is needed even when unused.
+    pub dict: view tess.dict.Dict
+    pub use_dict: bool
+    /// By unichar id, false for characters that must not be read.
+    pub enabled: Option<[bool]>
+    pub null_char: u32
+    /// The network was trained without CTC: each timestep is a character of its own.
+    pub is_simple_text: bool
+    pub dict_ratio: f64
+    pub cert_offset: f64
+    pub worst_dict_cert: f64
+}
+
+/// A character found on a path. Positions are timesteps.
+@derive(Copy, Eq, Show)
+pub struct BeamSymbol {
+    pub unichar_id: u32
+    /// Where its code was completed.
+    pub at: u64
+    /// Midpoint of the gap to the previous character.
+    pub left: u64
+    /// Midpoint of the gap to the next character.
+    pub right: u64
+    pub certainty: f32
+    /// Sum of the negated certainties.
+    pub rating: f32
+    pub permuter: tess.dict.PermuterKind
+    pub start_of_word: bool
+}
+
+/// A word on a path, as the range `first..end` of its characters.
+@derive(Copy, Eq, Show)
+pub struct BeamWord {
+    pub first: u64
+    pub end: u64
+    pub permuter: tess.dict.PermuterKind
+    /// Certainty of the less certain space around the word, or 0 without spaces.
+    pub space_certainty: f32
+    /// A space was read left of the word.
+    pub leading_space: bool
+}
+
+/// Another reading of a character. A lower rating is better.
+@derive(Copy, Eq, Show)
+pub struct BeamChoice {
+    pub unichar_id: u32
+    pub rating: f32
+}
+
+/// The best and second-best path, each from the first to the last timestep.
+pub struct BestPaths {
+    pub best: Vec<BeamNode>
+    pub second: Vec<BeamNode>
+}
+
+/// Beam search for the most likely text in the outputs of a line (`RecodeBeamSearch`).
+///
+/// Keeps its buffers, so reuse one search for all lines.
+pub struct BeamSearch {
+    priv lattice: Lattice
+    /// Lattice for alternative readings.
+    priv secondary: Lattice
+    priv top: TopCodes
+}
+
+pub fn BeamSearch.new() -> BeamSearch {
+    BeamSearch { lattice: new_lattice(), secondary: new_lattice(), top: new_top_codes() }
+}
+
+/// Searches `outputs`, replacing any earlier result (`Decode`).
+pub fn BeamSearch.decode(
+    mut search: BeamSearch,
+    outputs: NetworkIo,
+    context: BeamContext,
+) fails { Error } {
+    check_outputs(outputs, context)?
+    search.lattice.clear(context)
+    for t in 0..outputs.width() {
+        compute_top_n(mut search.top, outputs.f_row(t), context.null_char, [])
+        search.lattice.decode_step(context, search.top, outputs.f_row(t))
+    }
+}
+
+/// Traces back the best two paths (`ExtractBestPaths`). Both are empty if nothing was decoded or
+/// every path died.
+pub fn BeamSearch.extract_best_paths(search: BeamSearch, context: BeamContext) -> BestPaths {
+    let (best, second) = search.lattice.best_ends(context)
+    BestPaths {
+        best: search.lattice.extract_path(best, std.u64.MAX)
+        second: search.lattice.extract_path(second, std.u64.MAX)
+    }
+}
+
+/// Finds readings of each of `symbols` (`extractSymbolChoices`). They come in the order found,
+/// which is mostly but not always best first.
+///
+/// `symbols` must come from the best path of the last `decode` of the same `outputs`. The first
+/// reading comes from that search. Each of `iterations` further searches bars the codes already
+/// used for a character within its timesteps (`DecodeSecondaryBeams`).
+pub fn BeamSearch.symbol_choices(
+    mut search: BeamSearch,
+    outputs: NetworkIo,
+    context: BeamContext,
+    symbols: [BeamSymbol],
+    iterations: u32,
+) -> Vec<Vec<BeamChoice>> {
+    let choices: Vec<Vec<BeamChoice>> = [[] for _ in symbols]
+    let excluded: Vec<Vec<u32>> = [[] for _ in symbols]
+    search.lattice.collect_choices(context, symbols, mut choices, mut excluded)
+    for _ in 0..iterations {
+        search.decode_secondary_beams(outputs, context, symbols, excluded)
+        search.secondary.collect_choices(context, symbols, mut choices, mut excluded)
+    }
+    choices
+}
+
+/// Searches again without the codes that `excluded` lists for each of `symbols`.
+priv fn BeamSearch.decode_secondary_beams(
+    mut search: BeamSearch,
+    outputs: NetworkIo,
+    context: BeamContext,
+    symbols: [BeamSymbol],
+    excluded: [Vec<u32>],
+) {
+    search.secondary.clear(context)
+    if symbols.is_empty() {
+        return
+    }
+    let current: u64 = 0
+    for t in 0..outputs.width() {
+        while current + 1 < symbols.len() && t >= symbols[current].right {
+            current += 1
+        }
+        compute_top_n(mut search.top, outputs.f_row(t), context.null_char, excluded[current])
+        search.secondary.decode_step(context, search.top, outputs.f_row(t))
+    }
+}
+
+/// Reads the characters off a path, skipping nulls, duplicates, and unfinished codes
+/// (`ExtractPathAsUnicharIds`).
+pub fn extract_path_as_unichar_ids(path: [BeamNode]) -> Vec<BeamSymbol> {
+    let symbols: Vec<BeamSymbol> = []
+    let width = path.len()
+    let previous_end: u64 = 0
+    let t: u64 = 0
+    while t < width {
+        let certainty: f64 = 0.0
+        let rating: f64 = 0.0
+        while t < width && path[t].unichar_id.is_none() {
+            let step = path[t].certainty.to_f64()
+            certainty = std.num.min(certainty, step)
+            rating -= step
+            t += 1
+        }
+        if t == width {
+            absorb_into_last(mut symbols, certainty, rating)
+            break
+        }
+        let first = path[t]
+        let unichar_id = first.unichar_id ?? tess.data.UNICHAR_SPACE
+        let is_space = unichar_id == tess.data.UNICHAR_SPACE
+        if is_space && !symbols.is_empty() && !(first.permuter is .NoPerm) {
+            // The nulls before a space count toward the character they follow.
+            absorb_into_last(mut symbols, certainty, rating)
+            certainty = 0.0
+            rating = 0.0
+        }
+        let at = t
+        while t == at || (t < width && path[t].duplicate) {
+            let step = path[t].certainty.to_f64()
+            // A space that starts a dictionary word forgets the nulls before it, which were
+            // scored as text outside the dictionary. See `continue_unichar`.
+            if step < certainty || (is_space && path[t].permuter is .NoPerm) {
+                certainty = step
+            }
+            rating -= step
+            t += 1
+        }
+        let left: u64 = 0
+        if !symbols.is_empty() {
+            left = previous_end + (at - previous_end) / 2
+            symbols[symbols.len() - 1].right = left
+        }
+        previous_end = t
+        symbols.push(BeamSymbol {
+            unichar_id
+            at
+            left
+            right: width
+            certainty: certainty.to_f32()
+            rating: rating.to_f32()
+            permuter: first.permuter
+            start_of_word: first.start_of_word
+        })
+    }
+    symbols
+}
+
+/// Splits `symbols` into words (`ExtractBestPathAsWords`): at spaces, at dictionary word starts,
+/// and around each character outside the dictionary whose script is written without spaces.
+pub fn extract_words(symbols: [BeamSymbol], dict: tess.dict.Dict) -> Vec<BeamWord> {
+    let words: Vec<BeamWord> = []
+    let count = symbols.len()
+    let previous_space: f32 = 0.0
+    let first: u64 = 0
+    while first < count {
+        let end = first + 1
+        while end < count && !starts_word(symbols, end, dict) {
+            end += 1
+        }
+        let has_space = end < count && symbols[end].unichar_id == tess.data.UNICHAR_SPACE
+        let space: f32 = if has_space { symbols[end].certainty } else { 0.0 }
+        words.push(BeamWord {
+            first
+            end
+            permuter: symbols[end - 1].permuter
+            space_certainty: std.num.min(space, previous_space)
+            leading_space: first > 0 && symbols[first - 1].unichar_id == tess.data.UNICHAR_SPACE
+        })
+        previous_space = space
+        first = if has_space { end + 1 } else { end }
+    }
+    words
+}
+
+/// True if the word before `symbols[at]` ends there.
+priv fn starts_word(symbols: [BeamSymbol], at: u64, dict: tess.dict.Dict) -> bool {
+    let symbol = symbols[at]
+    symbol.unichar_id == tess.data.UNICHAR_SPACE
+        || symbol.start_of_word
+        || (symbol.permuter is .TopChoice
+            && !(dict.is_spaced(symbol.unichar_id) && dict.is_spaced(symbols[at - 1].unichar_id)))
+}
+
+/// Adds the certainty and rating of nulls to the character before them.
+priv fn absorb_into_last(mut symbols: Vec<BeamSymbol>, certainty: f64, rating: f64) {
+    if symbols.is_empty() {
+        return
+    }
+    let last = symbols.len() - 1
+    if certainty < symbols[last].certainty.to_f64() {
+        symbols[last].certainty = certainty.to_f32()
+    }
+    symbols[last].rating = (symbols[last].rating.to_f64() + rating).to_f32()
+}
+
+/// Rejects outputs that the search could index out of bounds.
+priv fn check_outputs(outputs: NetworkIo, context: BeamContext) fails { Error } {
+    let num_outputs = outputs.num_features().to_i32()
+    if outputs.int_mode() {
+        fail .InvalidShape { reason: "beam search needs float outputs" }
+    }
+    if context.recoder.code_range() > num_outputs {
+        fail .RecoderOutOfRange { code_range: context.recoder.code_range(), num_outputs }
+    }
+    if context.null_char.to_u64() >= outputs.num_features() {
+        fail .NullCharOutOfRange { null_char: context.null_char.to_i32(), num_outputs }
+    }
+}
+
+/// An output and its probability, for finding the greatest few.
+@derive(Copy)
+priv struct RankedCode {
+    priv code: u32
+    priv probability: f32
+}
+
+impl Ranked for RankedCode {
+    fn rank(entry: RankedCode) -> f32 {
+        entry.probability
+    }
+}
+
+/// How the outputs of the current timestep rank.
+priv struct TopCodes {
+    /// By code.
+    priv states: Vec<TopNState>
+    priv best: Option<u32>
+    priv second: Option<u32>
+    priv heap: MinHeap<RankedCode>
+}
+
+priv fn new_top_codes() -> TopCodes {
+    TopCodes { states: [], best: .None, second: .None, heap: heap_new() }
+}
+
+/// Ranks `outputs`, passing over the `excluded` codes (`ComputeTopN` and `ComputeSecTopN`). The
+/// null always counts as one of the top two.
+priv fn compute_top_n(
+    mut top: TopCodes,
+    outputs: [f32],
+    null_char: u32,
+    excluded: [u32],
+) {
+    let width = BEAM_WIDTHS[0]
+    top.states.clear()
+    top.best = .None
+    top.second = .None
+    for i in 0..outputs.len() {
+        top.states.push(.AlsoRan)
+        let code = i.to_u32()
+        if heap_accepts(top.heap, width, outputs[i]) && !(excluded.any { barred => barred == code }) {
+            heap_push(mut top.heap, width, RankedCode { code, probability: outputs[i] })
+        }
+    }
+    while !top.heap.items.is_empty() {
+        let code = top.heap.items[0].code
+        heap_drop_lowest(mut top.heap)
+        let left = top.heap.items.len()
+        top.states[code.to_u64()] = if left > 1 { .TopN } else { .Top2 }
+        if left == 1 {
+            top.second = .Some(code)
+        } else if left == 0 {
+            top.best = .Some(code)
+        }
+    }
+    top.states[null_char.to_u64()] = .Top2
+}
+
+/// True if `a` and `b` are the two most likely codes.
+priv fn are_top_two(top: TopCodes, a: u32, b: u32) -> bool {
+    (top.best == .Some(a) && top.second == .Some(b))
+        || (top.best == .Some(b) && top.second == .Some(a))
+}
+
+/// Which beam a node belongs in.
+@derive(Copy)
+priv struct BeamKey {
+    priv use_dawgs: bool
+    priv continuation: NodeContinuation
+    /// Number of codes read of an unfinished character.
+    priv length: u64
+}
+
+/// Position among the three continuations.
+priv fn NodeContinuation.slot(continuation: NodeContinuation) -> u64 {
+    match continuation {
+        .Anything => 0
+        .OnlyDup => 1
+        .NoDup => 2
+    }
+}
+
+priv fn BeamKey.index(key: BeamKey) -> u64 {
+    let slot = key.continuation.slot()
+    let group = if key.use_dawgs { slot + 3 } else { slot }
+    group * LENGTH_COUNT + key.length
+}
+
+priv fn BeamKey.from_index(index: u64) -> BeamKey {
+    let group = index / LENGTH_COUNT
+    BeamKey {
+        use_dawgs: group >= 3
+        continuation: match group % 3 {
+            0 => .Anything
+            1 => .OnlyDup
+            _ => .NoDup
+        }
+        length: index % LENGTH_COUNT
+    }
+}
+
+/// The surviving paths of all timesteps. Nodes only ever point back, so one growing array holds
+/// them all.
+priv struct Lattice {
+    priv nodes: Vec<BeamNode>
+    /// For each timestep, where each beam starts in `nodes`, then where the last one ends.
+    priv bounds: Vec<u32>
+    /// Dictionary states, shared by the nodes that refer to them.
+    priv dawg_arena: Vec<Vec<tess.dict.DawgPosition>>
+    /// Beams of the timestep being decoded.
+    priv heaps: Vec<MinHeap<BeamNode>>
+    /// Best node of this timestep from which a dictionary word may start, by continuation. Only
+    /// one enters the beam, since all of them lead to the same words.
+    priv initial: [Option<BeamNode>; 3]
+    /// Dictionary state being computed.
+    priv reached: Vec<tess.dict.DawgPosition>
+}
+
+priv fn new_lattice() -> Lattice {
+    Lattice {
+        nodes: []
+        bounds: []
+        dawg_arena: []
+        heaps: [heap_new() for _ in 0..BEAM_COUNT]
+        initial: [.None; 3]
+        reached: []
+    }
+}
+
+priv fn Lattice.clear(mut lattice: Lattice, context: BeamContext) {
+    lattice.nodes.clear()
+    lattice.bounds.clear()
+    lattice.dawg_arena.clear()
+    if context.use_dict {
+        lattice.dawg_arena.push(context.dict.init_active_dawgs(false))
+    }
+}
+
+/// Range in `nodes` of beam `index` at timestep `t`.
+priv fn Lattice.beam_range(lattice: Lattice, t: u64, index: u64) -> (u32, u32) {
+    let at = t * BOUNDS_PER_STEP + index
+    (lattice.bounds[at], lattice.bounds[at + 1])
+}
+
+/// Extends all paths by the next timestep (`DecodeStep`).
+priv fn Lattice.decode_step(
+    mut lattice: Lattice,
+    context: BeamContext,
+    top: TopCodes,
+    outputs: [f32],
+) {
+    lattice.initial = [.None; 3]
+    if lattice.bounds.is_empty() {
+        let start = BeamKey { use_dawgs: false, continuation: .Anything, length: 0 }
+        lattice.continue_context(context, top, outputs, .Top2, .None, start)
+        if context.use_dict {
+            let dict_start = BeamKey { use_dawgs: true, ..start }
+            lattice.continue_context(context, top, outputs, .Top2, .None, dict_start)
+        }
+    } else {
+        let before = lattice.bounds.len() / BOUNDS_PER_STEP - 1
+        // The best outputs may include no legal code at all. Only then look further down.
+        for tier in [TopNState.Top2, .TopN, .AlsoRan] {
+            for index in 0..BEAM_COUNT {
+                let (start, end) = lattice.beam_range(before, index)
+                let key = BeamKey.from_index(index)
+                for back in 0..end - start {
+                    lattice.continue_context(context, top, outputs, tier, .Some(end - 1 - back), key)
+                }
+            }
+            if lattice.has_open_path() {
+                break
+            }
+        }
+        for continuation in [NodeContinuation.Anything, .OnlyDup, .NoDup] {
+            if lattice.initial[continuation.slot()] is .Some(node) {
+                lattice.push_heap_if_better(
+                    BeamKey { use_dawgs: true, continuation, length: 0 },
+                    node,
+                )
+            }
+        }
+    }
+    for index in 0..BEAM_COUNT {
+        lattice.bounds.push(lattice.nodes.len().to_u32())
+        for node in lattice.heaps[index].items {
+            lattice.nodes.push(node)
+        }
+        lattice.heaps[index].items.clear()
+    }
+    lattice.bounds.push(lattice.nodes.len().to_u32())
+}
+
+/// True if the current timestep has a node that anything may follow.
+priv fn Lattice.has_open_path(lattice: Lattice) -> bool {
+    for index in 0..BEAM_COUNT {
+        if BeamKey.from_index(index).continuation is .Anything && !lattice.heaps[index].items.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// The codes read so far of the unfinished character ending at `prev`, or `.None` if the path
+/// does not hold `length` codes.
+priv fn Lattice.open_codes(
+    lattice: Lattice,
+    context: BeamContext,
+    prev: Option<u32>,
+    length: u64,
+) -> Option<tess.data.RecodedKey> {
+    let codes: [i32; 9] = [0; 9]
+    let cursor = prev
+    for back in 0..length {
+        let found: Option<BeamNode> = .None
+        while found.is_none() {
+            let .Some(at) = cursor else {
+                return .None
+            }
+            let node = lattice.nodes[at.to_u64()]
+            if !node.duplicate && node.code != context.null_char {
+                found = .Some(node)
+            }
+            cursor = node.prev
+        }
+        if found is .Some(node) {
+            codes[length - 1 - back] = node.code.to_i32()
+        }
+    }
+    let key = tess.data.RecodedKey.empty()
+    for i in 0..length {
+        let .Some(longer) = key.with_pushed(codes[i]) else {
+            return .None
+        }
+        key = longer
+    }
+    .Some(key)
+}
+
+/// Adds every legal continuation of `prev` whose output ranks in `tier` (`ContinueContext`).
+/// `key` is the beam that holds `prev`.
+priv fn Lattice.continue_context(
+    mut lattice: Lattice,
+    context: BeamContext,
+    top: TopCodes,
+    outputs: [f32],
+    tier: TopNState,
+    prev: Option<u32>,
+    key: BeamKey,
+) {
+    let .Some(prefix) = lattice.open_codes(context, prev, key.length) else {
+        return
+    }
+    let null_probability = outputs[context.null_char.to_u64()]
+    let before: Option<BeamNode> = match prev {
+        .Some(at) => .Some(lattice.nodes[at.to_u64()])
+        .None => .None
+    }
+    // With CTC, reading a code twice in a row only repeats it.
+    let repeated: Option<u32> = .None
+    if before is .Some(node) && !context.is_simple_text {
+        repeated = .Some(node.code)
+        let is_null = node.code == context.null_char
+        if top.states[node.code.to_u64()] == tier {
+            let probability = outputs[node.code.to_u64()]
+            if !(key.continuation is .NoDup) {
+                let certainty = context.certainty_of(probability)
+                let next = lattice.follow(context, prev, node.code, node.unichar_id, certainty, true)
+                lattice.push_dup_or_no_dawg_if_better(
+                    context,
+                    BeamKey { continuation: .Anything, ..key },
+                    next,
+                )
+            }
+            if key.continuation is .Anything && tier is .Top2 && !is_null {
+                let certainty = context.certainty_of(probability + null_probability)
+                let next = lattice.follow(context, prev, node.code, node.unichar_id, certainty, true)
+                lattice.push_dup_or_no_dawg_if_better(
+                    context,
+                    BeamKey { continuation: .NoDup, ..key },
+                    next,
+                )
+            }
+        }
+        if key.continuation is .OnlyDup {
+            return
+        }
+        if !is_null && key.length > 0 && top.states[context.null_char.to_u64()] == tier {
+            // Nulls may fall between the codes of one character.
+            let certainty = context.certainty_of(null_probability)
+            let next = lattice.follow(context, prev, context.null_char, .None, certainty, false)
+            lattice.push_dup_or_no_dawg_if_better(
+                context,
+                BeamKey { continuation: .Anything, ..key },
+                next,
+            )
+        }
+    }
+    if context.recoder.final_codes(prefix) is .Some(codes) {
+        for raw_code in codes {
+            let code = raw_code.to_u32()
+            if top.states[code.to_u64()] != tier || repeated == .Some(code) {
+                continue
+            }
+            let is_null = code == context.null_char
+            let certainty = context.certainty_of(outputs[code.to_u64()])
+            if certainty < MIN_CERTAINTY && !is_null {
+                continue
+            }
+            let unichar_id: Option<u32> = .None
+            if !(is_null && key.length == 0) {
+                if prefix.with_pushed(raw_code) is .Some(full) {
+                    unichar_id = context.recoder.decode(full)
+                }
+            }
+            if !context.is_enabled(unichar_id) {
+                continue
+            }
+            let use_dawgs = key.use_dawgs
+            let next = NewUnichar { code, unichar_id, certainty, use_dawgs, continuation: .Anything }
+            lattice.continue_unichar(context, prev, next)
+            if tier is .Top2 && !is_null {
+                let sum = shared_probability(context, top, outputs, before, key, code)
+                let shared = NewUnichar {
+                    certainty: context.certainty_of(sum)
+                    continuation: .OnlyDup
+                    ..next
+                }
+                lattice.continue_unichar(context, prev, shared)
+            }
+        }
+    }
+    if context.recoder.next_codes(prefix) is .Some(codes) {
+        for raw_code in codes {
+            let code = raw_code.to_u32()
+            if top.states[code.to_u64()] != tier || repeated == .Some(code) {
+                continue
+            }
+            let longer = BeamKey { continuation: .Anything, length: key.length + 1, ..key }
+            let certainty = context.certainty_of(outputs[code.to_u64()])
+            let next = lattice.follow(context, prev, code, .None, certainty, false)
+            lattice.push_dup_or_no_dawg_if_better(context, longer, next)
+            if tier is .Top2 && code != context.null_char {
+                let sum = shared_probability(context, top, outputs, before, key, code)
+                let shared = lattice.follow(context, prev, code, .None, context.certainty_of(sum), false)
+                lattice.push_dup_or_no_dawg_if_better(
+                    context,
+                    BeamKey { continuation: .OnlyDup, ..longer },
+                    shared,
+                )
+            }
+        }
+    }
+}
+
+/// Probability of `code` or null, or of the code before it if those two are the most likely.
+priv fn shared_probability(
+    context: BeamContext,
+    top: TopCodes,
+    outputs: [f32],
+    before: Option<BeamNode>,
+    key: BeamKey,
+    code: u32,
+) -> f32 {
+    let sum = outputs[code.to_u64()] + outputs[context.null_char.to_u64()]
+    if before is .Some(node) && key.continuation is .Anything && node.code != context.null_char
+        && are_top_two(top, node.code, code) {
+        sum += outputs[node.code.to_u64()]
+    }
+    sum
+}
+
+/// A character to add to a path.
+@derive(Copy)
+priv struct NewUnichar {
+    priv code: u32
+    /// `.None` for a null.
+    priv unichar_id: Option<u32>
+    priv certainty: f32
+    priv use_dawgs: bool
+    priv continuation: NodeContinuation
+}
+
+/// Adds a finished character to the beams it qualifies for (`ContinueUnichar`).
+priv fn Lattice.continue_unichar(
+    mut lattice: Lattice,
+    context: BeamContext,
+    prev: Option<u32>,
+    next: NewUnichar,
+) {
+    let is_certain = next.certainty > context.worst_dict_cert.to_f32()
+    if next.use_dawgs {
+        if is_certain {
+            lattice.continue_dawg(context, prev, next)
+        }
+        return
+    }
+    let outside = next.certainty * context.dict_ratio.to_f32()
+    let node = lattice.follow(context, prev, next.code, next.unichar_id, outside, false)
+    let key = BeamKey { use_dawgs: false, continuation: next.continuation, length: 0 }
+    lattice.push_heap_if_better(key, node)
+    let .Some(unichar_id) = next.unichar_id else {
+        return
+    }
+    // Any place where a word can start is a way into the dictionary.
+    if !context.use_dict {
+        return
+    }
+    if unichar_id == tess.data.UNICHAR_SPACE {
+        if is_certain {
+            // This space also counts toward the dictionary word after it, so it is not scored
+            // as text outside the dictionary. The nulls before it already were: `NoPerm` tells
+            // `extract_path_as_unichar_ids` to leave them out of the space's certainty.
+            let space = lattice.follow(context, prev, next.code, next.unichar_id, next.certainty, false)
+            lattice.push_initial_dawg_if_better(
+                next.continuation,
+                BeamNode { permuter: .NoPerm, ..space },
+            )
+        }
+    } else if !context.dict.is_spaced(unichar_id) {
+        lattice.push_initial_dawg_if_better(next.continuation, node)
+    }
+}
+
+/// Adds a character if it continues or starts a dictionary word (`ContinueDawg`).
+priv fn Lattice.continue_dawg(
+    mut lattice: Lattice,
+    context: BeamContext,
+    prev: Option<u32>,
+    next: NewUnichar,
+) {
+    let inside = BeamKey { use_dawgs: true, continuation: next.continuation, length: 0 }
+    let outside = BeamKey { use_dawgs: false, ..inside }
+    let base = lattice.follow(context, prev, next.code, next.unichar_id, next.certainty, false)
+    let .Some(unichar_id) = next.unichar_id else {
+        lattice.push_heap_if_better(inside, BeamNode { permuter: .NoPerm, ..base })
+        return
+    }
+    // Skip the dictionary lookup if the node could not enter either beam.
+    if !lattice.accepts(inside, base.score) && !lattice.accepts(outside, base.score) {
+        return
+    }
+    let before = lattice.last_unichar(prev)
+    if unichar_id == tess.data.UNICHAR_SPACE {
+        if before is .Some(word) && word.end_of_word {
+            let space = BeamNode { permuter: word.permuter, ..base }
+            lattice.push_initial_dawg_if_better(next.continuation, space)
+            lattice.push_heap_if_better(outside, space)
+        }
+        return
+    }
+    let is_word_start = true
+    let dawgs_idx = INITIAL_DAWGS
+    if before is .Some(word) {
+        let last_id = word.unichar_id ?? tess.data.UNICHAR_SPACE
+        if word.start_of_dawg && last_id != tess.data.UNICHAR_SPACE && context.dict.is_spaced(last_id)
+            && context.dict.is_spaced(unichar_id) {
+            return
+        }
+        let .Some(active) = word.dawgs_idx else {
+            return
+        }
+        dawgs_idx = active
+        is_word_start = word.start_of_dawg
+    }
+    let verdict = context.dict.def_letter_is_okay(
+        lattice.dawg_arena[dawgs_idx.to_u64()],
+        .NoPerm,
+        unichar_id,
+        false,
+        mut lattice.reached,
+    )
+    if verdict.permuter is .NoPerm {
+        return
+    }
+    let word = BeamNode {
+        permuter: verdict.permuter
+        start_of_word: is_word_start
+        end_of_word: verdict.valid_end
+        ..base
+    }
+    if lattice.accepts(inside, base.score) {
+        let slot = lattice.dawg_arena.len().to_u32()
+        lattice.dawg_arena.push(std.mem.take(mut lattice.reached))
+        lattice.push_heap_if_better(inside, BeamNode { dawgs_idx: .Some(slot), ..word })
+    }
+    if verdict.valid_end && !context.dict.is_spaced_language() {
+        // Without spaces, the next word may start right away, in or out of the dictionary.
+        lattice.push_initial_dawg_if_better(next.continuation, word)
+        lattice.push_heap_if_better(outside, word)
+    }
+}
+
+/// Last node at or before `at` that completes a character.
+priv fn Lattice.last_unichar(lattice: Lattice, at: Option<u32>) -> Option<BeamNode> {
+    let cursor = at
+    while cursor is .Some(index) {
+        let node = lattice.nodes[index.to_u64()]
+        if node.unichar_id.is_some() && !node.duplicate {
+            return .Some(node)
+        }
+        cursor = node.prev
+    }
+    .None
+}
+
+/// Builds a node after `prev`, outside of any word.
+priv fn Lattice.follow(
+    lattice: Lattice,
+    context: BeamContext,
+    prev: Option<u32>,
+    code: u32,
+    unichar_id: Option<u32>,
+    certainty: f32,
+    duplicate: bool,
+) -> BeamNode {
+    let score = certainty
+    let code_hash: u64 = 0
+    if prev is .Some(at) {
+        let before = lattice.nodes[at.to_u64()]
+        score += before.score
+        code_hash = before.code_hash
+    }
+    if !duplicate && code != context.null_char {
+        code_hash = compute_code_hash(code_hash, code, context.recoder.code_range())
+    }
+    BeamNode {
+        code
+        unichar_id
+        permuter: .TopChoice
+        start_of_dawg: false
+        start_of_word: false
+        end_of_word: false
+        duplicate
+        certainty
+        score
+        prev
+        dawgs_idx: .None
+        code_hash
+    }
+}
+
+/// Appends `code` to a path's hash (`ComputeCodeHash`).
+@overflow(wrap)
+priv fn compute_code_hash(hash: u64, code: u32, code_range: i32) -> u64 {
+    let classes = code_range.to_u64()
+    let carry = ((hash >> 32) * classes) >> 32
+    hash * classes + carry + code.to_u64()
+}
+
+/// Keeps `node` if no better one starts a dictionary word at this timestep
+/// (`PushInitialDawgIfBetter`).
+priv fn Lattice.push_initial_dawg_if_better(
+    mut lattice: Lattice,
+    continuation: NodeContinuation,
+    node: BeamNode,
+) {
+    let slot = continuation.slot()
+    if lattice.initial[slot] is .Some(best) && node.score <= best.score {
+        return
+    }
+    lattice.initial[slot] = .Some(BeamNode {
+        start_of_dawg: true
+        dawgs_idx: .Some(INITIAL_DAWGS)
+        ..node
+    })
+}
+
+/// Adds a duplicate or part of a character (`PushDupOrNoDawgIfBetter`). `node` holds its plain
+/// certainty.
+priv fn Lattice.push_dup_or_no_dawg_if_better(
+    mut lattice: Lattice,
+    context: BeamContext,
+    key: BeamKey,
+    node: BeamNode,
+) {
+    let permuter: tess.dict.PermuterKind = if key.use_dawgs { .NoPerm } else { .TopChoice }
+    let before: f32 = 0.0
+    if node.prev is .Some(at) {
+        permuter = lattice.nodes[at.to_u64()].permuter
+        before = lattice.nodes[at.to_u64()].score
+    }
+    if key.use_dawgs {
+        if node.certainty > context.worst_dict_cert.to_f32() {
+            lattice.push_heap_if_better(key, BeamNode { permuter, ..node })
+        }
+        return
+    }
+    let certainty = node.certainty * context.dict_ratio.to_f32()
+    if certainty >= MIN_CERTAINTY || node.code == context.null_char {
+        lattice.push_heap_if_better(
+            key,
+            BeamNode { permuter, certainty, score: certainty + before, ..node },
+        )
+    }
+}
+
+/// True if a node with this score would enter the beam.
+priv fn Lattice.accepts(lattice: Lattice, key: BeamKey, score: f32) -> bool {
+    heap_accepts(lattice.heaps[key.index()], BEAM_WIDTHS[key.length], score)
+}
+
+/// Adds `node` if its beam has room or a worse entry (`PushHeapIfBetter`). If the beam already
+/// holds a path that reads the same, only the better of the two stays.
+priv fn Lattice.push_heap_if_better(mut lattice: Lattice, key: BeamKey, node: BeamNode) {
+    if !lattice.accepts(key, node.score) {
+        return
+    }
+    if !update_heap_if_matched(mut lattice.heaps[key.index()], node) {
+        heap_push(mut lattice.heaps[key.index()], BEAM_WIDTHS[key.length], node)
+    }
+}
+
+/// Returns true if `heap` holds a path that reads the same as `node`, after putting `node` in its
+/// place if that is better (`UpdateHeapIfMatched`).
+priv fn update_heap_if_matched(mut heap: MinHeap<BeamNode>, node: BeamNode) -> bool {
+    for i in 0..heap.items.len() {
+        let held = heap.items[i]
+        if held.code == node.code && held.code_hash == node.code_hash && held.permuter == node.permuter
+            && held.start_of_dawg == node.start_of_dawg {
+            if node.score > held.score {
+                heap_replace(mut heap, i, node)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Positions of the last nodes of the best and second-best path. A path in the dictionary must
+/// end on a word or a space, and a path that still owes a duplicate does not count.
+priv fn Lattice.best_ends(lattice: Lattice, context: BeamContext) -> (Option<u32>, Option<u32>) {
+    let best: Option<(u32, f32)> = .None
+    let second: Option<(u32, f32)> = .None
+    if lattice.bounds.is_empty() {
+        return (.None, .None)
+    }
+    let last = lattice.bounds.len() / BOUNDS_PER_STEP - 1
+    for continuation in [NodeContinuation.Anything, .NoDup] {
+        for use_dawgs in [false, true] {
+            let index = BeamKey { use_dawgs, continuation, length: 0 }.index()
+            let (start, end) = lattice.beam_range(last, index)
+            for at in start..end {
+                if use_dawgs && !lattice.ends_on_word(at) {
+                    continue
+                }
+                let score = lattice.nodes[at.to_u64()].score
+                if !is_at_least(best, score) {
+                    second = best
+                    best = .Some((at, score))
+                } else if !is_at_least(second, score) {
+                    second = .Some((at, score))
+                }
+            }
+        }
+    }
+    (position_in(best), position_in(second))
+}
+
+/// True if `found` is at least as good as `score`.
+priv fn is_at_least(found: Option<(u32, f32)>, score: f32) -> bool {
+    match found {
+        .Some(entry) => score <= entry.1
+        .None => false
+    }
+}
+
+priv fn position_in(found: Option<(u32, f32)>) -> Option<u32> {
+    match found {
+        .Some(entry) => .Some(entry.0)
+        .None => .None
+    }
+}
+
+/// True if the last character up to `at` is a space or may end a dictionary word.
+priv fn Lattice.ends_on_word(lattice: Lattice, at: u32) -> bool {
+    match lattice.last_unichar(.Some(at)) {
+        .Some(node) => node.end_of_word || node.unichar_id == .Some(tess.data.UNICHAR_SPACE)
+        .None => false
+    }
+}
+
+/// The last `limit` nodes of the path ending at `end`, in order.
+priv fn Lattice.extract_path(lattice: Lattice, end: Option<u32>, limit: u64) -> Vec<BeamNode> {
+    let path: Vec<BeamNode> = []
+    let cursor = end
+    while path.len() < limit && cursor is .Some(at) {
+        let node = lattice.nodes[at.to_u64()]
+        path.push(node)
+        cursor = node.prev
+    }
+    path.reverse()
+    path
+}
+
+/// Adds to `choices` the best reading of each symbol's timesteps taken alone, and to `excluded`
+/// the codes it used.
+priv fn Lattice.collect_choices(
+    lattice: Lattice,
+    context: BeamContext,
+    symbols: [BeamSymbol],
+    mut choices: Vec<Vec<BeamChoice>>,
+    mut excluded: Vec<Vec<u32>>,
+) {
+    if lattice.bounds.is_empty() {
+        return
+    }
+    for i in 0..symbols.len() {
+        let span = symbols[i].right - symbols[i].left
+        if span == 0 {
+            continue
+        }
+        // The reference looks only at the first beam, which holds finished characters outside
+        // the dictionary.
+        let (start, end) = lattice.beam_range(symbols[i].right - 1, 0)
+        let best: Option<(u32, f32)> = .None
+        for at in start..end {
+            let score = lattice.nodes[at.to_u64()].score
+            if !is_at_least(best, score) && lattice.has_character(context, at, span) {
+                best = .Some((at, score))
+            }
+        }
+        if best.is_none() {
+            continue
+        }
+        let path = lattice.extract_path(position_in(best), span)
+        let found: Option<BeamChoice> = .None
+        for symbol in extract_path_as_unichar_ids(path) {
+            let is_better = match found {
+                .Some(kept) => symbol.rating < kept.rating
+                .None => true
+            }
+            if is_better {
+                found = .Some(BeamChoice { unichar_id: symbol.unichar_id, rating: symbol.rating })
+            }
+        }
+        if found is .Some(choice) {
+            choices[i].push(choice)
+            for node in path {
+                if node.code != context.null_char && !excluded[i].contains(node.code) {
+                    excluded[i].push(node.code)
+                }
+            }
+        }
+    }
+}
+
+/// True if one of the last `span` nodes up to `at` completes a character.
+priv fn Lattice.has_character(lattice: Lattice, context: BeamContext, at: u32, span: u64) -> bool {
+    lattice.extract_path(.Some(at), span)
+        .any { node => node.code != context.null_char && node.unichar_id.is_some() }
+}
+
+/// Log of a probability with the search's offset.
+@inline
+priv fn BeamContext.certainty_of(context: BeamContext, probability: f32) -> f32 {
+    (prob_to_certainty(probability).to_f64() + context.cert_offset).to_f32()
+}
+
+/// True unless the white- or blacklist bars this character.
+priv fn BeamContext.is_enabled(context: BeamContext, unichar_id: Option<u32>) -> bool {
+    match (unichar_id, context.enabled) {
+        (.Some(id), .Some(enabled)) => id.to_u64() < enabled.len() && enabled[id.to_u64()]
+        _ => true
+    }
+}
