@@ -1,0 +1,78 @@
+namespace tess.img
+
+test "gray image png round-trip, invert, rotate, clip, and scale" {
+    let raw: Vec<u8> = [
+        0u8, 64, 128, 255,
+        32, 96, 160, 224,
+        64, 128, 192, 255,
+        0, 0, 255, 255,
+    ]
+    let img = GrayImage.from_raw(4, 4, move raw)?
+    assert img.pixel(0, 0) == 0u8
+    assert img.pixel(3, 0) == 255u8
+
+    // PNG round-trip via Blood's `image` package.
+    let png = img.encode_png()?
+    let decoded = GrayImage.decode(png)?
+    assert decoded.width == 4 && decoded.height == 4
+    assert decoded.pixels.len() == 16
+    assert decoded.pixel(1, 0) == 64u8
+    assert decoded.pixel(2, 1) == 160u8
+
+    // Invert and rotate 180.
+    let inv = img.inverted()
+    assert inv.pixel(0, 0) == 255u8
+    assert inv.pixel(3, 0) == 0u8
+    let rot180 = img.rotated_180()
+    assert rot180.pixel(0, 0) == 255u8
+    assert rot180.pixel(3, 3) == 0u8
+
+    // Orthogonal 90-degree clockwise rotation (4 times returns to identity).
+    let r90 = img.rotated_orth(1)
+    assert r90.pixel(3, 0) == 0u8
+    assert r90.pixel(0, 0) == 0u8
+    assert r90.pixel(0, 3) == 255u8
+    let r360 = r90.rotated_orth(1).rotated_orth(1).rotated_orth(1)
+    assert r360.pixels == img.pixels
+
+    // Clip.
+    let sub = img.clipped(Rect { x: 1, y: 1, width: 2, height: 2 })?
+    assert sub.width == 2 && sub.height == 2
+    assert sub.pixel(0, 0) == 96u8
+    assert sub.pixel(1, 1) == 192u8
+
+    // 2x area-map downscale of a 4x4 checkerboard/gradient.
+    let half = img.scaled(0.5f32, 0.5f32)?
+    assert half.width == 2 && half.height == 2
+    // Top-left 2x2 block average: (0 + 64 + 32 + 96) / 4 = 48.
+    assert half.pixel(0, 0) == 48u8
+
+    // 2x bilinear upscale.
+    let dbl = half.scaled(2.0f32, 2.0f32)?
+    assert dbl.width == 4 && dbl.height == 4
+}
+
+test "pgm binary and ascii decode" {
+    let p5 = std.bytes.Bytes.new()
+    p5.push_str("P5\n# comment\n2 2\n255\n")
+    p5.push_byte(10u8)
+    p5.push_byte(20u8)
+    p5.push_byte(30u8)
+    p5.push_byte(40u8)
+    let img5 = GrayImage.decode(p5)?
+    assert img5.width == 2 && img5.height == 2
+    assert img5.pixel(0, 0) == 10u8 && img5.pixel(1, 1) == 40u8
+
+    let p2 = "P2\n2 2\n255\n10 20\n30 40\n"
+    let img2 = GrayImage.decode(p2)?
+    assert img2.pixels == img5.pixels
+}
+
+test "rejects invalid dimensions and scale" {
+    let bad_raw = try GrayImage.from_raw(2, 2, [0u8, 1, 2])
+    assert bad_raw is .Err(.BufferSizeMismatch { .. })
+
+    let ok = GrayImage.filled(2, 2, 128u8)?
+    let bad_scale = try ok.scaled(0.0f32, 1.0f32)
+    assert bad_scale is .Err(.InvalidScale)
+}

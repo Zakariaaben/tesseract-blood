@@ -1,0 +1,9 @@
+/// Pure-Blood image representation, decoding (via `image` + PGM), and
+/// Leptonica-equivalent image operations used by Tesseract.
+Package {
+    name: "tess.img"
+    src: "."
+    caps: []
+    deps: [Dep { name: "image", source: .Blood }]
+    test_caps: [.Fs]
+}

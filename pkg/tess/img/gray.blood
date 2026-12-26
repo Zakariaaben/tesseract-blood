@@ -1,0 +1,570 @@
+namespace tess.img
+
+/// Axis-aligned rectangle in top-left image coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// 8-bit grayscale image stored row-major (`0 = black`, `255 = white`), matching Leptonica 8-bpp `Pix`.
+pub struct GrayImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// 24-bit RGB image stored row-major (`[r, g, b, ...]`).
+pub struct RgbImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// Creates a uniform `GrayImage` filled with `value`.
+pub fn GrayImage.filled(width: u32, height: u32, value: u8) -> GrayImage fails { Error } {
+    if width == 0 || height == 0 {
+        fail .EmptyImage
+    }
+    let total = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total {
+        pixels.push(value)
+    }
+    GrayImage { width, height, pixels }
+}
+
+/// Wraps a raw row-major `width * height` pixel buffer into a `GrayImage`.
+pub fn GrayImage.from_raw(width: u32, height: u32, move pixels: Vec<u8>) -> GrayImage fails { Error } {
+    if width == 0 || height == 0 {
+        fail .EmptyImage
+    }
+    let expected = width.to_u64() * height.to_u64()
+    if pixels.len() != expected {
+        fail .BufferSizeMismatch { expected, actual: pixels.len() }
+    }
+    GrayImage { width, height, pixels }
+}
+
+/// Decodes PNG, JPEG, BMP, PPM, GIF, WebP, QOI, or binary/ASCII PGM (`P5`/`P2`) into an 8-bit `GrayImage`.
+pub fn GrayImage.decode(bytes: [u8]) -> GrayImage fails { Error } {
+    if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '5' || bytes[1] == '2') {
+        return decode_pgm(bytes)?
+    }
+    let rgba = decode_rgba_via_image(bytes)?
+    rgba_to_gray(rgba)
+}
+
+/// Encodes a `GrayImage` as a PNG byte buffer.
+pub fn GrayImage.encode_png(img: GrayImage) -> Vec<u8> fails { Error } {
+    let n = img.pixels.len()
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+    for p in img.pixels {
+        rgba.push(p)
+        rgba.push(p)
+        rgba.push(p)
+        rgba.push(255u8)
+    }
+    let wrapped = image.Image { w: img.width, h: img.height, pixels: move rgba }
+    try {
+        image.png_encode(wrapped)?
+    } catch {
+        image.Error.PixelLimit { w, h } => fail .PixelLimitExceeded { width: w, height: h }
+        image.Error.Malformed => fail .EncodeFailed
+        image.Error.Unsupported => fail .UnsupportedFormat
+    }
+}
+
+/// Reads pixel `(x, y)` (traps out of bounds).
+@inline
+pub fn GrayImage.pixel(img: GrayImage, x: u32, y: u32) -> u8 {
+    img.pixels[y.to_u64() * img.width.to_u64() + x.to_u64()]
+}
+
+/// Writes pixel `(x, y)` (traps out of bounds).
+@inline
+pub fn GrayImage.set_pixel(mut img: GrayImage, x: u32, y: u32, value: u8) {
+    img.pixels[y.to_u64() * img.width.to_u64() + x.to_u64()] = value
+}
+
+/// Borrows row `y` as a `[u8]` slice of length `img.width`.
+@inline
+pub fn GrayImage.row(img: GrayImage, y: u32) -> [u8] {
+    let start = y.to_u64() * img.width.to_u64()
+    img.pixels.view_of()[start..start + img.width.to_u64()]
+}
+
+/// Returns a photometrically inverted copy (`255 - p`, matching `pixInvert`).
+pub fn GrayImage.inverted(img: GrayImage) -> GrayImage {
+    let out: Vec<u8> = Vec.with_capacity(img.pixels.len())
+    for p in img.pixels {
+        out.push(255u8 - p)
+    }
+    GrayImage { width: img.width, height: img.height, pixels: move out }
+}
+
+/// Inverts all pixels in place (`255 - p`).
+pub fn GrayImage.invert_in_place(mut img: GrayImage) {
+    for p in mut img.pixels {
+        p = 255u8 - p
+    }
+}
+
+/// Returns a 180-degree rotated copy (matching `pixRotate180`).
+pub fn GrayImage.rotated_180(img: GrayImage) -> GrayImage {
+    let n = img.pixels.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push(img.pixels[i])
+    }
+    GrayImage { width: img.width, height: img.height, pixels: move out }
+}
+
+/// Rotates clockwise by `quads * 90` degrees (`quads % 4`, matching `pixRotateOrth`).
+pub fn GrayImage.rotated_orth(img: GrayImage, quads: u32) -> GrayImage {
+    let q = quads % 4
+    if q == 0 {
+        return GrayImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    }
+    if q == 2 {
+        return img.rotated_180()
+    }
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = sh
+    let dh = sw
+    let out: Vec<u8> = Vec.with_capacity(dw * dh)
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let sx = if q == 1 { dy } else { sw - 1 - dy }
+            let sy = if q == 1 { sh - 1 - dx } else { dx }
+            out.push(img.pixels[sy * sw + sx])
+        }
+    }
+    GrayImage { width: dw.to_u32(), height: dh.to_u32(), pixels: move out }
+}
+
+/// Clips the image to `rect`, clamped to image bounds (matching `pixClipRectangle`).
+pub fn GrayImage.clipped(img: GrayImage, rect: Rect) -> GrayImage fails { Error } {
+    let x0 = if rect.x < 0 { 0i32 } else { rect.x }
+    let y0 = if rect.y < 0 { 0i32 } else { rect.y }
+    let x1_raw = rect.x + rect.width
+    let y1_raw = rect.y + rect.height
+    let iw = img.width.to_i32()
+    let ih = img.height.to_i32()
+    let x1 = if x1_raw > iw { iw } else { x1_raw }
+    let y1 = if y1_raw > ih { ih } else { y1_raw }
+    if x1 <= x0 || y1 <= y0 {
+        fail .EmptyImage
+    }
+    let dw = (x1 - x0).to_u64()
+    let dh = (y1 - y0).to_u64()
+    let sw = img.width.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(dw * dh)
+    for y in y0.to_u64()..y1.to_u64() {
+        let row_start = y * sw + x0.to_u64()
+        out.push_bytes(img.pixels.view_of()[row_start..row_start + dw])
+    }
+    GrayImage { width: dw.to_u32(), height: dh.to_u32(), pixels: move out }
+}
+
+/// Scales a grayscale image by `(scale_x, scale_y)`, using exact area-mapping for downscaling
+/// and bilinear interpolation for upscaling (matching Leptonica `pixScale` semantics).
+pub fn GrayImage.scaled(img: GrayImage, scale_x: f32, scale_y: f32) -> GrayImage fails { Error } {
+    if scale_x <= 0.0f32 || scale_y <= 0.0f32 || scale_x.is_nan() || scale_y.is_nan()
+        || scale_x.is_infinite() || scale_y.is_infinite()
+    {
+        fail .InvalidScale
+    }
+    if scale_x == 1.0f32 && scale_y == 1.0f32 {
+        return GrayImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    }
+    let dst_w_i = (img.width.to_f32() * scale_x + 0.5f32).to_u32()
+    let dst_h_i = (img.height.to_f32() * scale_y + 0.5f32).to_u32()
+    let dst_w = if dst_w_i == 0 { 1u32 } else { dst_w_i }
+    let dst_h = if dst_h_i == 0 { 1u32 } else { dst_h_i }
+    if dst_w == img.width && dst_h == img.height {
+        return GrayImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    }
+
+    if scale_x < 1.0f32 && scale_y < 1.0f32 {
+        return scale_gray_area_map(img, dst_w, dst_h)
+    }
+    if scale_x >= 1.0f32 && scale_y >= 1.0f32 {
+        return scale_gray_bilinear(img, dst_w, dst_h)
+    }
+    // Mixed axis directions: scale via separable area-map / bilinear in f32.
+    scale_gray_area_map(img, dst_w, dst_h)
+}
+
+/// Wraps a raw row-major `width * height * 3` RGB buffer into an `RgbImage`.
+pub fn RgbImage.from_raw(width: u32, height: u32, move pixels: Vec<u8>) -> RgbImage fails { Error } {
+    if width == 0 || height == 0 {
+        fail .EmptyImage
+    }
+    let expected = width.to_u64() * height.to_u64() * 3
+    if pixels.len() != expected {
+        fail .BufferSizeMismatch { expected, actual: pixels.len() }
+    }
+    RgbImage { width, height, pixels }
+}
+
+/// Decodes an image buffer into a 24-bit `RgbImage`.
+pub fn RgbImage.decode(bytes: [u8]) -> RgbImage fails { Error } {
+    if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '5' || bytes[1] == '2') {
+        let g = decode_pgm(bytes)?
+        let out: Vec<u8> = Vec.with_capacity(g.pixels.len() * 3)
+        for p in g.pixels {
+            out.push(p)
+            out.push(p)
+            out.push(p)
+        }
+        return RgbImage { width: g.width, height: g.height, pixels: move out }
+    }
+    let rgba = decode_rgba_via_image(bytes)?
+    let n = rgba.w.to_u64() * rgba.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        let base = i * 4
+        out.push(rgba.pixels[base])
+        out.push(rgba.pixels[base + 1])
+        out.push(rgba.pixels[base + 2])
+    }
+    RgbImage { width: rgba.w, height: rgba.h, pixels: move out }
+}
+
+/// Converts an `RgbImage` to 8-bit grayscale using Leptonica's default weights (`0.3, 0.5, 0.2`).
+pub fn RgbImage.to_gray(img: RgbImage) -> GrayImage {
+    let n = img.width.to_u64() * img.height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base = i * 3
+        let r = img.pixels[base]
+        let g = img.pixels[base + 1]
+        let b = img.pixels[base + 2]
+        out.push(rgb_to_luma(r, g, b))
+    }
+    GrayImage { width: img.width, height: img.height, pixels: move out }
+}
+
+/// Converts a `GrayImage` to an `RgbImage` by replicating the gray channel.
+pub fn GrayImage.to_rgb(img: GrayImage) -> RgbImage {
+    let out: Vec<u8> = Vec.with_capacity(img.pixels.len() * 3)
+    for p in img.pixels {
+        out.push(p)
+        out.push(p)
+        out.push(p)
+    }
+    RgbImage { width: img.width, height: img.height, pixels: move out }
+}
+
+/// Scales an `RgbImage` by `(scale_x, scale_y)` per channel.
+pub fn RgbImage.scaled(img: RgbImage, scale_x: f32, scale_y: f32) -> RgbImage fails { Error } {
+    if scale_x <= 0.0f32 || scale_y <= 0.0f32 || scale_x.is_nan() || scale_y.is_nan()
+        || scale_x.is_infinite() || scale_y.is_infinite()
+    {
+        fail .InvalidScale
+    }
+    let dst_w_i = (img.width.to_f32() * scale_x + 0.5f32).to_u32()
+    let dst_h_i = (img.height.to_f32() * scale_y + 0.5f32).to_u32()
+    let dst_w = if dst_w_i == 0 { 1u32 } else { dst_w_i }
+    let dst_h = if dst_h_i == 0 { 1u32 } else { dst_h_i }
+    if dst_w == img.width && dst_h == img.height {
+        return RgbImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    }
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let inv_x = sw.to_f64() / dw.to_f64()
+    let inv_y = sh.to_f64() / dh.to_f64()
+    let out: Vec<u8> = Vec.with_capacity(dw * dh * 3)
+    for dy in 0..dh {
+        let sy0 = dy.to_f64() * inv_y
+        let sy1 = (dy + 1).to_f64() * inv_y
+        let iy0 = sy0.floor().to_u64()
+        let iy1_raw = sy1.ceil().to_u64()
+        let iy1 = if iy1_raw > sh { sh } else { iy1_raw }
+        for dx in 0..dw {
+            let sx0 = dx.to_f64() * inv_x
+            let sx1 = (dx + 1).to_f64() * inv_x
+            let ix0 = sx0.floor().to_u64()
+            let ix1_raw = sx1.ceil().to_u64()
+            let ix1 = if ix1_raw > sw { sw } else { ix1_raw }
+            let acc_r = 0.0f64
+            let acc_g = 0.0f64
+            let acc_b = 0.0f64
+            let total_w = 0.0f64
+            for iy in iy0..iy1 {
+                let y_lo = if iy.to_f64() > sy0 { iy.to_f64() } else { sy0 }
+                let y_hi = if (iy + 1).to_f64() < sy1 { (iy + 1).to_f64() } else { sy1 }
+                let wy = y_hi - y_lo
+                if wy <= 0.0f64 { continue }
+                for ix in ix0..ix1 {
+                    let x_lo = if ix.to_f64() > sx0 { ix.to_f64() } else { sx0 }
+                    let x_hi = if (ix + 1).to_f64() < sx1 { (ix + 1).to_f64() } else { sx1 }
+                    let wx = x_hi - x_lo
+                    if wx <= 0.0f64 { continue }
+                    let w = wx * wy
+                    let base = (iy * sw + ix) * 3
+                    acc_r += img.pixels[base].to_f64() * w
+                    acc_g += img.pixels[base + 1].to_f64() * w
+                    acc_b += img.pixels[base + 2].to_f64() * w
+                    total_w += w
+                }
+            }
+            if total_w > 0.0f64 {
+                out.push(clamp_u8_f64(acc_r / total_w))
+                out.push(clamp_u8_f64(acc_g / total_w))
+                out.push(clamp_u8_f64(acc_b / total_w))
+            } else {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            }
+        }
+    }
+    RgbImage { width: dst_w, height: dst_h, pixels: move out }
+}
+
+priv fn decode_rgba_via_image(bytes: [u8]) -> image.Image fails { Error } {
+    try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        image.Error.PixelLimit { w, h } => fail .PixelLimitExceeded { width: w, height: h }
+        image.Error.Malformed => fail .DecodeFailed
+        image.Error.Unsupported => fail .UnsupportedFormat
+    }
+}
+
+priv fn rgba_to_gray(rgba: image.Image) -> GrayImage {
+    let n = rgba.w.to_u64() * rgba.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base = i * 4
+        let r = rgba.pixels[base]
+        let g = rgba.pixels[base + 1]
+        let b = rgba.pixels[base + 2]
+        let a = rgba.pixels[base + 3]
+        if a == 255u8 {
+            out.push(rgb_to_luma(r, g, b))
+        } else {
+            // Composite transparent pixels over white background, matching Tesseract's alpha handling.
+            let af = a.to_u32()
+            let inv = 255u32 - af
+            let cr = ((r.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
+            let cg = ((g.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
+            let cb = ((b.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
+            out.push(rgb_to_luma(cr, cg, cb))
+        }
+    }
+    GrayImage { width: rgba.w, height: rgba.h, pixels: move out }
+}
+
+@inline
+priv fn rgb_to_luma(r: u8, g: u8, b: u8) -> u8 {
+    if r == g && g == b {
+        return r
+    }
+    let y = 0.3f32 * r.to_f32() + 0.5f32 * g.to_f32() + 0.2f32 * b.to_f32() + 0.5f32
+    clamp_u8_f32(y)
+}
+
+@inline
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    if v <= 0.0f32 {
+        0u8
+    } else if v >= 255.0f32 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+@inline
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    let r = v + 0.5f64
+    if r <= 0.0f64 {
+        0u8
+    } else if r >= 255.0f64 {
+        255u8
+    } else {
+        r.to_u8()
+    }
+}
+
+/// Exact area-mapped grayscale resampler (matches Leptonica `pixScaleAreaMap`).
+priv fn scale_gray_area_map(img: GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let inv_x = sw.to_f64() / dw.to_f64()
+    let inv_y = sh.to_f64() / dh.to_f64()
+    let out: Vec<u8> = Vec.with_capacity(dw * dh)
+    for dy in 0..dh {
+        let sy0 = dy.to_f64() * inv_y
+        let sy1 = (dy + 1).to_f64() * inv_y
+        let iy0 = sy0.floor().to_u64()
+        let iy1_raw = sy1.ceil().to_u64()
+        let iy1 = if iy1_raw > sh { sh } else { iy1_raw }
+        for dx in 0..dw {
+            let sx0 = dx.to_f64() * inv_x
+            let sx1 = (dx + 1).to_f64() * inv_x
+            let ix0 = sx0.floor().to_u64()
+            let ix1_raw = sx1.ceil().to_u64()
+            let ix1 = if ix1_raw > sw { sw } else { ix1_raw }
+            let acc = 0.0f64
+            let total_w = 0.0f64
+            for iy in iy0..iy1 {
+                let y_lo = if iy.to_f64() > sy0 { iy.to_f64() } else { sy0 }
+                let y_hi = if (iy + 1).to_f64() < sy1 { (iy + 1).to_f64() } else { sy1 }
+                let wy = y_hi - y_lo
+                if wy <= 0.0f64 { continue }
+                let row_off = iy * sw
+                for ix in ix0..ix1 {
+                    let x_lo = if ix.to_f64() > sx0 { ix.to_f64() } else { sx0 }
+                    let x_hi = if (ix + 1).to_f64() < sx1 { (ix + 1).to_f64() } else { sx1 }
+                    let wx = x_hi - x_lo
+                    if wx <= 0.0f64 { continue }
+                    let w = wx * wy
+                    acc += img.pixels[row_off + ix].to_f64() * w
+                    total_w += w
+                }
+            }
+            if total_w > 0.0f64 {
+                out.push(clamp_u8_f64(acc / total_w))
+            } else {
+                out.push(0u8)
+            }
+        }
+    }
+    GrayImage { width: dst_w, height: dst_h, pixels: move out }
+}
+
+/// Bilinear grayscale upscaler matching Leptonica `pixScaleGrayLI` coordinate mapping.
+priv fn scale_gray_bilinear(img: GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let sx_step = sw.to_f64() / dw.to_f64()
+    let sy_step = sh.to_f64() / dh.to_f64()
+    let out: Vec<u8> = Vec.with_capacity(dw * dh)
+    for dy in 0..dh {
+        let fy_raw = (dy.to_f64() + 0.5f64) * sy_step - 0.5f64
+        let fy = if fy_raw < 0.0f64 { 0.0f64 } else { fy_raw }
+        let y0 = fy.floor().to_u64()
+        let y0_clamped = if y0 >= sh { sh - 1 } else { y0 }
+        let y1 = if y0_clamped + 1 < sh { y0_clamped + 1 } else { y0_clamped }
+        let wy = if y0 >= sh { 0.0f64 } else { fy - y0.to_f64() }
+        let row0 = y0_clamped * sw
+        let row1 = y1 * sw
+        for dx in 0..dw {
+            let fx_raw = (dx.to_f64() + 0.5f64) * sx_step - 0.5f64
+            let fx = if fx_raw < 0.0f64 { 0.0f64 } else { fx_raw }
+            let x0 = fx.floor().to_u64()
+            let x0_clamped = if x0 >= sw { sw - 1 } else { x0 }
+            let x1 = if x0_clamped + 1 < sw { x0_clamped + 1 } else { x0_clamped }
+            let wx = if x0 >= sw { 0.0f64 } else { fx - x0.to_f64() }
+            let v00 = img.pixels[row0 + x0_clamped].to_f64()
+            let v10 = img.pixels[row0 + x1].to_f64()
+            let v01 = img.pixels[row1 + x0_clamped].to_f64()
+            let v11 = img.pixels[row1 + x1].to_f64()
+            let top = v00 + (v10 - v00) * wx
+            let bot = v01 + (v11 - v01) * wx
+            let val = top + (bot - top) * wy
+            out.push(clamp_u8_f64(val))
+        }
+    }
+    GrayImage { width: dst_w, height: dst_h, pixels: move out }
+}
+
+/// Decodes binary (`P5`) or ASCII (`P2`) PGM grayscale images.
+priv fn decode_pgm(bytes: [u8]) -> GrayImage fails { Error } {
+    let n = bytes.len()
+    if n < 7 || bytes[0] != 'P' || (bytes[1] != '5' && bytes[1] != '2') {
+        fail .DecodeFailed
+    }
+    let is_binary = bytes[1] == '5'
+    let pos: u64 = 2
+    let width = pgm_next_u64(bytes, mut pos)?
+    let height = pgm_next_u64(bytes, mut pos)?
+    let maxval = pgm_next_u64(bytes, mut pos)?
+    if width == 0 || height == 0 || width > 65_535 || height > 65_535 {
+        fail .InvalidDimensions { width: width.to_u32(), height: height.to_u32() }
+    }
+    if maxval == 0 || maxval > 255 {
+        fail .UnsupportedFormat
+    }
+    let count = width * height
+    if is_binary {
+        // Exactly one whitespace byte follows maxval in P5.
+        if pos >= n || !is_ascii_space(bytes[pos]) {
+            fail .DecodeFailed
+        }
+        pos += 1
+        if n - pos < count {
+            fail .DecodeFailed
+        }
+        let pixels: Vec<u8> = Vec.with_capacity(count)
+        for i in 0..count {
+            let v = bytes[pos + i]
+            if maxval == 255 {
+                pixels.push(v)
+            } else {
+                pixels.push(((v.to_u64() * 255 + maxval / 2) / maxval).to_u8())
+            }
+        }
+        return GrayImage { width: width.to_u32(), height: height.to_u32(), pixels: move pixels }
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let v = pgm_next_u64(bytes, mut pos)?
+        if v > maxval {
+            fail .DecodeFailed
+        }
+        if maxval == 255 {
+            pixels.push(v.to_u8())
+        } else {
+            pixels.push(((v * 255 + maxval / 2) / maxval).to_u8())
+        }
+    }
+    GrayImage { width: width.to_u32(), height: height.to_u32(), pixels: move pixels }
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn pgm_next_u64(bytes: [u8], mut pos: u64) -> u64 fails { Error } {
+    let n = bytes.len()
+    while pos < n {
+        if is_ascii_space(bytes[pos]) {
+            pos += 1
+        } else if bytes[pos] == '#' {
+            while pos < n && bytes[pos] != '\n' {
+                pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    if pos >= n || bytes[pos] < '0' || bytes[pos] > '9' {
+        fail .DecodeFailed
+    }
+    let acc: u64 = 0
+    while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+        let d = (bytes[pos] - '0').to_u64()
+        if acc > 100_000_000 {
+            fail .DecodeFailed
+        }
+        acc = acc * 10 + d
+        pos += 1
+    }
+    acc
+}

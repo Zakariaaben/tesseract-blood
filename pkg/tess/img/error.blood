@@ -1,0 +1,14 @@
+namespace tess.img
+
+/// Errors returned while decoding, encoding, or transforming images.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    DecodeFailed
+    EncodeFailed
+    EmptyImage
+    InvalidDimensions { width: u32, height: u32 }
+    BufferSizeMismatch { expected: u64, actual: u64 }
+    UnsupportedFormat
+    InvalidScale
+    PixelLimitExceeded { width: u32, height: u32 }
+}

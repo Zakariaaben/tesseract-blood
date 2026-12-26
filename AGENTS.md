@@ -57,12 +57,19 @@ Blood is pre-alpha. If you hit a compiler bug or ICE:
 
 ## Verification Before Commit
 
-Before committing any slice, run all three gates on your worktree under the 6 GB memory limit:
+Ensure `blood` is on `PATH` (`export PATH="$HOME/.blood/bin:$PATH"` — `workspace.blood` automatically selects pinned toolchain `0.0.24`). Before committing any slice, run all three gates on your worktree under the 6 GB memory limit:
 
 ```sh
+export PATH="$HOME/.blood/bin:$PATH"
 systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 blood check
 systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 blood lint
 systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 blood test
 ```
+
+Blood `0.0.24` lint & syntax reminders verified on this repo:
+- Use `provide { std.sys.Host } { ... }` (not `provide { std.sys.Fs }`) in tests that need `test_caps: [.Fs]`.
+- Test error paths with `let res = try foo(); assert res is .Err(.Variant { .. })` (not `catch { _ => false }`, which triggers `silent_catch`).
+- Do not abbreviate public parameter names like `cfg` (`banned_knob_name` expects `config`).
+- Avoid `read_u16`/`read_u32`/`read_u64` without `_le`/`_be`/`_native` suffix (`endian_suffix_missing`); `tess.data.Reader` uses `next_u32`, `next_f64`, etc.
 
 Keep commits small with plain-English messages summarizing what works and what was verified.
