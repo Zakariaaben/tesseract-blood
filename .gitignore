@@ -1,0 +1,22 @@
+# Blood store & build artifacts
+.blood/
+*.o
+*.a
+*.so
+*.ll
+*.bc
+/target/
+/build/
+/dist/
+/out/
+
+# Downloaded models, test corpora, and benchmark outputs
+testdata/tessdata/
+testdata/downloads/
+testdata/generated/
+bench/out/
+tools/compare/bin/
+tools/compare/out/
+__pycache__/
+*.pyc
+.pytest_cache/
