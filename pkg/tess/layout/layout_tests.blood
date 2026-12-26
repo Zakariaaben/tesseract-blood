@@ -932,3 +932,199 @@ test "scan_unlv_8071_093: as a single block, lines run across the columns" {
         }
     }
 }
+
+// Reference & bit-exact equivalence tests for tuned cleaning and layout kernels
+
+priv fn ref_margin_depth(is_dark: [bool], dpi: u32) -> u32 {
+    let at: u64 = 0
+    while at < is_dark.len() && at < (dpi / 10).to_u64() && !is_dark[at] {
+        at += 1
+    }
+    let start = at
+    while at < is_dark.len() && is_dark[at] {
+        at += 1
+    }
+    if at == start { 0 } else { at.to_u32() }
+}
+
+priv fn ref_erase_margin_rows(mut bin: tess.img.BinaryImage, dpi: u32) -> bool {
+    let is_dark = [
+        bin.count_pixels_in_row(y).to_f32() >= MARGIN_DENSITY * bin.width.to_f32() for y in 0..bin.height
+    ]
+    let top = ref_margin_depth(is_dark, dpi)
+    is_dark.reverse()
+    let bottom = ref_margin_depth(is_dark, dpi)
+    if (top == 0 && bottom == 0) || (top + bottom) * 5 > bin.height * 2 {
+        return false
+    }
+    let reach = dpi / 10
+    for x in 0..bin.width {
+        if top > 0 {
+            let y = 0u32
+            while y < bin.height && (y < top || (y < top + reach && bin.pixel(x, y))) {
+                bin.set_pixel(x, y, false)
+                y += 1
+            }
+        }
+        if bottom > 0 {
+            let back = 0u32
+            while back < bin.height
+                && (back < bottom || (back < bottom + reach && bin.pixel(x, bin.height - 1 - back)))
+            {
+                bin.set_pixel(x, bin.height - 1 - back, false)
+                back += 1
+            }
+        }
+    }
+    true
+}
+
+priv fn ref_without_margins(bin: tess.img.BinaryImage, dpi: u32) -> tess.img.BinaryImage {
+    let out = bin.clone()
+    let _ = ref_erase_margin_rows(mut out, dpi)
+    let turned = out.rotated_orth(1)
+    if ref_erase_margin_rows(mut turned, dpi) {
+        out = turned.rotated_orth(3)
+    }
+    out
+}
+
+/// Deterministic pseudo-random pattern with bars, dots, and edge pixels.
+priv fn patterned_binary(width: u32, height: u32) -> tess.img.BinaryImage fails { tess.img.Error } {
+    let bin = blank(width, height)?
+    for i in 0..400u32 {
+        let x = (i * 7919 + 13) % width
+        let y = (i * 104729 + 7) % height
+        bin.set_pixel(x, y, true)
+    }
+    // Horizontal runs of varied lengths crossing word boundaries and touching edges.
+    if width >= 40 && height >= 40 {
+        ink(mut bin, 0, 2, 18, 1)
+        ink(mut bin, 0, 5, 32, 1)
+        ink(mut bin, 10, 8, 35, 1)
+        ink(mut bin, 28, 11, 10, 1)
+        ink(mut bin, width.to_i32() - 20, 14, 20, 1)
+        ink(mut bin, 4, 18, width.to_i32() - 8, 3)
+        // Vertical runs touching top, bottom, and crossing checkpoint rows.
+        ink(mut bin, 3, 0, 1, 20)
+        ink(mut bin, 31, 4, 2, height.to_i32() - 8)
+        ink(mut bin, 32, 0, 1, height.to_i32())
+        ink(mut bin, width.to_i32() - 1, 5, 1, 22)
+        // Solid block for square opening.
+        ink(mut bin, 12, 15, 22, 20)
+    }
+    bin
+}
+
+test "fast cleaning kernels match tess.img references bit-for-bit" {
+    for (w, h) in [(32u32, 48u32), (63u32, 70u32), (64u32, 80u32), (97u32, 110u32), (160u32, 120u32)] {
+        let bin = patterned_binary(w, h)?
+
+        for size in [1u32, 2, 3, 5, 6, 15, 16, 32, 33] {
+            assert dilate_h_fast(bin, size).words == tess.img.dilate_brick(bin, size, 1).words
+            assert erode_h_fast(bin, size).words == tess.img.erode_brick(bin, size, 1).words
+        }
+
+        for size in [1u32, 3, 5, 6, 15] {
+            assert erode_v_fast(bin, size).words == tess.img.erode_brick(bin, 1, size).words
+            assert dilate_brick_fast(bin, size, size).words == tess.img.dilate_brick(bin, size, size).words
+            assert close_brick_fast(bin, size, size).words == tess.img.close_brick(bin, size, size).words
+            let ref_open = tess.img.open_brick(bin, size, size)
+            let fast_open = open_brick_solid_fast(bin, size)
+            if ref_open.is_zero() {
+                assert fast_open.is_none()
+            } else {
+                assert fast_open is .Some(got) && got.words == ref_open.words
+            }
+        }
+
+        for run in [1u32, 4, 10, 17, 31, 32, 33, 50, 75] {
+            let ref_h = tess.img.open_brick(bin, run, 1)
+            let fast_h = open_horizontal_fast(bin, run)
+            if ref_h.is_zero() {
+                assert fast_h.is_none()
+            } else {
+                assert fast_h is .Some(got) && got.words == ref_h.words
+            }
+
+            let ref_v = tess.img.open_brick(bin, 1, run)
+            let fast_v = open_vertical_fast(bin, run)
+            if ref_v.is_zero() {
+                assert fast_v.is_none()
+            } else {
+                assert fast_v is .Some(got) && got.words == ref_v.words
+            }
+        }
+
+        // Seedfill with spiral U-turns, multi-word horizontal runs, and seed bits outside mask.
+        let mask = bin.clone()
+        ink(mut mask, 5, 25, w.to_i32() - 10, 2)
+        ink(mut mask, w.to_i32() - 7, 25, 2, 16)
+        ink(mut mask, 5, 39, w.to_i32() - 10, 2)
+        ink(mut mask, 5, 30, 2, 11)
+        let seed = blank(w, h)?
+        ink(mut seed, w.to_i32() - 7, 25, 2, 2)
+        // Seed bit strictly outside mask to verify masking on pass 0.
+        seed.set_pixel(0, 0, true)
+        let ref_fill = tess.img.seedfill_binary(seed, mask, 8)
+        let fast_fill = seed.clone()
+        seedfill_binary_8_in_place(mut fast_fill, mask)
+        assert fast_fill.words == ref_fill.words
+
+        // Direct packed-word ink counting vs clipped().count_pixels().
+        let rects = [
+            tess.img.Rect { x: 0, y: 0, width: 10, height: 10 },
+            tess.img.Rect { x: 15, y: 3, width: 20, height: 25 },
+            tess.img.Rect { x: -5, y: -3, width: w.to_i32() + 10, height: h.to_i32() + 10 },
+            tess.img.Rect { x: 30, y: 10, width: 65, height: 40 },
+            tess.img.Rect { x: w.to_i32() + 10, y: 0, width: 5, height: 5 },
+        ]
+        for rect in rects {
+            let expected = match try bin.clipped(rect) {
+                .Ok(part) => part.count_pixels()
+                .Err(_) => 0
+            }
+            assert count_ink(bin, rect) == expected
+        }
+    }
+
+    // Margin stripping (top, bottom, left, right, ragged inner edges, and all-dark rejection).
+    for (w, h) in [(256u32, 200u32), (257u32, 201u32), (287u32, 220u32)] {
+        let page = blank(w, h)?
+        draw_line(mut page, 60, 100, 16, [4, 3])
+        // Dark bands with ragged teeth extending into the page.
+        ink(mut page, 0, 0, w.to_i32(), 14)
+        ink(mut page, 20, 14, 40, 6)
+        ink(mut page, 0, h.to_i32() - 18, w.to_i32(), 18)
+        ink(mut page, 100, h.to_i32() - 25, 35, 7)
+        ink(mut page, 0, 0, 15, h.to_i32())
+        ink(mut page, 15, 40, 8, 50)
+        ink(mut page, w.to_i32() - 19, 0, 19, h.to_i32())
+        ink(mut page, w.to_i32() - 26, 60, 7, 45)
+        assert without_margins(page, 300).words == ref_without_margins(page, 300).words
+
+        // All-dark page must remain untouched.
+        let solid = tess.img.BinaryImage.filled(w, h, true)?
+        assert without_margins(solid, 300).words == ref_without_margins(solid, 300).words
+    }
+
+    // Otsu paper-color detection matches otsu_threshold().ink on dark-on-light and light-on-dark.
+    let dark_on_light = blank(120, 80)?
+    draw_line(mut dark_on_light, 20, 50, 20, [3])
+    let gray_dol = dark_on_light.to_gray()
+    assert paper_color_from_otsu(gray_dol, binarize(gray_dol, false)) == 255u8
+    let gray_lod = gray_dol.inverted()
+    assert paper_color_from_otsu(gray_lod, binarize(gray_lod, false)) == 0u8
+
+    // Stack small-median matches median_of for n = 1..=6.
+    for n in 1..=6u64 {
+        let vals: Vec<f32> = []
+        let arr: [f32; 6] = [0.0f32; 6]
+        for i in 0..n {
+            let v = ((i * 7 + 3) % 11).to_f32()
+            vals.push(v)
+            arr[i] = v
+        }
+        assert median_small_6(mut arr, n) == median_of(move vals)
+    }
+}

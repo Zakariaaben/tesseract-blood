@@ -47,11 +47,7 @@ priv fn fit_baseline(letters: [Blob], height: f32) -> Baseline {
         return line
     }
     for _ in 0..3u32 {
-        let near = [
-            blob for blob in letters
-            if (blob.box.bottom.to_f32() - baseline_at(line, center_x(blob.box))).abs() <= tolerance
-        ]
-        let .Some(better) = least_squares(near, height) else { break }
+        let .Some(better) = least_squares_near(letters, line, tolerance, height) else { break }
         if (better.slope - slope).abs() > 0.02f32 {
             break
         }
@@ -63,7 +59,7 @@ priv fn fit_baseline(letters: [Blob], height: f32) -> Baseline {
 /// Median slope between the bottoms of letters half a row apart.
 priv fn typical_slope(letters: [Blob]) -> f32 {
     let half = letters.len() / 2
-    let slopes: Vec<f32> = []
+    let slopes: Vec<f32> = Vec.with_capacity(letters.len() - half)
     for i in 0..letters.len() - half {
         let (a, b) = (letters[i].box, letters[i + half].box)
         let run = center_x(b) - center_x(a)
@@ -77,7 +73,10 @@ priv fn typical_slope(letters: [Blob]) -> f32 {
 /// The offset of the line with the given slope that the most letters stand on, within
 /// `tolerance`.
 priv fn common_offset(letters: [Blob], slope: f32, tolerance: f32) -> f32 {
-    let offsets = [blob.box.bottom.to_f32() - slope * center_x(blob.box) for blob in letters]
+    let offsets: Vec<f32> = Vec.with_capacity(letters.len())
+    for blob in letters {
+        offsets.push(blob.box.bottom.to_f32() - slope * center_x(blob.box))
+    }
     offsets.sort()
     let best_from: u64 = 0
     let best_to: u64 = 0
@@ -99,25 +98,39 @@ priv fn common_offset(letters: [Blob], slope: f32, tolerance: f32) -> f32 {
     sum / (best_to - best_from).to_f32()
 }
 
-/// Least-squares line through the bottoms of letters, or `.None` for too short a stretch.
-priv fn least_squares(letters: [Blob], height: f32) -> Option<Baseline> {
-    if letters.len() < 4 {
-        return .None
-    }
-    let origin = center_x(letters[0].box)
-    let reach = center_x(letters[letters.len() - 1].box) - origin
-    if reach < 5.0f32 * height {
-        return .None
-    }
-    let (n, sum_x, sum_y, sum_xx, sum_xy) = (letters.len().to_f64(), 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+/// Least-squares line through the bottoms of letters within `tolerance` of `line`, without
+/// allocating an intermediate slice, or `.None` for too short a stretch.
+priv fn least_squares_near(
+    letters: [Blob],
+    line: Baseline,
+    tolerance: f32,
+    height: f32,
+) -> Option<Baseline> {
+    let count: u64 = 0
+    let origin = 0.0f32
+    let last_x = 0.0f32
+    let (sum_x, sum_y, sum_xx, sum_xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
     for blob in letters {
-        let x = (center_x(blob.box) - origin).to_f64()
+        let cx = center_x(blob.box)
+        if (blob.box.bottom.to_f32() - baseline_at(line, cx)).abs() > tolerance {
+            continue
+        }
+        if count == 0 {
+            origin = cx
+        }
+        last_x = cx
+        let x = (cx - origin).to_f64()
         let y = blob.box.bottom.to_f64()
         sum_x += x
         sum_y += y
         sum_xx += x * x
         sum_xy += x * y
+        count += 1
     }
+    if count < 4 || last_x - origin < 5.0f32 * height {
+        return .None
+    }
+    let n = count.to_f64()
     let spread = n * sum_xx - sum_x * sum_x
     if spread <= 0.0 {
         return .None
@@ -139,21 +152,39 @@ priv fn measure_heights(rows: [Row]) -> Vec<Heights> {
 /// Letter heights of one row by itself; ascenders or descenders it does not show are 0.
 priv fn row_heights(row: Row) -> Heights {
     let limit = (3.0f32 * row.height).to_u64()
-    let least = (0.25f32 * row.height).to_u64()
+    let least = std.num.max((0.25f32 * row.height).to_u64(), 1)
+    if limit < 128 {
+        let tops: [u32; 128] = [0u32; 128]
+        let grounded: [u32; 128] = [0u32; 128]
+        for blob in row.letters {
+            let top = baseline_at(row.baseline, center_x(blob.box)) - blob.box.top.to_f32()
+            let bucket = std.num.max(top + 0.5f32, 0.0f32).to_u64()
+            if bucket >= least && bucket <= limit {
+                tops[bucket] = tops[bucket] + 1
+                if height_of(blob.box).to_f32() >= 0.75f32 * top {
+                    grounded[bucket] = grounded[bucket] + 1
+                }
+            }
+        }
+        return heights_from_histograms(row, tops[0..limit + 1], grounded[0..limit + 1])
+    }
     let tops: Vec<u32> = Vec.filled(limit + 1, 0u32)
     // Letters that hang in the air, such as quotes, have no x-height.
-    let floating: Vec<u32> = Vec.filled(limit + 1, 0u32)
+    let grounded: Vec<u32> = Vec.filled(limit + 1, 0u32)
     for blob in row.letters {
         let top = baseline_at(row.baseline, center_x(blob.box)) - blob.box.top.to_f32()
         let bucket = std.num.max(top + 0.5f32, 0.0f32).to_u64()
-        if bucket >= std.num.max(least, 1) && bucket <= limit {
+        if bucket >= least && bucket <= limit {
             tops[bucket] = tops[bucket] + 1
-            if height_of(blob.box).to_f32() < 0.75f32 * top {
-                floating[bucket] = floating[bucket] + 1
+            if height_of(blob.box).to_f32() >= 0.75f32 * top {
+                grounded[bucket] = grounded[bucket] + 1
             }
         }
     }
-    let grounded = [tops[i] - floating[i] for i in 0..tops.len()]
+    heights_from_histograms(row, tops, grounded)
+}
+
+priv fn heights_from_histograms(row: Row, tops: [u32], grounded: [u32]) -> Heights {
     let most: u32 = 0
     for i in 1..tops.len() {
         most = std.num.max(most, near_count(grounded, i))
@@ -164,21 +195,26 @@ priv fn row_heights(row: Row) -> Heights {
 
     // The most common height that has another, ascender-like height above it.
     let (x_height, ascenders, best) = (0.0f32, 0.0f32, 0u32)
+    let min_x_count = X_HEIGHT_SHARE * most.to_f32()
+    let min_asc_count = std.num.max(ASCENDER_SHARE * most.to_f32(), 1.0f32)
     for x in 1..tops.len() {
         let count = near_count(grounded, x)
-        if count <= best || count.to_f32() < X_HEIGHT_SHARE * most.to_f32() {
+        if count <= best || count.to_f32() < min_x_count {
             continue
         }
         let center = near_mean(grounded, x)
         let (tall, tall_count) = (0u64, 0u32)
         for asc in x + 1..tops.len() {
             let ratio = asc.to_f32() / center
-            if ratio > MIN_ASCENDER_RATIO && ratio < MAX_ASCENDER_RATIO && near_count(tops, asc) > tall_count {
-                tall = asc
-                tall_count = near_count(tops, asc)
+            if ratio > MIN_ASCENDER_RATIO && ratio < MAX_ASCENDER_RATIO {
+                let c = near_count(tops, asc)
+                if c > tall_count {
+                    tall = asc
+                    tall_count = c
+                }
             }
         }
-        if tall_count.to_f32() >= std.num.max(ASCENDER_SHARE * most.to_f32(), 1.0f32) {
+        if tall_count.to_f32() >= min_asc_count {
             x_height = center
             ascenders = near_mean(tops, tall) - center
             best = count
@@ -219,9 +255,11 @@ priv fn near_mean(counts: [u32], at: u64) -> f32 {
 /// Typical depth of a row's descenders, or 0 if it has none.
 priv fn descender_depth(row: Row, x_height: f32) -> f32 {
     let depths: Vec<f32> = []
+    let min_d = MIN_DESCENDER_RATIO * x_height
+    let max_d = MAX_DESCENDER_RATIO * x_height
     for blob in row.letters {
         let depth = blob.box.bottom.to_f32() - baseline_at(row.baseline, center_x(blob.box))
-        if depth >= MIN_DESCENDER_RATIO * x_height && depth <= MAX_DESCENDER_RATIO * x_height {
+        if depth >= min_d && depth <= max_d {
             depths.push(depth)
         }
     }

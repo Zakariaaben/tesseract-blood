@@ -95,6 +95,9 @@ priv fn cut_area(cutter: Cutter, move area: Vec<Piece>, mut regions: Vec<Vec<Pie
 
 /// Height of the first rule that crosses most of the area with text above and below it.
 priv fn Cutter.dividing_rule(cutter: Cutter, area: [Piece]) -> Option<f32> {
+    if cutter.horizontal_rules.is_empty() {
+        return .None
+    }
     let bounds = bounds_of(area)
     let best: Option<f32> = .None
     for rule in cutter.horizontal_rules {
@@ -127,14 +130,27 @@ priv fn bounds_of(area: [Piece]) -> Edges {
 
 /// The gutter with the tallest stretch of text on both sides, or `.None` in a single column.
 priv fn Cutter.best_gutter(cutter: Cutter, area: [Piece]) -> Option<Gutter> {
+    if area.len() < 4 {
+        return .None
+    }
+    let bounds = bounds_of(area)
+    let min_col = MIN_COLUMN_WIDTH * cutter.body
+    if width_of(bounds).to_f32() < 2.0f32 * min_col {
+        return .None
+    }
     let pieces = area.to_vec()
     pieces.sort_by { a, b => a.box.top.cmp(b.box.top) }
-    let bounds = bounds_of(area)
     let narrowest = std.num.max((1.4f32 * cutter.body).to_i32(), 2)
     let best: Option<Gutter> = .None
 
-    // A gutter starts at the right edge of some piece.
-    let starts = [piece.box.right for piece in pieces]
+    // A gutter starts at the right edge of some piece, leaving at least `min_col` on both sides.
+    let starts: Vec<i32> = Vec.with_capacity(pieces.len())
+    for piece in pieces {
+        let x = piece.box.right
+        if (x - bounds.left).to_f32() >= min_col && (bounds.right - (x + narrowest)).to_f32() >= min_col {
+            starts.push(x)
+        }
+    }
     starts.sort()
     starts.dedup()
     for x in starts {
@@ -163,6 +179,9 @@ priv fn Cutter.scan_strip(
 ) {
     let from = strip.top
     for piece in pieces {
+        if piece.box.top >= strip.bottom {
+            break
+        }
         if overlap_x(piece.box, strip) <= 0 {
             continue
         }
@@ -180,6 +199,7 @@ priv struct Side {
     pub ink: i64
 }
 
+@inline
 priv fn side_with(side: Option<Side>, piece: Edges) -> Option<Side> {
     let ink = width_of(piece).to_i64()
     if side is .Some(old) {
@@ -207,9 +227,14 @@ priv fn Cutter.try_gutter(
     }
     let left: Option<Side> = .None
     let right: Option<Side> = .None
+    let top_f = strip.top.to_f32()
+    let bot_f = strip.bottom.to_f32()
     for piece in pieces {
+        if piece.box.top > strip.bottom {
+            break
+        }
         let y = center_y(piece.box)
-        if y < strip.top.to_f32() || y > strip.bottom.to_f32() {
+        if y < top_f || y > bot_f {
             continue
         }
         if piece.box.right <= strip.left {
@@ -223,20 +248,22 @@ priv fn Cutter.try_gutter(
     if best is .Some(old) && old.shared > shared {
         return
     }
-    let common = Edges { top: std.num.max(a.box.top, b.box.top), bottom: std.num.min(a.box.bottom, b.box.bottom), ..strip }
-    let lines_left = count_lines(pieces, common, true)
-    let lines_right = count_lines(pieces, common, false)
-    let lines = std.num.min(lines_left, lines_right)
     let width = b.box.left - a.box.right
+    if best is .Some(old) && old.shared == shared && old.width >= width {
+        return
+    }
+    if !is_ruled && width.to_f32() < 1.4f32 * cutter.body {
+        return
+    }
+    let common = Edges { top: std.num.max(a.box.top, b.box.top), bottom: std.num.min(a.box.bottom, b.box.bottom), ..strip }
+    let (lines_left, lines_right) = count_lines_both(pieces, common)
+    let lines = std.num.min(lines_left, lines_right)
     // The shorter a gutter, the wider it must be to be more than a few aligned word spaces.
     let needed = if is_ruled { 0.0f32 } else if lines >= 5 { 1.4f32 } else if lines >= 3 { 2.0f32 } else { 3.0f32 }
     let is_gutter = lines >= 2
         && width.to_f32() >= needed * cutter.body
         && cutter.is_column(a, lines_left) && cutter.is_column(b, lines_right)
     if !is_gutter {
-        return
-    }
-    if best is .Some(old) && old.shared == shared && old.width >= width {
         return
     }
     best = .Some(Gutter { x: strip.left, top: strip.top, bottom: strip.bottom, shared, width })
@@ -248,26 +275,44 @@ priv fn Cutter.is_column(cutter: Cutter, side: Side, lines: u64) -> bool {
         && side.ink.to_f32() >= MIN_COLUMN_TEXT * cutter.body * lines.to_f32()
 }
 
-/// Counts the text lines on one side of `common` within its height. `pieces` must be sorted by
-/// top edge.
-priv fn count_lines(pieces: [Piece], common: Edges, is_left: bool) -> u64 {
-    let lines: u64 = 0
-    let last: Option<Edges> = .None
+/// Counts the text lines on both sides of `common` within its height in one pass. `pieces` must
+/// be sorted by top edge.
+priv fn count_lines_both(pieces: [Piece], common: Edges) -> (u64, u64) {
+    let left_lines: u64 = 0
+    let right_lines: u64 = 0
+    let last_left: Option<Edges> = .None
+    let last_right: Option<Edges> = .None
+    let top_f = common.top.to_f32()
+    let bot_f = common.bottom.to_f32()
     for piece in pieces {
+        if piece.box.top > common.bottom {
+            break
+        }
         let y = center_y(piece.box)
-        let is_inside = y >= common.top.to_f32() && y <= common.bottom.to_f32()
-        if !is_inside || (piece.box.right <= common.left) != is_left {
+        if y < top_f || y > bot_f {
             continue
         }
-        let is_new = if last is .Some(old) {
-            overlap_y(old, piece.box) * 2 < std.num.min(height_of(old), height_of(piece.box))
+        if piece.box.right <= common.left {
+            let is_new = if last_left is .Some(old) {
+                overlap_y(old, piece.box) * 2 < std.num.min(height_of(old), height_of(piece.box))
+            } else {
+                true
+            }
+            if is_new {
+                left_lines += 1
+                last_left = .Some(piece.box)
+            }
         } else {
-            true
-        }
-        if is_new {
-            lines += 1
-            last = .Some(piece.box)
+            let is_new = if last_right is .Some(old) {
+                overlap_y(old, piece.box) * 2 < std.num.min(height_of(old), height_of(piece.box))
+            } else {
+                true
+            }
+            if is_new {
+                right_lines += 1
+                last_right = .Some(piece.box)
+            }
         }
     }
-    lines
+    (left_lines, right_lines)
 }

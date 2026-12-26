@@ -139,29 +139,76 @@ priv fn layout_page(
         return page_of(move gray, move text, move blocks, options, dpi, 0.0f32)
     }
     if psm == .OsdOnly {
-        let CleanResult { text_binary, .. } = clean(move binary, dpi, true, true)
+        let (CleanResult { text_binary, .. }, _) = clean_with_comps(move binary, dpi, true, true, false)
         return page_of(move gray, move text_binary, [], options, dpi, 0.0f32)
     }
 
-    let cleaned = clean(move binary, dpi, options.remove_lines, options.remove_images)
     let angle = 0.0f32
     if options.deskew {
-        let skew = tess.img.find_skew(cleaned.text_binary)
+        let skew = if options.remove_images {
+            if strip_margins_copy(binary, dpi) is .Some(trimmed) {
+                tess.img.find_skew(trimmed)
+            } else {
+                tess.img.find_skew(binary)
+            }
+        } else {
+            tess.img.find_skew(binary)
+        }
         if skew.angle_deg.abs() >= MIN_SKEW_DEG && skew.confidence >= MIN_SKEW_CONFIDENCE {
             angle = skew.angle_deg
-            let paper = if tess.img.otsu_threshold(gray).ink == .Light { 0u8 } else { 255u8 }
+            let paper = if !is_given && !options.use_sauvola {
+                paper_color_from_otsu(gray, binary)
+            } else if tess.img.otsu_threshold(gray).ink == .Light {
+                0u8
+            } else {
+                255u8
+            }
             gray = tess.img.rotate_gray(gray, angle, paper)
-            let level = if is_given {
-                tess.img.rotate_binary(cleaned.binary, angle)
+            binary = if is_given {
+                tess.img.rotate_binary(binary, angle)
             } else {
                 binarize(gray, options.use_sauvola)
             }
-            cleaned = clean(move level, dpi, options.remove_lines, options.remove_images)
         }
     }
-    let blocks = find_blocks(cleaned, options)
+    let (cleaned, cached_comps) = clean_with_comps(move binary, dpi, options.remove_lines, options.remove_images, true)
+    let blocks = find_blocks(cleaned, move cached_comps, options)
     let CleanResult { text_binary, .. } = move cleaned
     page_of(move gray, move text_binary, move blocks, options, dpi, angle)
+}
+
+/// Paper color (`0` for light-on-dark, `255` for dark-on-light) inferred in O(1) from an Otsu
+/// binarization of `gray`: every foreground pixel lies strictly on one side of the threshold and
+/// every background pixel on the other, so any single `(fg, bg)` pair determines `ink == .Light`.
+priv fn paper_color_from_otsu(gray: tess.img.GrayImage, binary: tess.img.BinaryImage) -> u8 {
+    let fg: Option<u8> = .None
+    let bg: Option<u8> = .None
+    let wpl = binary.wpl.to_u64()
+    let width = binary.width.to_u64()
+    for y in 0..binary.height.to_u64() {
+        let row = y * wpl
+        let gray_row = y * width
+        for w in 0..wpl {
+            let word = binary.words[row + w]
+            let x_base = w * 32
+            if fg.is_none() && word != 0u32 {
+                let x = x_base + word.leading_zeros().to_u64()
+                if x < width {
+                    fg = .Some(gray.pixels[gray_row + x])
+                }
+            }
+            if bg.is_none() && word != 0xFFFF_FFFFu32 {
+                let x = x_base + (~word).leading_zeros().to_u64()
+                if x < width {
+                    bg = .Some(gray.pixels[gray_row + x])
+                }
+            }
+            if fg is .Some(f) && bg is .Some(b) {
+                return if f > b { 0u8 } else { 255u8 }
+            }
+        }
+    }
+    255u8
 }
 
 priv fn page_of(
@@ -201,11 +248,15 @@ priv struct Draft {
 }
 
 /// Finds the text of a cleaned page and orders it together with its rules and photos.
-priv fn find_blocks(page: CleanResult, options: Options) -> Vec<Block> {
+priv fn find_blocks(
+    page: CleanResult,
+    move cached_comps: Option<Vec<tess.img.ConnComp>>,
+    options: Options,
+) -> Vec<Block> {
     let rules = [edges_of(rect) for rect in page.horizontal_lines]
     let barriers = [edges_of(rect) for rect in page.vertical_lines]
     let photos = [edges_of(rect) for rect in page.image_regions]
-    let BlobSet { letters, marks, spanners, body } = extract_blobs(page.text_binary)
+    let BlobSet { letters, marks, spanners, body } = extract_blobs_from_comps(page.text_binary, move cached_comps)
     marks.sort_by { a, b => a.box.left.cmp(b.box.left) }
     let draft = draft_rows(letters, marks, spanners, body, rules, barriers, options)
     let _ = attach_marks(mut draft.rows, move marks)
@@ -241,7 +292,7 @@ priv fn draft_rows(
     let psm = options.psm
     let finds_columns = psm.is_col_find_enabled() || psm.is_sparse()
     let walls: Vec<Edges> = if finds_columns { barriers.to_vec() } else { [] }
-    let fragments = chain_letters(letters, FRAGMENT_GAP, walls)
+    let fragments = chain_fragments(letters, FRAGMENT_GAP, walls)
     let pieces = [Piece { box: fragments[i].box, source: .Fragment(i) } for i in 0..fragments.len()]
     for i in 0..spanners.len() {
         pieces.push(Piece { box: spanners[i].box, source: .Spanner(i) })
@@ -293,7 +344,7 @@ priv fn rows_of_area(
     walls: [Edges],
     options: Options,
 ) -> Vec<Row> {
-    let rows = chain_letters(letters, 0.0f32, walls)
+    let rows = chain_letters_raw(letters, 0.0f32, walls)
     merge_level_rows(mut rows)
     rows.sort_by { a, b => center_y(a.box).cmp(center_y(b.box)) }
     let initials: Vec<Blob> = []
@@ -417,7 +468,7 @@ priv fn direction_of(options: Options) -> TextDirection {
 
 /// The line that a row makes, with its crop still at the ink.
 priv fn line_of(row: Row, heights: Heights, options: Options) -> TextLine {
-    let words = [rect_of(word) for word in find_words(row, heights.x_height)]
+    let words = find_words(row, heights.x_height)
     if options.right_to_left {
         words.reverse()
     }

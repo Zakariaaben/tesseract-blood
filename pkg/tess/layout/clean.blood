@@ -1,3 +1,6 @@
+// Kernel: clean.blood uses 64-bit register windows, std.simd.u32x8 vertical ops, run-length and checkpoint-row openings, active-row seedfill, and packed-word margin stripping.
+// Reference: pkg/tess/layout/layout_tests.blood#ref_without_margins
+// Test: pkg/tess/layout/layout_tests.blood#fast cleaning kernels match tess.img references bit-for-bit
 namespace tess.layout
 
 // Limits of Tesseract's `LineFinder`. Fractions are of the resolution, so of an inch.
@@ -25,6 +28,9 @@ priv const MARGIN_DENSITY: f32 = 0.6
 /// Rounds after which `remove_enclosing_circle` gives up (`kMaxCircleErosions`).
 priv const MAX_CIRCLE_EROSIONS: u32 = 8
 
+/// Maximum passes for `seedfill_binary_8_fast`, matching Leptonica's `MaxIters`.
+priv const SEEDFILL_MAX_PASSES: u32 = 40
+
 /// Binarizes a page: Otsu's global threshold, or Sauvola's adaptive one for uneven lighting.
 /// Images too small for a Sauvola window use Otsu.
 pub fn binarize(gray: tess.img.GrayImage, use_sauvola: bool) -> tess.img.BinaryImage {
@@ -50,44 +56,126 @@ pub fn find_and_remove_lines(
     dpi: u32,
 ) -> (tess.img.BinaryImage, Vec<tess.img.Rect>, Vec<tess.img.Rect>) {
     let out = bin.clone()
+    let (horizontal, vertical, _) = remove_lines_in_place(mut out, dpi, false)
+    (out, horizontal, vertical)
+}
+
+/// Internal in-place line removal. When `keep_comps` is true, returns the 8-connected components
+/// of `out` after `erase_bars` so downstream stages avoid a redundant full-page `conn_comp`.
+priv fn remove_lines_in_place(
+    mut out: tess.img.BinaryImage,
+    dpi: u32,
+    keep_comps: bool,
+) -> (Vec<tess.img.Rect>, Vec<tess.img.Rect>, Option<Vec<tess.img.ConnComp>>) {
     let max_width = std.num.max(dpi / THIN_LINE_FRACTION, 3)
     let min_run = std.num.max(dpi / MIN_RUN_FRACTION, 10)
+    let close_size = std.num.max(max_width / 3, 1)
 
     // Close nicks in the lines, drop solid areas, and keep long straight runs of the rest.
-    let closed = tess.img.close_brick(bin, std.num.max(max_width / 3, 1), std.num.max(max_width / 3, 1))
-    let hollow = closed.bit_subtract(tess.img.open_brick(closed, max_width, max_width))
-    let vertical = tess.img.open_brick(hollow, 1, min_run)
-    let horizontal = tess.img.open_brick(hollow, min_run, 1)
+    let hollow = close_brick_fast(out, close_size, close_size)
+    if open_brick_solid_fast(hollow, max_width) is .Some(solid) {
+        bit_subtract_in_place(mut hollow, solid)
+    }
+    let vertical_opt = open_vertical_fast(hollow, min_run)
+    let horizontal_opt = open_horizontal_fast(hollow, min_run)
 
     let vertical_boxes: Vec<Edges> = []
     let horizontal_boxes: Vec<Edges> = []
-    if !vertical.is_zero() || !horizontal.is_zero() {
-        // Everything that is on no candidate at all, then what is not on one of each direction.
-        let rest = bin.bit_subtract(vertical).bit_subtract(horizontal)
-        let crossings = vertical.bit_and(horizontal)
-        let beside_vertical = grown_from(tess.img.erode_brick(rest, MAX_LINE_RESIDUE, 1), rest)
-            .bit_or(horizontal)
-            .bit_subtract(crossings)
-        let beside_horizontal = grown_from(tess.img.erode_brick(rest, 1, MAX_LINE_RESIDUE), rest)
-            .bit_or(vertical)
-            .bit_subtract(crossings)
+    if vertical_opt.is_some() || horizontal_opt.is_some() {
+        let rest = out.clone()
+        if vertical_opt is .Some(v) {
+            bit_subtract_in_place(mut rest, v)
+        }
+        if horizontal_opt is .Some(h) {
+            bit_subtract_in_place(mut rest, h)
+        }
+        let crossings: Option<tess.img.BinaryImage> = if vertical_opt is .Some(v) && horizontal_opt is .Some(h) {
+            let c = bit_and_same(v, h)
+            if c.is_zero() { .None } else { .Some(move c) }
+        } else {
+            .None
+        }
 
-        drop_false_lines(mut vertical, beside_vertical, crossings, dpi)
-        vertical_boxes = keep_long_lines(mut vertical, crossings, dpi, .Vertical)
-        crossings = vertical.bit_and(horizontal)
-        drop_false_lines(mut horizontal, beside_horizontal, crossings, dpi)
-        horizontal_boxes = keep_long_lines(mut horizontal, crossings, dpi, .Horizontal)
+        let beside_vertical: Option<tess.img.BinaryImage> = if vertical_opt.is_some() {
+            let bv = erode_h_fast(rest, MAX_LINE_RESIDUE)
+            seedfill_binary_8_in_place(mut bv, rest)
+            if horizontal_opt is .Some(h) {
+                bit_or_in_place(mut bv, h)
+            }
+            if crossings is .Some(c) {
+                bit_subtract_in_place(mut bv, c)
+            }
+            .Some(move bv)
+        } else {
+            .None
+        }
 
-        erase_with_residue(mut out, vertical, beside_vertical)
-        erase_with_residue(mut out, horizontal, beside_horizontal)
+        let beside_horizontal: Option<tess.img.BinaryImage> = if horizontal_opt.is_some() {
+            let bh = erode_v_fast(rest, MAX_LINE_RESIDUE)
+            seedfill_binary_8_in_place(mut bh, rest)
+            if vertical_opt is .Some(v) {
+                bit_or_in_place(mut bh, v)
+            }
+            if crossings is .Some(c) {
+                bit_subtract_in_place(mut bh, c)
+            }
+            .Some(move bh)
+        } else {
+            .None
+        }
+
+        let kept_vertical: Option<tess.img.BinaryImage> = .None
+        if move vertical_opt is .Some(v) {
+            let v_img = v
+            if beside_vertical is .Some(bv) {
+                if drop_false_lines(mut v_img, bv, crossings, dpi) > 0 {
+                    vertical_boxes = keep_long_lines(mut v_img, crossings, dpi, .Vertical)
+                }
+            }
+            if !vertical_boxes.is_empty() {
+                kept_vertical = .Some(move v_img)
+            }
+        }
+
+        // Recompute crossings after vertical filtering, matching the reference order.
+        let h_crossings: Option<tess.img.BinaryImage> = if kept_vertical is .Some(v) && horizontal_opt is .Some(h) {
+            let c = bit_and_same(v, h)
+            if c.is_zero() { .None } else { .Some(move c) }
+        } else {
+            .None
+        }
+
+        let kept_horizontal: Option<tess.img.BinaryImage> = .None
+        if move horizontal_opt is .Some(h) {
+            let h_img = h
+            if beside_horizontal is .Some(bh) {
+                if drop_false_lines(mut h_img, bh, h_crossings, dpi) > 0 {
+                    horizontal_boxes = keep_long_lines(mut h_img, h_crossings, dpi, .Horizontal)
+                }
+            }
+            if !horizontal_boxes.is_empty() {
+                kept_horizontal = .Some(move h_img)
+            }
+        }
+
+        if kept_vertical is .Some(v) && beside_vertical is .Some(bv) {
+            erase_with_residue(mut out, v, bv)
+        }
+        if kept_horizontal is .Some(h) && beside_horizontal is .Some(bh) {
+            erase_with_residue(mut out, h, bh)
+        }
         // Ink around the points where lines crossed.
-        let joins = tess.img.dilate_brick(vertical.bit_and(horizontal), 5, 5)
-        if !joins.is_zero() {
-            out = out.bit_subtract(tess.img.seedfill_binary(joins, out, 8))
+        if kept_vertical is .Some(v) && kept_horizontal is .Some(h) {
+            let cross = bit_and_same(v, h)
+            if !cross.is_zero() {
+                let joins = dilate_brick_fast(cross, 5, 5)
+                seedfill_binary_8_in_place(mut joins, out)
+                bit_subtract_in_place(mut out, joins)
+            }
         }
     }
-    erase_bars(mut out, dpi, mut horizontal_boxes, mut vertical_boxes)
-    (out, [rect_of(box) for box in horizontal_boxes], [rect_of(box) for box in vertical_boxes])
+    let comps = erase_bars(mut out, dpi, mut horizontal_boxes, mut vertical_boxes, keep_comps)
+    ([rect_of(box) for box in horizontal_boxes], [rect_of(box) for box in vertical_boxes], move comps)
 }
 
 /// Direction of a rule line.
@@ -99,20 +187,16 @@ priv fn length_along(box: Edges, axis: RuleAxis) -> i32 {
     if axis == .Horizontal { width_of(box) } else { height_of(box) }
 }
 
-/// Grows `seed` through the ink of `mask` it touches.
-priv fn grown_from(seed: tess.img.BinaryImage, mask: tess.img.BinaryImage) -> tess.img.BinaryImage {
-    tess.img.seedfill_binary(seed, mask, 8)
-}
-
 /// Clears candidates that are too thick for their length, or that have much other ink right
-/// beside them without crossing two other lines (`FilterFalsePositives`).
+/// beside them without crossing two other lines (`FilterFalsePositives`). Returns how many stay.
 priv fn drop_false_lines(
     mut lines: tess.img.BinaryImage,
     beside: tess.img.BinaryImage,
-    crossings: tess.img.BinaryImage,
+    crossings: Option<tess.img.BinaryImage>,
     dpi: u32,
-) {
+) -> u64 {
     let min_thick_length = (dpi.to_f32() * THICK_LENGTH_INCHES).to_i32()
+    let kept: u64 = 0
     for (rect, mask) in tess.img.conn_comp_with_masks(lines, 8) {
         let stroke = max_stroke_width(mask)
         let is_blunt = rect.width >= MIN_THICK_WIDTH && rect.height >= MIN_THICK_WIDTH
@@ -120,12 +204,21 @@ priv fn drop_false_lines(
             && stroke > MIN_THICK_WIDTH
         if is_blunt || (count_parts(crossings, rect) < 2 && is_crowded(beside, rect, stroke)) {
             lines.clear_in_rect(rect)
+        } else {
+            kept += 1
         }
     }
+    kept
 }
 
 /// Twice the largest distance from ink to paper (`MaxStrokeWidth`).
 priv fn max_stroke_width(bin: tess.img.BinaryImage) -> i32 {
+    if bin.width == 0 || bin.height == 0 {
+        return 0
+    }
+    if bin.width <= 2 || bin.height <= 2 {
+        return if bin.is_zero() { 0 } else { 2 }
+    }
     let deepest: u8 = 0
     for distance in tess.img.distance_function(bin, 4).pixels {
         deepest = std.num.max(deepest, distance)
@@ -134,19 +227,53 @@ priv fn max_stroke_width(bin: tess.img.BinaryImage) -> i32 {
 }
 
 /// Connected parts of `bin` inside `rect`.
-priv fn count_parts(bin: tess.img.BinaryImage, rect: tess.img.Rect) -> u64 {
-    match try bin.clipped(rect) {
+priv fn count_parts(bin: Option<tess.img.BinaryImage>, rect: tess.img.Rect) -> u64 {
+    let .Some(img) = bin else { return 0 }
+    if count_ink(img, rect) == 0 {
+        return 0
+    }
+    match try img.clipped(rect) {
         .Ok(part) => tess.img.count_conn_comp(part, 8)
         .Err(_) => 0
     }
 }
 
-/// Ink of `bin` inside `rect`.
+/// Ink of `bin` inside `rect`, counted directly on packed words without copying.
 priv fn count_ink(bin: tess.img.BinaryImage, rect: tess.img.Rect) -> u64 {
-    match try bin.clipped(rect) {
-        .Ok(part) => part.count_pixels()
-        .Err(_) => 0
+    let x0 = std.num.max(rect.x, 0)
+    let y0 = std.num.max(rect.y, 0)
+    let x1 = std.num.min(rect.x + rect.width, bin.width.to_i32())
+    let y1 = std.num.min(rect.y + rect.height, bin.height.to_i32())
+    if x0 >= x1 || y0 >= y1 {
+        return 0
     }
+    let ux0 = x0.to_u64()
+    let ux1 = x1.to_u64()
+    let first_word = ux0 / 32
+    let last_word = (ux1 - 1) / 32
+    let wpl = bin.wpl.to_u64()
+    let total: u64 = 0
+    if first_word == last_word {
+        let mask = word_span_mask(first_word, ux0, ux1)
+        let idx = y0.to_u64() * wpl + first_word
+        for _ in y0..y1 {
+            total += (bin.words[idx] & mask).popcount().to_u64()
+            idx += wpl
+        }
+        return total
+    }
+    let first_mask = word_span_mask(first_word, ux0, ux1)
+    let last_mask = word_span_mask(last_word, ux0, ux1)
+    let row = y0.to_u64() * wpl
+    for _ in y0..y1 {
+        total += (bin.words[row + first_word] & first_mask).popcount().to_u64()
+        for i in first_word + 1..last_word {
+            total += bin.words[row + i].popcount().to_u64()
+        }
+        total += (bin.words[row + last_word] & last_mask).popcount().to_u64()
+        row += wpl
+    }
+    total
 }
 
 /// Whether the strips of one stroke width on both sides of a line hold much ink.
@@ -167,7 +294,7 @@ priv fn is_crowded(beside: tess.img.BinaryImage, rect: tess.img.Rect, stroke: i3
 /// crossings, and clears the rest from `lines`. Returns one box per kept line.
 priv fn keep_long_lines(
     mut lines: tess.img.BinaryImage,
-    crossings: tess.img.BinaryImage,
+    crossings: Option<tess.img.BinaryImage>,
     dpi: u32,
     axis: RuleAxis,
 ) -> Vec<Edges> {
@@ -232,36 +359,51 @@ priv fn erase_with_residue(
     if lines.is_zero() {
         return
     }
-    let without = bin.bit_subtract(lines)
-    let residue = without.bit_subtract(others)
-    let fat = grown_from(tess.img.dilate_brick(lines, 3, 3), residue)
-    bin = without.bit_subtract(fat)
+    bit_subtract_in_place(mut bin, lines)
+    let residue = bit_subtract_same(bin, others)
+    let fat = dilate_brick_fast(lines, 3, 3)
+    seedfill_binary_8_in_place(mut fat, residue)
+    bit_subtract_in_place(mut bin, fat)
 }
 
 /// Erases solid bars too thick for the thin-line search: at least an inch long and twelve times
-/// as long as thick.
+/// as long as thick. When `keep_comps` is true, returns the remaining components of `bin`.
 priv fn erase_bars(
     mut bin: tess.img.BinaryImage,
     dpi: u32,
     mut horizontal: Vec<Edges>,
     mut vertical: Vec<Edges>,
-) {
+    keep_comps: bool,
+) -> Option<Vec<tess.img.ConnComp>> {
     let inch = dpi.to_i32()
-    for comp in tess.img.conn_comp(bin, 8) {
+    let comps = tess.img.conn_comp(bin, 8)
+    let erased_any = false
+    let kept: Vec<tess.img.ConnComp> = if keep_comps { Vec.with_capacity(comps.len()) } else { [] }
+    for comp in comps {
         let long = std.num.max(comp.box.width, comp.box.height)
         let short = std.num.min(comp.box.width, comp.box.height)
-        if long < inch || short * 12 > long {
-            continue
-        }
-        let is_solid = comp.area.to_f32() >= 0.8f32 * long.to_f32() * short.to_f32()
-        if is_solid {
+        let is_bar = long >= inch && short * 12 <= long
+            && comp.area.to_f32() >= 0.8f32 * long.to_f32() * short.to_f32()
+        if is_bar {
             bin.clear_in_rect(comp.box)
+            erased_any = true
             if comp.box.width > comp.box.height {
                 horizontal.push(edges_of(comp.box))
             } else {
                 vertical.push(edges_of(comp.box))
             }
+        } else if keep_comps {
+            kept.push(comp)
         }
+    }
+    if !keep_comps {
+        return .None
+    }
+    if erased_any {
+        // Erasing a bar's bounding box can clip another component inside it, so recompute if any bar fell.
+        .None
+    } else {
+        .Some(move kept)
     }
 }
 
@@ -274,61 +416,98 @@ pub fn find_and_remove_images(
     bin: tess.img.BinaryImage,
     dpi: u32,
 ) -> (tess.img.BinaryImage, Vec<tess.img.Rect>) {
-    let out = without_margins(bin, dpi)
-    let mask = photo_mask(out, dpi)
-    if mask.is_zero() {
-        return (out, [])
-    }
-    let sizes = [comp.box for comp in tess.img.conn_comp(out, 8)]
+    let out = bin.clone()
+    let (photos, _) = remove_images_in_place(mut out, dpi, .None)
+    (out, photos)
+}
+
+/// Internal in-place image and dark-margin removal. Reuses `cached_comps` when margins are absent
+/// and returns it unchanged when no pixels of `out` were modified.
+priv fn remove_images_in_place(
+    mut out: tess.img.BinaryImage,
+    dpi: u32,
+    move cached_comps: Option<Vec<tess.img.ConnComp>>,
+) -> (Vec<tess.img.Rect>, Option<Vec<tess.img.ConnComp>>) {
+    let had_margins = erase_margins_in_place(mut out, dpi)
+    let comps: Option<Vec<tess.img.ConnComp>> = if had_margins { .None } else { move cached_comps }
+    let .Some(mask) = photo_mask(out, dpi) else { return ([], move comps) }
     let min_side = std.num.max(dpi / 4, 24).to_i32()
+    let min_area = 4 * min_side.to_i64() * min_side.to_i64()
+    let mask_parts = tess.img.conn_comp_with_masks(mask, 8)
+    let has_large = for (rect, _) in mask_parts {
+        if std.num.min(rect.width, rect.height) >= min_side
+            && rect.width.to_i64() * rect.height.to_i64() >= min_area
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_large {
+        return ([], move comps)
+    }
+    let all_comps = if move comps is .Some(c) { c } else { tess.img.conn_comp(out, 8) }
+    let sizes = [comp.box for comp in all_comps]
     let photos: Vec<Edges> = []
-    for (rect, part) in tess.img.conn_comp_with_masks(mask, 8) {
+    let erased_any = false
+    for (rect, part) in mask_parts {
         let is_large = std.num.min(rect.width, rect.height) >= min_side
-            && rect.width.to_i64() * rect.height.to_i64() >= 4 * min_side.to_i64() * min_side.to_i64()
+            && rect.width.to_i64() * rect.height.to_i64() >= min_area
         if !is_large || is_headline_letter(edges_of(rect), sizes) {
             continue
         }
         out.rasterop(rect.x, rect.y, rect.width, rect.height, .DstAndNotSrc, part, 0, 0)
-        if !is_margin_remnant(edges_of(rect), part, bin) {
+        erased_any = true
+        if !is_margin_remnant(edges_of(rect), part, out) {
             photos.push(edges_of(rect))
         }
     }
-    (out, [rect_of(box) for box in photos])
+    let next_comps: Option<Vec<tess.img.ConnComp>> = if erased_any { .None } else { .Some(move all_comps) }
+    ([rect_of(box) for box in photos], move next_comps)
 }
 
-/// Pixels that belong to photos (`ImageFind::FindImages`), in an image of the size of `bin`.
-priv fn photo_mask(bin: tess.img.BinaryImage, dpi: u32) -> tess.img.BinaryImage {
-    let blank = bin.bit_xor(bin)
-    // The halftone finder expects about 150 dpi.
-    let (level, factor) = if dpi >= 500 { (1u32, 4u32) } else { (0u32, 2u32) }
-    let .Some(reduced) = (try bin.reduce_rank_binary_cascade(1, level, 0, 0)).ok() else { return blank }
-    let halftone = tess.img.gen_halftone_mask(reduced)
+/// Pixels that belong to photos (`ImageFind::FindImages`), or `.None` if none are found.
+priv fn photo_mask(bin: tess.img.BinaryImage, dpi: u32) -> Option<tess.img.BinaryImage> {
+    let reduced = (try bin.reduce_rank_binary_2(1)).ok()?
+    let (src_reduced, factor) = if dpi >= 500 {
+        ((try reduced.reduce_rank_binary_2(1)).ok()?, 4u32)
+    } else {
+        (move reduced, 2u32)
+    }
+    let halftone = tess.img.gen_halftone_mask(src_reduced)
     if halftone.is_zero() {
-        return blank
+        return .None
     }
-    let .Some(seed) = (try halftone.expand_replicate(factor)).ok() else { return blank }
-    // Same size as the page, then grown to ink that the reduced mask missed at the edges.
-    let mask = blank.bit_or(seed)
-    mask = mask.bit_or(tess.img.seedfill_binary(mask, bin, 8))
+    let seed = (try halftone.expand_replicate(factor)).ok()?
+    // Copy seed into page dimensions, then grow to ink that the reduced mask missed at the edges.
+    let mask = zero_binary(bin.width, bin.height)
+    copy_overlapping(mut mask, seed)
+    let grown = mask.clone()
+    seedfill_binary_8_in_place(mut grown, bin)
+    bit_or_in_place(mut mask, grown)
     if thick_parts(mask) is .Some(thick) {
-        mask = mask.bit_and(blank.bit_or(thick))
+        mask_to_overlapping(mut mask, thick)
     }
-    mask
+    if mask.is_zero() { .None } else { .Some(move mask) }
 }
 
 /// Areas of a photo mask that are more than a line or bar joined to it.
 priv fn thick_parts(mask: tess.img.BinaryImage) -> Option<tess.img.BinaryImage> {
-    let fine = (try mask.reduce_rank_binary_cascade(1, 1, 3, 3)).ok()
-    let quarter = (try mask.reduce_rank_binary_cascade(1, 1, 1, 1)).ok()
-    let (.Some(fine_mask), .Some(sixteenth)) = (move fine, move quarter) else { return .None }
-    let keep = tess.img.dilate_brick(fine_mask, 5, 5)
+    // Share the first two 2x rank-1 reductions between both cascades.
+    let half = (try mask.reduce_rank_binary_2(1)).ok()?
+    let quarter = (try half.reduce_rank_binary_2(1)).ok()?
+    let fine_half = (try quarter.reduce_rank_binary_2(3)).ok()?
+    let fine_mask = (try fine_half.reduce_rank_binary_2(3)).ok()?
+    let eighth = (try quarter.reduce_rank_binary_2(1)).ok()?
+    let sixteenth = (try eighth.reduce_rank_binary_2(1)).ok()?
+    let keep = dilate_brick_fast(fine_mask, 5, 5)
     if (try sixteenth.reduce_rank_binary_cascade(3, 3, 3, 0)).ok() is .Some(coarse) {
-        let wide = (try tess.img.dilate_brick(coarse, 5, 5).expand_replicate(8)).ok()
+        let wide = (try dilate_brick_fast(coarse, 5, 5).expand_replicate(8)).ok()
         if wide is .Some(areas) {
             keep = keep.bit_and(areas)
         }
     }
-    (try tess.img.dilate_brick(keep, 3, 3).expand_replicate(16)).ok()
+    (try dilate_brick_fast(keep, 3, 3).expand_replicate(16)).ok()
 }
 
 /// Whether a region only frames the page: it reaches along most of an image edge but fills little
@@ -355,106 +534,329 @@ priv fn is_headline_letter(box: Edges, others: [tess.img.Rect]) -> bool {
             && -overlap_x(other, box) <= height
         if is_mate {
             mates += 1
+            if mates >= 2 {
+                return true
+            }
         }
     }
-    mates >= 2
+    false
 }
 
 /// Erases the dark bands a scanner leaves around a page that is smaller than its glass.
 priv fn without_margins(bin: tess.img.BinaryImage, dpi: u32) -> tess.img.BinaryImage {
     let out = bin.clone()
-    erase_margin_rows(mut out, dpi)
-    let turned = out.rotated_orth(1)
-    if erase_margin_rows(mut turned, dpi) {
-        out = turned.rotated_orth(3)
-    }
+    let _ = erase_margins_in_place(mut out, dpi)
     out
 }
 
-/// Erases dark bands along the top and bottom edges. Returns whether there were any.
-priv fn erase_margin_rows(mut bin: tess.img.BinaryImage, dpi: u32) -> bool {
-    let is_dark = [
-        bin.count_pixels_in_row(y).to_f32() >= MARGIN_DENSITY * bin.width.to_f32() for y in 0..bin.height
-    ]
-    let top = margin_depth(is_dark, dpi)
-    is_dark.reverse()
-    let bottom = margin_depth(is_dark, dpi)
+/// Returns a copy with dark scanner margins erased if any exist, or `.None` if there are none.
+priv fn strip_margins_copy(bin: tess.img.BinaryImage, dpi: u32) -> Option<tess.img.BinaryImage> {
+    let (top, bottom) = find_margin_rows(bin, dpi)
+    let has_rows = top > 0 || bottom > 0
+    if has_rows {
+        let out = bin.clone()
+        apply_margin_rows(mut out, dpi, top, bottom)
+        let (left, right) = find_margin_cols(out, dpi)
+        if left > 0 || right > 0 {
+            apply_margin_cols(mut out, dpi, left, right)
+        }
+        return .Some(move out)
+    }
+    let (left, right) = find_margin_cols(bin, dpi)
+    if left > 0 || right > 0 {
+        let out = bin.clone()
+        apply_margin_cols(mut out, dpi, left, right)
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Erases top, bottom, left, and right dark scanner margins in place without rotating the image.
+priv fn erase_margins_in_place(mut bin: tess.img.BinaryImage, dpi: u32) -> bool {
+    let (top, bottom) = find_margin_rows(bin, dpi)
+    let erased_rows = top > 0 || bottom > 0
+    if erased_rows {
+        apply_margin_rows(mut bin, dpi, top, bottom)
+    }
+    let (left, right) = find_margin_cols(bin, dpi)
+    let erased_cols = left > 0 || right > 0
+    if erased_cols {
+        apply_margin_cols(mut bin, dpi, left, right)
+    }
+    erased_rows || erased_cols
+}
+
+/// Depths `(top, bottom)` of dark horizontal bands at the top and bottom edges, or `(0, 0)`.
+priv fn find_margin_rows(bin: tess.img.BinaryImage, dpi: u32) -> (u32, u32) {
+    if bin.width == 0 || bin.height == 0 {
+        return (0, 0)
+    }
+    let limit = MARGIN_DENSITY * bin.width.to_f32()
+    let max_start = std.num.min(dpi / 10, bin.height)
+    let y: u32 = 0
+    while y < max_start && bin.count_pixels_in_row(y).to_f32() < limit {
+        y += 1
+    }
+    let top_start = y
+    while y < bin.height && bin.count_pixels_in_row(y).to_f32() >= limit {
+        y += 1
+    }
+    let top = if y == top_start { 0u32 } else { y }
+
+    let back: u32 = 0
+    while back < max_start && bin.count_pixels_in_row(bin.height - 1 - back).to_f32() < limit {
+        back += 1
+    }
+    let bot_start = back
+    while back < bin.height && bin.count_pixels_in_row(bin.height - 1 - back).to_f32() >= limit {
+        back += 1
+    }
+    let bottom = if back == bot_start { 0u32 } else { back }
+
     // A page that is dark all over has no margins.
     if (top == 0 && bottom == 0) || (top + bottom) * 5 > bin.height * 2 {
-        return false
+        return (0, 0)
     }
-    // The inner edge of a band is ragged, sloped, or rounded: follow its ink a little further.
+    (top, bottom)
+}
+
+/// Clears `(top, bottom)` horizontal bands and their ragged inner edges word-by-word.
+priv fn apply_margin_rows(mut bin: tess.img.BinaryImage, dpi: u32, top: u32, bottom: u32) {
     let reach = dpi / 10
-    for x in 0..bin.width {
-        if top > 0 {
-            let y = 0u32
-            while y < bin.height && (y < top || (y < top + reach && bin.pixel(x, y))) {
-                bin.set_pixel(x, y, false)
-                y += 1
+    let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_u64()
+    let last_mask = last_word_mask(bin.width)
+    if top > 0 {
+        let top_u = top.to_u64()
+        for y in 0..top_u {
+            let row = y * wpl
+            for c in 0..wpl {
+                bin.words[row + c] = 0u32
             }
         }
-        if bottom > 0 {
-            let back = 0u32
-            while back < bin.height
-                && (back < bottom || (back < bottom + reach && bin.pixel(x, bin.height - 1 - back)))
-            {
-                bin.set_pixel(x, bin.height - 1 - back, false)
+        let end = std.num.min(top_u + reach.to_u64(), height)
+        for c in 0..wpl {
+            let active = if c + 1 == wpl { last_mask } else { 0xFFFF_FFFFu32 }
+            for y in top_u..end {
+                let at = y * wpl + c
+                active = active & bin.words[at]
+                if active == 0u32 {
+                    break
+                }
+                bin.words[at] = bin.words[at] & ~active
+            }
+        }
+    }
+    if bottom > 0 {
+        let bot_u = bottom.to_u64()
+        let first_clear = height - bot_u
+        for y in first_clear..height {
+            let row = y * wpl
+            for c in 0..wpl {
+                bin.words[row + c] = 0u32
+            }
+        }
+        let reach_u = std.num.min(reach.to_u64(), first_clear)
+        for c in 0..wpl {
+            let active = if c + 1 == wpl { last_mask } else { 0xFFFF_FFFFu32 }
+            for step in 0..reach_u {
+                let y = first_clear - 1 - step
+                let at = y * wpl + c
+                active = active & bin.words[at]
+                if active == 0u32 {
+                    break
+                }
+                bin.words[at] = bin.words[at] & ~active
+            }
+        }
+    }
+}
+
+/// Counts foreground pixels for each of the 32 bit columns inside word column `wc`.
+priv fn count_word_column(bin: tess.img.BinaryImage, wc: u64) -> [u32; 32] {
+    let ones: [u32; 32] = [0u32; 32]
+    let zeros: [u32; 32] = [0u32; 32]
+    let all_ones: u32 = 0
+    let wpl = bin.wpl.to_u64()
+    let idx = wc
+    for _ in 0..bin.height.to_u64() {
+        let w = bin.words[idx]
+        idx += wpl
+        if w == 0u32 {
+            continue
+        }
+        if w == 0xFFFF_FFFFu32 {
+            all_ones += 1
+            continue
+        }
+        if w.popcount() > 16u32 {
+            all_ones += 1
+            let inv = ~w
+            while inv != 0u32 {
+                let b = inv.leading_zeros()
+                zeros[b.to_u64()] += 1
+                inv = inv & ~(0x8000_0000u32 >> b)
+            }
+        } else {
+            let bits = w
+            while bits != 0u32 {
+                let b = bits.leading_zeros()
+                ones[b.to_u64()] += 1
+                bits = bits & ~(0x8000_0000u32 >> b)
+            }
+        }
+    }
+    if all_ones > 0 {
+        for b in 0..32u64 {
+            ones[b] = ones[b] + all_ones - zeros[b]
+        }
+    }
+    ones
+}
+
+/// Depths `(left, right)` of dark vertical bands at the left and right edges, or `(0, 0)`.
+priv fn find_margin_cols(bin: tess.img.BinaryImage, dpi: u32) -> (u32, u32) {
+    if bin.width == 0 || bin.height == 0 {
+        return (0, 0)
+    }
+    let limit = MARGIN_DENSITY * bin.height.to_f32()
+    let max_start = std.num.min(dpi / 10, bin.width)
+    let width_u = bin.width.to_u64()
+
+    // Left edge: load one 32-column word slice at a time until the dark band ends.
+    let x: u64 = 0
+    let cached_wc: u64 = std.u64.MAX
+    let counts: [u32; 32] = [0u32; 32]
+    while x < max_start.to_u64() {
+        let wc = x / 32
+        if wc != cached_wc {
+            counts = count_word_column(bin, wc)
+            cached_wc = wc
+        }
+        if counts[x & 31].to_f32() >= limit {
+            break
+        }
+        x += 1
+    }
+    let left_start = x
+    while x < width_u {
+        let wc = x / 32
+        if wc != cached_wc {
+            counts = count_word_column(bin, wc)
+            cached_wc = wc
+        }
+        if counts[x & 31].to_f32() < limit {
+            break
+        }
+        x += 1
+    }
+    let left = if x == left_start { 0u32 } else { x.to_u32() }
+
+    // Right edge: scan inward from `width - 1`.
+    let back: u64 = 0
+    while back < max_start.to_u64() {
+        let col = width_u - 1 - back
+        let wc = col / 32
+        if wc != cached_wc {
+            counts = count_word_column(bin, wc)
+            cached_wc = wc
+        }
+        if counts[col & 31].to_f32() >= limit {
+            break
+        }
+        back += 1
+    }
+    let right_start = back
+    while back < width_u {
+        let col = width_u - 1 - back
+        let wc = col / 32
+        if wc != cached_wc {
+            counts = count_word_column(bin, wc)
+            cached_wc = wc
+        }
+        if counts[col & 31].to_f32() < limit {
+            break
+        }
+        back += 1
+    }
+    let right = if back == right_start { 0u32 } else { back.to_u32() }
+
+    if (left == 0 && right == 0) || (left + right) * 5 > bin.width * 2 {
+        return (0, 0)
+    }
+    (left, right)
+}
+
+/// Clears `(left, right)` vertical bands and their ragged inner edges directly on packed words.
+priv fn apply_margin_cols(mut bin: tess.img.BinaryImage, dpi: u32, left: u32, right: u32) {
+    let reach = dpi / 10
+    if left > 0 {
+        bin.clear_in_rect(tess.img.Rect { x: 0, y: 0, width: left.to_i32(), height: bin.height.to_i32() })
+        let end_x = std.num.min(left + reach, bin.width)
+        for y in 0..bin.height {
+            let x = left
+            while x < end_x && bin.pixel(x, y) {
+                bin.set_pixel(x, y, false)
+                x += 1
+            }
+        }
+    }
+    if right > 0 {
+        let start_x = bin.width - right
+        bin.clear_in_rect(tess.img.Rect { x: start_x.to_i32(), y: 0, width: right.to_i32(), height: bin.height.to_i32() })
+        let end_back = std.num.min(right + reach, bin.width)
+        for y in 0..bin.height {
+            let back = right
+            while back < end_back && bin.pixel(bin.width - 1 - back, y) {
+                bin.set_pixel(bin.width - 1 - back, y, false)
                 back += 1
             }
         }
     }
-    true
-}
-
-/// Rows from the edge to the inner end of a dark band that starts within 1/10 inch of it, or 0.
-priv fn margin_depth(is_dark: [bool], dpi: u32) -> u32 {
-    let at: u64 = 0
-    while at < is_dark.len() && at < (dpi / 10).to_u64() && !is_dark[at] {
-        at += 1
-    }
-    let start = at
-    while at < is_dark.len() && is_dark[at] {
-        at += 1
-    }
-    if at == start { 0 } else { at.to_u32() }
 }
 
 /// Binarizes a page and takes rule lines and photos out of it, leaving in `text_binary` the
 /// characters that orientation and script detection should look at. A `dpi` of 0 means 300.
 pub fn prepare_for_osd(gray: tess.img.GrayImage, dpi: u32) -> CleanResult {
     let resolution = if dpi == 0 { 300u32 } else { dpi }
-    clean(binarize(gray, false), resolution, true, true)
+    let (result, _) = clean_with_comps(binarize(gray, false), resolution, true, true, false)
+    result
 }
 
 /// Takes rule lines and photos, if asked to, out of a binarized page.
-priv fn clean(
+priv fn clean_with_comps(
     move binary: tess.img.BinaryImage,
     dpi: u32,
     remove_lines: bool,
     remove_images: bool,
-) -> CleanResult {
+    keep_comps: bool,
+) -> (CleanResult, Option<Vec<tess.img.ConnComp>>) {
     let text = binary.clone()
     let horizontal: Vec<tess.img.Rect> = []
     let vertical: Vec<tess.img.Rect> = []
     let images: Vec<tess.img.Rect> = []
+    let comps: Option<Vec<tess.img.ConnComp>> = .None
     if remove_lines {
-        let (cleaned, rows, columns) = find_and_remove_lines(text, dpi)
-        text = cleaned
-        horizontal = rows
-        vertical = columns
+        let (rows, columns, found_comps) = remove_lines_in_place(mut text, dpi, keep_comps)
+        horizontal = move rows
+        vertical = move columns
+        comps = move found_comps
     }
     if remove_images {
-        let (cleaned, regions) = find_and_remove_images(text, dpi)
-        text = cleaned
-        images = regions
+        let (regions, next_comps) = remove_images_in_place(mut text, dpi, move comps)
+        images = move regions
+        comps = move next_comps
     }
-    CleanResult {
-        binary: move binary
-        text_binary: move text
-        horizontal_lines: move horizontal
-        vertical_lines: move vertical
-        image_regions: move images
-    }
+    (
+        CleanResult {
+            binary: move binary
+            text_binary: move text
+            horizontal_lines: move horizontal
+            vertical_lines: move vertical
+            image_regions: move images
+        },
+        move comps,
+    )
 }
 
 /// Removes a ring around a word (`RemoveEnclosingCircle`): shrinks the area that is not connected
@@ -468,7 +870,7 @@ pub fn remove_enclosing_circle(bin: tess.img.BinaryImage) -> tess.img.BinaryImag
         return bin.clone()
     }
     let paper = bin.invert()
-    let frame = bin.bit_xor(bin)
+    let frame = zero_binary(bin.width, bin.height)
     let (width, height) = (bin.width.to_i32(), bin.height.to_i32())
     frame.fill_in_rect(bin.bounds())
     frame.clear_in_rect(tess.img.Rect { x: 1, y: 1, width: width - 2, height: height - 2 })
@@ -480,7 +882,7 @@ pub fn remove_enclosing_circle(bin: tess.img.BinaryImage) -> tess.img.BinaryImag
     let best: Option<tess.img.BinaryImage> = .None
     for _ in 1..MAX_CIRCLE_EROSIONS {
         inside = tess.img.erode_brick(inside, 3, 3)
-        let kept = bin.bit_and(inside)
+        let kept = bit_and_same(bin, inside)
         let count = tess.img.count_conn_comp(kept, 8)
         if count > most {
             most = count
@@ -510,4 +912,1126 @@ priv fn has_ring(bin: tess.img.BinaryImage) -> bool {
     let ring = edges_of(widest.box)
     let box_area = widest.box.width.to_u64() * widest.box.height.to_u64()
     widest.area * 2 < box_area && comps.all { comp => joined(ring, edges_of(comp.box)) == ring }
+}
+
+// ============================================================================
+// Fast bit-exact packed-word morphology & bitwise helpers for page cleaning
+// ============================================================================
+
+priv fn zero_binary(width: u32, height: u32) -> tess.img.BinaryImage {
+    let wpl = (width.to_u64() + 31) / 32
+    tess.img.BinaryImage {
+        width
+        height
+        wpl: wpl.to_u32()
+        words: Vec.filled(wpl * height.to_u64(), 0u32)
+    }
+}
+
+@inline
+priv fn last_word_mask(width: u32) -> u32 {
+    let rem = width & 31
+    if rem == 0 { 0xFFFF_FFFFu32 } else { 0xFFFF_FFFFu32 << (32 - rem) }
+}
+
+@inline
+priv fn word_span_mask(index: u64, x0: u64, x1: u64) -> u32 {
+    let start = index * 32
+    let mask = 0xFFFF_FFFFu32
+    if x0 > start {
+        mask = mask >> (x0 - start).to_u32()
+    }
+    if x1 < start + 32 {
+        mask = mask & (0xFFFF_FFFFu32 << (start + 32 - x1).to_u32())
+    }
+    mask
+}
+
+/// In-place `dst = dst & ~src` for two identically-sized images, using 8-word SIMD.
+priv fn bit_subtract_in_place(mut dst: tess.img.BinaryImage, src: tess.img.BinaryImage) {
+    let n = dst.words.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let d = std.simd.u32x8.load_slice(dst.words, i)
+        let s = std.simd.u32x8.load_slice(src.words, i)
+        let out = dst.words.items.slice_mut(i, i + 8)
+        std.simd.u32x8.store_slice(d & ~s, mut out, 0)
+        i += 8
+    }
+    while i < n {
+        dst.words[i] = dst.words[i] & ~src.words[i]
+        i += 1
+    }
+}
+
+/// In-place `dst = dst | src` for two identically-sized images, using 8-word SIMD.
+priv fn bit_or_in_place(mut dst: tess.img.BinaryImage, src: tess.img.BinaryImage) {
+    let n = dst.words.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let d = std.simd.u32x8.load_slice(dst.words, i)
+        let s = std.simd.u32x8.load_slice(src.words, i)
+        let out = dst.words.items.slice_mut(i, i + 8)
+        std.simd.u32x8.store_slice(d | s, mut out, 0)
+        i += 8
+    }
+    while i < n {
+        dst.words[i] = dst.words[i] | src.words[i]
+        i += 1
+    }
+}
+
+/// `a & b` for two identically-sized images, using 8-word SIMD.
+priv fn bit_and_same(a: tess.img.BinaryImage, b: tess.img.BinaryImage) -> tess.img.BinaryImage {
+    let n = a.words.len()
+    let words: Vec<u32> = Vec.filled(n, 0u32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let va = std.simd.u32x8.load_slice(a.words, i)
+        let vb = std.simd.u32x8.load_slice(b.words, i)
+        let out = words.items.slice_mut(i, i + 8)
+        std.simd.u32x8.store_slice(va & vb, mut out, 0)
+        i += 8
+    }
+    while i < n {
+        words[i] = a.words[i] & b.words[i]
+        i += 1
+    }
+    tess.img.BinaryImage { width: a.width, height: a.height, wpl: a.wpl, words: move words }
+}
+
+/// `a & ~b` for two identically-sized images, using 8-word SIMD.
+priv fn bit_subtract_same(a: tess.img.BinaryImage, b: tess.img.BinaryImage) -> tess.img.BinaryImage {
+    let n = a.words.len()
+    let words: Vec<u32> = Vec.filled(n, 0u32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let va = std.simd.u32x8.load_slice(a.words, i)
+        let vb = std.simd.u32x8.load_slice(b.words, i)
+        let out = words.items.slice_mut(i, i + 8)
+        std.simd.u32x8.store_slice(va & ~vb, mut out, 0)
+        i += 8
+    }
+    while i < n {
+        words[i] = a.words[i] & ~b.words[i]
+        i += 1
+    }
+    tess.img.BinaryImage { width: a.width, height: a.height, wpl: a.wpl, words: move words }
+}
+
+/// Copies the overlapping top-left rectangle of `src` into zeroed `dst`.
+priv fn copy_overlapping(mut dst: tess.img.BinaryImage, src: tess.img.BinaryImage) {
+    let rows = std.num.min(dst.height, src.height).to_u64()
+    let cols = std.num.min(dst.width, src.width)
+    if rows == 0 || cols == 0 {
+        return
+    }
+    let full_words = (cols / 32).to_u64()
+    let tail_mask = last_word_mask(cols)
+    let has_tail = (cols & 31) != 0
+    let dst_wpl = dst.wpl.to_u64()
+    let src_wpl = src.wpl.to_u64()
+    for y in 0..rows {
+        let dr = y * dst_wpl
+        let sr = y * src_wpl
+        for i in 0..full_words {
+            dst.words[dr + i] = src.words[sr + i]
+        }
+        if has_tail {
+            dst.words[dr + full_words] = src.words[sr + full_words] & tail_mask
+        }
+    }
+}
+
+/// Masks `dst` by `src` on their overlapping top-left area and clears `dst` outside `src`'s bounds.
+priv fn mask_to_overlapping(mut dst: tess.img.BinaryImage, src: tess.img.BinaryImage) {
+    let rows = std.num.min(dst.height, src.height).to_u64()
+    let cols = std.num.min(dst.width, src.width)
+    let dst_wpl = dst.wpl.to_u64()
+    let src_wpl = src.wpl.to_u64()
+    let full_words = (cols / 32).to_u64()
+    let has_tail = (cols & 31) != 0
+    let tail_mask = last_word_mask(cols)
+    let clear_from = full_words + if has_tail { 1 } else { 0 }
+    for y in 0..rows {
+        let dr = y * dst_wpl
+        let sr = y * src_wpl
+        for i in 0..full_words {
+            dst.words[dr + i] = dst.words[dr + i] & src.words[sr + i]
+        }
+        if has_tail {
+            dst.words[dr + full_words] = dst.words[dr + full_words] & (src.words[sr + full_words] & tail_mask)
+        }
+        for i in clear_from..dst_wpl {
+            dst.words[dr + i] = 0u32
+        }
+    }
+    for y in rows..dst.height.to_u64() {
+        let dr = y * dst_wpl
+        for i in 0..dst_wpl {
+            dst.words[dr + i] = 0u32
+        }
+    }
+}
+
+/// Single-pass 64-bit register horizontal dilation for `hsize <= 33` (falls back above that).
+priv fn dilate_h_fast(bin: tess.img.BinaryImage, hsize: u32) -> tess.img.BinaryImage {
+    if hsize <= 1 || bin.width == 0 || bin.height == 0 {
+        return bin.clone()
+    }
+    if hsize > 33 {
+        return tess.img.dilate_brick(bin, hsize, 1)
+    }
+    let out = zero_binary(bin.width, bin.height)
+    dilate_h_rows(bin, mut out, hsize, 0, bin.height.to_u64())
+    out
+}
+
+/// Horizontal dilation of rows `y0..y1` of `src` into `dst` (which must already be zeroed there).
+priv fn dilate_h_rows(
+    src: tess.img.BinaryImage,
+    mut dst: tess.img.BinaryImage,
+    hsize: u32,
+    y0: u64,
+    y1: u64,
+) {
+    let before = (hsize - 1) / 2
+    let after = hsize / 2
+    let prev_mask: u64 = if before == 0 { 0u64 } else { (1u64 << before) - 1u64 }
+    let last_mask = last_word_mask(src.width)
+    let wpl = src.wpl.to_u64()
+    if hsize == 3 {
+        for y in y0..y1 {
+            let row = y * wpl
+            let prev = 0u32
+            for i in 0..wpl {
+                let curr = src.words[row + i]
+                let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+                if (prev | curr | next) == 0u32 {
+                    dst.words[row + i] = 0u32
+                    prev = 0u32
+                    continue
+                }
+                let w = ((prev.to_u64() & 1u64) << 33) | (curr.to_u64() << 1) | (next >> 31).to_u64()
+                w = w | (w << 1) | (w >> 1)
+                let word = ((w >> 1) & 0xFFFF_FFFFu64).to_u32()
+                dst.words[row + i] = if i + 1 == wpl { word & last_mask } else { word }
+                prev = curr
+            }
+        }
+        return
+    }
+    if hsize == 5 {
+        for y in y0..y1 {
+            let row = y * wpl
+            let prev = 0u32
+            for i in 0..wpl {
+                let curr = src.words[row + i]
+                let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+                if (prev | curr | next) == 0u32 {
+                    dst.words[row + i] = 0u32
+                    prev = 0u32
+                    continue
+                }
+                let w = ((prev.to_u64() & 3u64) << 34) | (curr.to_u64() << 2) | (next >> 30).to_u64()
+                w = w | (w << 1) | (w >> 1)
+                w = w | (w << 1) | (w >> 1)
+                let word = ((w >> 2) & 0xFFFF_FFFFu64).to_u32()
+                dst.words[row + i] = if i + 1 == wpl { word & last_mask } else { word }
+                prev = curr
+            }
+        }
+        return
+    }
+    if hsize == 15 {
+        for y in y0..y1 {
+            let row = y * wpl
+            let prev = 0u32
+            for i in 0..wpl {
+                let curr = src.words[row + i]
+                let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+                if (prev | curr | next) == 0u32 {
+                    dst.words[row + i] = 0u32
+                    prev = 0u32
+                    continue
+                }
+                let w = ((prev.to_u64() & 127u64) << 39) | (curr.to_u64() << 7) | (next >> 25).to_u64()
+                w = w | (w << 1)
+                w = w | (w << 2)
+                w = w | (w << 4)
+                w = w | (w >> 1)
+                w = w | (w >> 2)
+                w = w | (w >> 4)
+                let word = ((w >> 7) & 0xFFFF_FFFFu64).to_u32()
+                dst.words[row + i] = if i + 1 == wpl { word & last_mask } else { word }
+                prev = curr
+            }
+        }
+        return
+    }
+    for y in y0..y1 {
+        let row = y * wpl
+        let prev = 0u32
+        for i in 0..wpl {
+            let curr = src.words[row + i]
+            let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+            if (prev | curr | next) == 0u32 {
+                dst.words[row + i] = 0u32
+                prev = 0u32
+                continue
+            }
+            let hi = if before == 0 { 0u64 } else { (prev.to_u64() & prev_mask) << (32u32 + after) }
+            let lo = if after == 0 { 0u64 } else { (next >> (32u32 - after)).to_u64() }
+            let w = hi | (curr.to_u64() << after) | lo
+            let cov = 1u32
+            while cov < after + 1 {
+                let step = std.num.min(cov, after + 1 - cov)
+                w = w | (w << step)
+                cov += step
+            }
+            cov = 1u32
+            while cov < before + 1 {
+                let step = std.num.min(cov, before + 1 - cov)
+                w = w | (w >> step)
+                cov += step
+            }
+            let word = ((w >> after) & 0xFFFF_FFFFu64).to_u32()
+            dst.words[row + i] = if i + 1 == wpl { word & last_mask } else { word }
+            prev = curr
+        }
+    }
+}
+
+/// Single-pass 64-bit register horizontal erosion for `hsize <= 33` (falls back above that).
+priv fn erode_h_fast(bin: tess.img.BinaryImage, hsize: u32) -> tess.img.BinaryImage {
+    if hsize <= 1 || bin.width == 0 || bin.height == 0 {
+        return bin.clone()
+    }
+    if hsize > 33 {
+        return tess.img.erode_brick(bin, hsize, 1)
+    }
+    let (out, _, _) = erode_h_with_bounds(bin, hsize)
+    out
+}
+
+/// Single-pass horizontal erosion into pre-allocated `dst`, returning `(min_y, max_y)`.
+priv fn erode_h_into(src: tess.img.BinaryImage, mut dst: tess.img.BinaryImage, hsize: u32) -> (u64, u64) {
+    let before = hsize / 2
+    let after = (hsize - 1) / 2
+    let prev_mask: u64 = if before == 0 { 0u64 } else { (1u64 << before) - 1u64 }
+    let wpl = src.wpl.to_u64()
+    let height = src.height.to_u64()
+    let min_y = height
+    let max_y: u64 = 0
+    if hsize == 5 {
+        for y in 0..height {
+            let row = y * wpl
+            let row_any = 0u32
+            let prev = 0u32
+            for i in 0..wpl {
+                let curr = src.words[row + i]
+                if curr == 0u32 {
+                    dst.words[row + i] = 0u32
+                    prev = 0u32
+                    continue
+                }
+                let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+                let w = ((prev.to_u64() & 3u64) << 34) | (curr.to_u64() << 2) | (next >> 30).to_u64()
+                w = w & (w << 1) & (w >> 1)
+                w = w & (w << 1) & (w >> 1)
+                let word = ((w >> 2) & 0xFFFF_FFFFu64).to_u32()
+                dst.words[row + i] = word
+                row_any = row_any | word
+                prev = curr
+            }
+            if row_any != 0u32 {
+                if min_y == height { min_y = y }
+                max_y = y + 1
+            }
+        }
+        return (min_y, max_y)
+    }
+    if hsize == 6 {
+        for y in 0..height {
+            let row = y * wpl
+            let row_any = 0u32
+            let prev = 0u32
+            for i in 0..wpl {
+                let curr = src.words[row + i]
+                if curr == 0u32 {
+                    dst.words[row + i] = 0u32
+                    prev = 0u32
+                    continue
+                }
+                let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+                let w = ((prev.to_u64() & 7u64) << 34) | (curr.to_u64() << 2) | (next >> 30).to_u64()
+                w = w & (w << 1)
+                w = w & (w << 1)
+                w = w & (w >> 1)
+                w = w & (w >> 2)
+                let word = ((w >> 2) & 0xFFFF_FFFFu64).to_u32()
+                dst.words[row + i] = word
+                row_any = row_any | word
+                prev = curr
+            }
+            if row_any != 0u32 {
+                if min_y == height { min_y = y }
+                max_y = y + 1
+            }
+        }
+        return (min_y, max_y)
+    }
+    if hsize == 15 {
+        for y in 0..height {
+            let row = y * wpl
+            let row_any = 0u32
+            let prev = 0u32
+            for i in 0..wpl {
+                let curr = src.words[row + i]
+                if curr == 0u32 {
+                    dst.words[row + i] = 0u32
+                    prev = 0u32
+                    continue
+                }
+                let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+                let w = ((prev.to_u64() & 127u64) << 39) | (curr.to_u64() << 7) | (next >> 25).to_u64()
+                w = w & (w << 1)
+                w = w & (w << 2)
+                w = w & (w << 4)
+                w = w & (w >> 1)
+                w = w & (w >> 2)
+                w = w & (w >> 4)
+                let word = ((w >> 7) & 0xFFFF_FFFFu64).to_u32()
+                dst.words[row + i] = word
+                row_any = row_any | word
+                prev = curr
+            }
+            if row_any != 0u32 {
+                if min_y == height { min_y = y }
+                max_y = y + 1
+            }
+        }
+        return (min_y, max_y)
+    }
+    for y in 0..height {
+        let row = y * wpl
+        let row_any = 0u32
+        let prev = 0u32
+        for i in 0..wpl {
+            let curr = src.words[row + i]
+            if curr == 0u32 {
+                dst.words[row + i] = 0u32
+                prev = 0u32
+                continue
+            }
+            let next = if i + 1 < wpl { src.words[row + i + 1] } else { 0u32 }
+            let hi = if before == 0 { 0u64 } else { (prev.to_u64() & prev_mask) << (32u32 + after) }
+            let lo = if after == 0 { 0u64 } else { (next >> (32u32 - after)).to_u64() }
+            let w = hi | (curr.to_u64() << after) | lo
+            let cov = 1u32
+            while cov < after + 1 {
+                let step = std.num.min(cov, after + 1 - cov)
+                w = w & (w << step)
+                cov += step
+            }
+            cov = 1u32
+            while cov < before + 1 {
+                let step = std.num.min(cov, before + 1 - cov)
+                w = w & (w >> step)
+                cov += step
+            }
+            let word = ((w >> after) & 0xFFFF_FFFFu64).to_u32()
+            dst.words[row + i] = word
+            row_any = row_any | word
+            prev = curr
+        }
+        if row_any != 0u32 {
+            if min_y == height {
+                min_y = y
+            }
+            max_y = y + 1
+        }
+    }
+    (min_y, max_y)
+}
+
+/// Single-pass horizontal erosion returning `(eroded, first_nonzero_row, end_nonzero_row)`.
+priv fn erode_h_with_bounds(bin: tess.img.BinaryImage, hsize: u32) -> (tess.img.BinaryImage, u64, u64) {
+    let out = zero_binary(bin.width, bin.height)
+    let (min_y, max_y) = erode_h_into(bin, mut out, hsize)
+    (move out, min_y, max_y)
+}
+
+/// Vertical join across `offset` rows using `std.simd.u32x8` (`is_or`: dilate, else erode).
+priv fn join_rows_simd(mut bin: tess.img.BinaryImage, offset: i64, is_or: bool, y_start: u64, y_end: u64) {
+    if y_start >= y_end {
+        return
+    }
+    let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_i64()
+    let count = y_end - y_start
+    for n in 0..count {
+        let y = if offset > 0 { (y_start + n).to_i64() } else { (y_end - 1 - n).to_i64() }
+        let row = y.to_u64() * wpl
+        let other = y + offset
+        if other >= 0 && other < height {
+            let other_row = other.to_u64() * wpl
+            let i: u64 = 0
+            while i + 8 <= wpl {
+                let a = std.simd.u32x8.load_slice(bin.words, row + i)
+                let b = std.simd.u32x8.load_slice(bin.words, other_row + i)
+                let combined = if is_or { a | b } else { a & b }
+                let dst = bin.words.items.slice_mut(row + i, row + i + 8)
+                std.simd.u32x8.store_slice(combined, mut dst, 0)
+                i += 8
+            }
+            while i < wpl {
+                let a = bin.words[row + i]
+                let b = bin.words[other_row + i]
+                bin.words[row + i] = if is_or { a | b } else { a & b }
+                i += 1
+            }
+        } else if !is_or {
+            for i in 0..wpl {
+                bin.words[row + i] = 0u32
+            }
+        }
+    }
+}
+
+priv fn dilate_v_simd_range(mut bin: tess.img.BinaryImage, vsize: u32, y_start: u64, y_end: u64) {
+    if vsize <= 1 || y_start >= y_end {
+        return
+    }
+    let before = ((vsize - 1) / 2).to_i64()
+    let after = (vsize / 2).to_i64()
+    let covered: i64 = 1
+    while covered < after + 1 {
+        let step = std.num.min(covered, after + 1 - covered)
+        join_rows_simd(mut bin, step, true, y_start, y_end)
+        covered += step
+    }
+    covered = 1
+    while covered < before + 1 {
+        let step = std.num.min(covered, before + 1 - covered)
+        join_rows_simd(mut bin, -step, true, y_start, y_end)
+        covered += step
+    }
+}
+
+priv fn erode_v_simd_range(mut bin: tess.img.BinaryImage, vsize: u32, y_start: u64, y_end: u64) {
+    if vsize <= 1 || y_start >= y_end {
+        return
+    }
+    let before = (vsize / 2).to_i64()
+    let after = ((vsize - 1) / 2).to_i64()
+    let covered: i64 = 1
+    while covered < after + 1 {
+        let step = std.num.min(covered, after + 1 - covered)
+        join_rows_simd(mut bin, step, false, y_start, y_end)
+        covered += step
+    }
+    covered = 1
+    while covered < before + 1 {
+        let step = std.num.min(covered, before + 1 - covered)
+        join_rows_simd(mut bin, -step, false, y_start, y_end)
+        covered += step
+    }
+}
+
+/// Fused 1-pass `u32x8` vertical 5-row dilation (`[y-2..=y+2]`) from `src` into `dst`.
+priv fn dilate_v5_simd_into(src: tess.img.BinaryImage, mut dst: tess.img.BinaryImage) {
+    let height = src.height.to_u64()
+    let wpl = src.wpl.to_u64()
+    for y in 0..height {
+        let r0 = if y >= 2 { (y - 2) * wpl } else { 0 }
+        let r1 = if y >= 1 { (y - 1) * wpl } else { 0 }
+        let r2 = y * wpl
+        let r3 = if y + 1 < height { (y + 1) * wpl } else { r2 }
+        let r4 = if y + 2 < height { (y + 2) * wpl } else { r3 }
+        let i: u64 = 0
+        while i + 8 <= wpl {
+            let v = std.simd.u32x8.load_slice(src.words, r0 + i)
+                | std.simd.u32x8.load_slice(src.words, r1 + i)
+                | std.simd.u32x8.load_slice(src.words, r2 + i)
+                | std.simd.u32x8.load_slice(src.words, r3 + i)
+                | std.simd.u32x8.load_slice(src.words, r4 + i)
+            let out = dst.words.items.slice_mut(r2 + i, r2 + i + 8)
+            std.simd.u32x8.store_slice(v, mut out, 0)
+            i += 8
+        }
+        while i < wpl {
+            dst.words[r2 + i] = src.words[r0 + i] | src.words[r1 + i] | src.words[r2 + i]
+                | src.words[r3 + i] | src.words[r4 + i]
+            i += 1
+        }
+    }
+}
+
+/// Fused 1-pass `u32x8` vertical 5-row erosion (`[y-2..=y+2]`) from `src` into `dst`.
+priv fn erode_v5_simd_into(src: tess.img.BinaryImage, mut dst: tess.img.BinaryImage) {
+    let height = src.height.to_u64()
+    let wpl = src.wpl.to_u64()
+    for y in 0..height {
+        let r2 = y * wpl
+        if y < 2 || y + 2 >= height {
+            for i in 0..wpl {
+                dst.words[r2 + i] = 0u32
+            }
+            continue
+        }
+        let r0 = r2 - 2 * wpl
+        let r1 = r2 - wpl
+        let r3 = r2 + wpl
+        let r4 = r2 + 2 * wpl
+        let i: u64 = 0
+        while i + 8 <= wpl {
+            let v = std.simd.u32x8.load_slice(src.words, r0 + i)
+                & std.simd.u32x8.load_slice(src.words, r1 + i)
+                & std.simd.u32x8.load_slice(src.words, r2 + i)
+                & std.simd.u32x8.load_slice(src.words, r3 + i)
+                & std.simd.u32x8.load_slice(src.words, r4 + i)
+            let out = dst.words.items.slice_mut(r2 + i, r2 + i + 8)
+            std.simd.u32x8.store_slice(v, mut out, 0)
+            i += 8
+        }
+        while i < wpl {
+            dst.words[r2 + i] = src.words[r0 + i] & src.words[r1 + i] & src.words[r2 + i]
+                & src.words[r3 + i] & src.words[r4 + i]
+            i += 1
+        }
+    }
+}
+
+/// Fused 1-pass `u32x8` vertical 6-row erosion (`[y-3..=y+2]`) from `src` into zeroed `dst`.
+priv fn erode_v6_simd(src: tess.img.BinaryImage) -> tess.img.BinaryImage {
+    let dst = zero_binary(src.width, src.height)
+    let height = src.height.to_u64()
+    if height < 6 {
+        return dst
+    }
+    let wpl = src.wpl.to_u64()
+    for y in 3..height - 2 {
+        let r3 = y * wpl
+        let r0 = r3 - 3 * wpl
+        let r1 = r3 - 2 * wpl
+        let r2 = r3 - wpl
+        let r4 = r3 + wpl
+        let r5 = r3 + 2 * wpl
+        let i: u64 = 0
+        while i + 8 <= wpl {
+            let v = std.simd.u32x8.load_slice(src.words, r0 + i)
+                & std.simd.u32x8.load_slice(src.words, r1 + i)
+                & std.simd.u32x8.load_slice(src.words, r2 + i)
+                & std.simd.u32x8.load_slice(src.words, r3 + i)
+                & std.simd.u32x8.load_slice(src.words, r4 + i)
+                & std.simd.u32x8.load_slice(src.words, r5 + i)
+            let out = dst.words.items.slice_mut(r3 + i, r3 + i + 8)
+            std.simd.u32x8.store_slice(v, mut out, 0)
+            i += 8
+        }
+        while i < wpl {
+            dst.words[r3 + i] = src.words[r0 + i] & src.words[r1 + i] & src.words[r2 + i]
+                & src.words[r3 + i] & src.words[r4 + i] & src.words[r5 + i]
+            i += 1
+        }
+    }
+    dst
+}
+
+priv fn erode_v_fast(bin: tess.img.BinaryImage, vsize: u32) -> tess.img.BinaryImage {
+    if vsize == 6 {
+        return erode_v6_simd(bin)
+    }
+    let out = bin.clone()
+    erode_v_simd_range(mut out, vsize, 0, bin.height.to_u64())
+    out
+}
+
+priv fn dilate_brick_fast(bin: tess.img.BinaryImage, hsize: u32, vsize: u32) -> tess.img.BinaryImage {
+    let out = dilate_h_fast(bin, hsize)
+    dilate_v_simd_range(mut out, vsize, 0, out.height.to_u64())
+    out
+}
+
+priv fn close_brick_fast(bin: tess.img.BinaryImage, hsize: u32, vsize: u32) -> tess.img.BinaryImage {
+    if hsize <= 1 && vsize <= 1 {
+        return bin.clone()
+    }
+    if hsize > 33 {
+        return tess.img.close_brick(bin, hsize, vsize)
+    }
+    if hsize == 5 && vsize == 5 {
+        // Ping-pong across two buffers in 4 single-pass kernels instead of 10 passes.
+        let buf_a = dilate_h_fast(bin, 5)
+        let buf_b = zero_binary(bin.width, bin.height)
+        dilate_v5_simd_into(buf_a, mut buf_b)
+        let _ = erode_h_into(buf_b, mut buf_a, 5)
+        erode_v5_simd_into(buf_a, mut buf_b)
+        return buf_b
+    }
+    let dilated = dilate_h_fast(bin, hsize)
+    dilate_v_simd_range(mut dilated, vsize, 0, dilated.height.to_u64())
+    let closed = erode_h_fast(dilated, hsize)
+    erode_v_simd_range(mut closed, vsize, 0, closed.height.to_u64())
+    closed
+}
+
+/// Square opening `open_brick(bin, size, size)` that returns `.None` when nothing survives erosion.
+priv fn open_brick_solid_fast(bin: tess.img.BinaryImage, size: u32) -> Option<tess.img.BinaryImage> {
+    if size <= 1 || bin.width == 0 || bin.height == 0 {
+        return if bin.is_zero() { .None } else { .Some(bin.clone()) }
+    }
+    if size > 33 {
+        let opened = tess.img.open_brick(bin, size, size)
+        return if opened.is_zero() { .None } else { .Some(move opened) }
+    }
+    let (eroded, min_y, max_y) = erode_h_with_bounds(bin, size)
+    if min_y >= max_y {
+        return .None
+    }
+    erode_v_simd_range(mut eroded, size, min_y, max_y)
+    // Find tight non-zero row span after vertical erosion.
+    let wpl = eroded.wpl.to_u64()
+    let min_y2 = max_y
+    let max_y2 = min_y
+    for y in min_y..max_y {
+        let row = y * wpl
+        let any = 0u32
+        for i in 0..wpl {
+            any = any | eroded.words[row + i]
+        }
+        if any != 0u32 {
+            if min_y2 == max_y {
+                min_y2 = y
+            }
+            max_y2 = y + 1
+        }
+    }
+    if min_y2 >= max_y2 {
+        return .None
+    }
+    let after = (size / 2).to_u64()
+    let before = ((size - 1) / 2).to_u64()
+    let y0 = if min_y2 > after { min_y2 - after } else { 0 }
+    let y1 = std.num.min(max_y2 + before, eroded.height.to_u64())
+    dilate_v_simd_range(mut eroded, size, y0, y1)
+    let out = zero_binary(bin.width, bin.height)
+    dilate_h_rows(eroded, mut out, size, y0, y1)
+    .Some(move out)
+}
+
+/// Sets horizontal bit run `[x0 .. x1)` in row `y`, lazily allocating `out`.
+priv fn paint_h_run(
+    mut out: Option<tess.img.BinaryImage>,
+    width: u32,
+    height: u32,
+    wpl: u32,
+    y: u64,
+    x0: u64,
+    x1: u64,
+) {
+    let img = if std.mem.take(mut out) is .Some(existing) { existing } else { zero_binary(width, height) }
+    let row = y * wpl.to_u64()
+    let first_word = x0 / 32
+    let last_word = (x1 - 1) / 32
+    if first_word == last_word {
+        img.words[row + first_word] = img.words[row + first_word] | word_span_mask(first_word, x0, x1)
+    } else {
+        img.words[row + first_word] = img.words[row + first_word] | word_span_mask(first_word, x0, x1)
+        for i in first_word + 1..last_word {
+            img.words[row + i] = 0xFFFF_FFFFu32
+        }
+        img.words[row + last_word] = img.words[row + last_word] | word_span_mask(last_word, x0, x1)
+    }
+    out = .Some(move img)
+}
+
+/// Exact 1-pass horizontal opening `open_brick(bin, min_run, 1)` on packed words; `.None` if empty.
+priv fn open_horizontal_fast(bin: tess.img.BinaryImage, min_run: u32) -> Option<tess.img.BinaryImage> {
+    let min_len = min_run.to_u64()
+    if min_len <= 1 {
+        return if bin.is_zero() { .None } else { .Some(bin.clone()) }
+    }
+    if bin.width == 0 || bin.height == 0 || min_len > bin.width.to_u64() {
+        return .None
+    }
+    let out: Option<tess.img.BinaryImage> = .None
+    let wpl = bin.wpl.to_u64()
+    let height = bin.height.to_u64()
+    let check_interior = min_len < 32
+    for y in 0..height {
+        let row = y * wpl
+        let run_len: u64 = 0
+        for w in 0..wpl {
+            let word = bin.words[row + w]
+            if word == 0u32 {
+                if run_len >= min_len {
+                    let end = w * 32
+                    paint_h_run(mut out, bin.width, bin.height, bin.wpl, y, end - run_len, end)
+                }
+                run_len = 0
+            } else if word == 0xFFFF_FFFFu32 {
+                run_len += 32
+            } else {
+                let lead1 = (~word).leading_zeros().to_u64()
+                if run_len + lead1 >= min_len {
+                    let end = w * 32 + lead1
+                    paint_h_run(mut out, bin.width, bin.height, bin.wpl, y, end - (run_len + lead1), end)
+                }
+                let trail1 = (~word).trailing_zeros().to_u64()
+                if check_interior {
+                    let bit = lead1.to_u32()
+                    let stop = 32u32 - trail1.to_u32()
+                    while bit < stop {
+                        let rem = word << bit
+                        if rem == 0u32 {
+                            break
+                        }
+                        bit += rem.leading_zeros()
+                        if bit >= stop {
+                            break
+                        }
+                        let ones = (~(word << bit)).leading_zeros()
+                        let len = std.num.min(ones, stop - bit)
+                        if len.to_u64() >= min_len {
+                            let x0 = w * 32 + bit.to_u64()
+                            paint_h_run(mut out, bin.width, bin.height, bin.wpl, y, x0, x0 + len.to_u64())
+                        }
+                        bit += len
+                    }
+                }
+                run_len = trail1
+            }
+        }
+        if run_len >= min_len {
+            let end = wpl * 32
+            paint_h_run(mut out, bin.width, bin.height, bin.wpl, y, end - run_len, end)
+        }
+    }
+    out
+}
+
+/// Sets a vertical bit run `[top .. bot)` for `bit` in word column `col`, lazily allocating `out`.
+priv fn paint_v_run(
+    mut out: Option<tess.img.BinaryImage>,
+    width: u32,
+    height: u32,
+    wpl: u32,
+    col: u64,
+    bit: u32,
+    top: u64,
+    bot: u64,
+) {
+    let img = if std.mem.take(mut out) is .Some(existing) { existing } else { zero_binary(width, height) }
+    let stride = wpl.to_u64()
+    let at = top * stride + col
+    for _ in top..bot {
+        img.words[at] = img.words[at] | bit
+        at += stride
+    }
+    out = .Some(move img)
+}
+
+/// Exact checkpoint-row vertical opening `open_brick(bin, 1, min_run)`; `.None` if empty.
+priv fn open_vertical_fast(bin: tess.img.BinaryImage, min_run: u32) -> Option<tess.img.BinaryImage> {
+    let min_len = min_run.to_u64()
+    if min_len <= 1 {
+        return if bin.is_zero() { .None } else { .Some(bin.clone()) }
+    }
+    let height = bin.height.to_u64()
+    if bin.width == 0 || min_len > height {
+        return .None
+    }
+    let out: Option<tess.img.BinaryImage> = .None
+    let wpl = bin.wpl.to_u64()
+    // Every vertical run of length >= min_len hits at least one checkpoint row k * min_len - 1.
+    let y = min_len - 1
+    while y < height {
+        let row = y * wpl
+        for c in 0..wpl {
+            let seed = bin.words[row + c]
+            if seed == 0u32 {
+                continue
+            }
+            if out is .Some(existing) {
+                seed = seed & ~existing.words[row + c]
+                if seed == 0u32 {
+                    continue
+                }
+            }
+            // Fast 32-column simultaneous reject: check maximum upward + downward reach.
+            let up_mask = seed
+            let up_steps: u64 = 0
+            let max_up = std.num.min(y, min_len - 1)
+            let up_at = row + c
+            while up_steps < max_up {
+                up_at -= wpl
+                let next = up_mask & bin.words[up_at]
+                if next == 0u32 {
+                    break
+                }
+                up_mask = next
+                up_steps += 1
+            }
+            let down_mask = seed
+            let down_steps: u64 = 0
+            let max_down = std.num.min(height - 1 - y, min_len - 1)
+            let down_at = row + c
+            while down_steps < max_down {
+                down_at += wpl
+                let next = down_mask & bin.words[down_at]
+                if next == 0u32 {
+                    break
+                }
+                down_mask = next
+                down_steps += 1
+            }
+            if up_steps + down_steps + 1 < min_len {
+                continue
+            }
+            let bits = seed
+            while bits != 0u32 {
+                let lead = bits.leading_zeros()
+                let bit = 0x8000_0000u32 >> lead
+                bits = bits & ~bit
+                let top = y
+                while top > 0 && (bin.words[(top - 1) * wpl + c] & bit) != 0u32 {
+                    top -= 1
+                }
+                let bot = y + 1
+                while bot < height && (bin.words[bot * wpl + c] & bit) != 0u32 {
+                    bot += 1
+                }
+                if bot - top >= min_len {
+                    paint_v_run(mut out, bin.width, bin.height, bin.wpl, c, bit, top, bot)
+                }
+            }
+        }
+        y += min_len
+    }
+    out
+}
+
+/// Active-row, SIMD-skipping 8-connected binary seedfill matching `tess.img.seedfill_binary(..., 8)`
+/// bit-for-bit. Operates in place on `out` for identically-sized `out` and `mask`.
+priv fn seedfill_binary_8_in_place(mut out: tess.img.BinaryImage, mask: tess.img.BinaryImage) {
+    let rows = out.height.to_u64()
+    let cols = out.wpl.to_u64()
+    if rows == 0 || cols == 0 {
+        return
+    }
+    let zero = std.simd.u32x8.splat(0u32)
+    let down_dirty: Vec<u8> = Vec.filled(rows, 1u8)
+    let up_dirty: Vec<u8> = Vec.filled(rows, 0u8)
+    let row_unfilled: Vec<u8> = Vec.filled(rows, 1u8)
+
+    for pass in 0..SEEDFILL_MAX_PASSES {
+        let grew_down = false
+        let prev_nonzero = false
+        for y in 0..rows {
+            if down_dirty[y] == 0u8 {
+                prev_nonzero = false
+                continue
+            }
+            down_dirty[y] = 0u8
+            if pass > 0 && row_unfilled[y] == 0u8 {
+                continue
+            }
+            let row = y * cols
+            let row_changed = false
+            let row_nonzero = false
+            let has_unfilled = false
+            let left_carry = 0u32
+            let j: u64 = 0
+            while j < cols {
+                if (j & 7) == 0 && j + 8 <= cols {
+                    if pass > 0 {
+                        let mv = std.simd.u32x8.load_slice(mask.words, row + j)
+                        let ov = std.simd.u32x8.load_slice(out.words, row + j)
+                        if std.simd.boolx8.bitmask((mv & ~ov) != zero) == 0u32 {
+                            left_carry = out.words[row + j + 7] << 31
+                            j += 8
+                            continue
+                        }
+                    } else if !prev_nonzero && left_carry == 0u32 {
+                        let ov = std.simd.u32x8.load_slice(out.words, row + j)
+                        if std.simd.boolx8.bitmask(ov != zero) == 0u32 {
+                            let mv = std.simd.u32x8.load_slice(mask.words, row + j)
+                            if std.simd.boolx8.bitmask(mv != zero) != 0u32 {
+                                has_unfilled = true
+                            }
+                            j += 8
+                            continue
+                        }
+                    }
+                }
+                let allowed = mask.words[row + j]
+                let old = out.words[row + j]
+                if allowed == 0u32 {
+                    if old != 0u32 {
+                        out.words[row + j] = 0u32
+                        row_changed = true
+                    }
+                    left_carry = 0u32
+                    j += 1
+                    continue
+                }
+                if old == allowed {
+                    row_nonzero = true
+                    left_carry = old << 31
+                    j += 1
+                    continue
+                }
+                let word = old | left_carry
+                if y > 0 {
+                    let near = row - cols
+                    let across = out.words[near + j]
+                    word = word | across | (across << 1) | (across >> 1)
+                    if j > 0 {
+                        word = word | (out.words[near + j - 1] << 31)
+                    }
+                    if j + 1 < cols {
+                        word = word | (out.words[near + j + 1] >> 31)
+                    }
+                }
+                word = word & allowed
+                if word != 0u32 && word != allowed && (pass == 0 || word != old) {
+                    while true {
+                        let wider = (word | (word >> 1) | (word << 1)) & allowed
+                        if wider == word {
+                            break
+                        }
+                        word = wider
+                    }
+                }
+                if word != 0u32 {
+                    row_nonzero = true
+                }
+                if word != allowed {
+                    has_unfilled = true
+                }
+                if word != old {
+                    out.words[row + j] = word
+                    row_changed = true
+                }
+                left_carry = word << 31
+                j += 1
+            }
+            if !has_unfilled {
+                row_unfilled[y] = 0u8
+            }
+            prev_nonzero = row_nonzero
+            if row_changed {
+                grew_down = true
+                if has_unfilled {
+                    up_dirty[y] = 1u8
+                }
+                if y > 0 && row_unfilled[y - 1] != 0u8 {
+                    up_dirty[y - 1] = 1u8
+                }
+                if y + 1 < rows && row_unfilled[y + 1] != 0u8 {
+                    down_dirty[y + 1] = 1u8
+                }
+            } else if pass == 0 && row_nonzero {
+                if has_unfilled {
+                    up_dirty[y] = 1u8
+                }
+                if y > 0 && row_unfilled[y - 1] != 0u8 {
+                    up_dirty[y - 1] = 1u8
+                }
+            }
+        }
+
+        let grew_up = false
+        for r in 0..rows {
+            let y = rows - 1 - r
+            if up_dirty[y] == 0u8 {
+                continue
+            }
+            up_dirty[y] = 0u8
+            if row_unfilled[y] == 0u8 {
+                continue
+            }
+            let row = y * cols
+            let row_changed = false
+            let has_unfilled = false
+            let right_carry = 0u32
+            let rem = cols
+            while rem > 0 {
+                if (rem & 7) == 0 && rem >= 8 {
+                    let base = rem - 8
+                    let mv = std.simd.u32x8.load_slice(mask.words, row + base)
+                    let ov = std.simd.u32x8.load_slice(out.words, row + base)
+                    if std.simd.boolx8.bitmask((mv & ~ov) != zero) == 0u32 {
+                        right_carry = out.words[row + base] >> 31
+                        rem = base
+                        continue
+                    }
+                }
+                let j = rem - 1
+                let allowed = mask.words[row + j]
+                if allowed == 0u32 {
+                    right_carry = 0u32
+                    rem -= 1
+                    continue
+                }
+                let old = out.words[row + j]
+                if old == allowed {
+                    right_carry = old >> 31
+                    rem -= 1
+                    continue
+                }
+                let word = old | right_carry
+                if y + 1 < rows {
+                    let near = row + cols
+                    let across = out.words[near + j]
+                    word = word | across | (across << 1) | (across >> 1)
+                    if j > 0 {
+                        word = word | (out.words[near + j - 1] << 31)
+                    }
+                    if j + 1 < cols {
+                        word = word | (out.words[near + j + 1] >> 31)
+                    }
+                }
+                word = word & allowed
+                if word != 0u32 && word != allowed && word != old {
+                    while true {
+                        let wider = (word | (word >> 1) | (word << 1)) & allowed
+                        if wider == word {
+                            break
+                        }
+                        word = wider
+                    }
+                }
+                if word != allowed {
+                    has_unfilled = true
+                }
+                if word != old {
+                    out.words[row + j] = word
+                    row_changed = true
+                }
+                right_carry = word >> 31
+                rem -= 1
+            }
+            if !has_unfilled {
+                row_unfilled[y] = 0u8
+            }
+            if row_changed {
+                grew_up = true
+                if has_unfilled {
+                    down_dirty[y] = 1u8
+                }
+                if y + 1 < rows && row_unfilled[y + 1] != 0u8 {
+                    down_dirty[y + 1] = 1u8
+                }
+                if y > 0 && row_unfilled[y - 1] != 0u8 {
+                    up_dirty[y - 1] = 1u8
+                }
+            }
+        }
+        if !grew_down && !grew_up {
+            break
+        }
+    }
 }

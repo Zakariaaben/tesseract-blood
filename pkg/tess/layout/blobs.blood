@@ -29,19 +29,30 @@ priv struct BlobSet {
 /// Finds the components of the cleaned page and tells letters from marks. Specks and leftovers of
 /// rules and margins are dropped.
 priv fn extract_blobs(bin: tess.img.BinaryImage) -> BlobSet {
-    let all = [
-        Blob { box: edges_of(comp.box), area: comp.area } for comp in tess.img.conn_comp(bin, 8)
-    ]
+    extract_blobs_from_comps(bin, .None)
+}
+
+/// Same as `extract_blobs`, reusing precomputed 8-connected components when available.
+priv fn extract_blobs_from_comps(
+    bin: tess.img.BinaryImage,
+    move cached_comps: Option<Vec<tess.img.ConnComp>>,
+) -> BlobSet {
+    let comps = if move cached_comps is .Some(found) { found } else { tess.img.conn_comp(bin, 8) }
+    let all: Vec<Blob> = Vec.with_capacity(comps.len())
+    for comp in comps {
+        all.push(Blob { box: edges_of(comp.box), area: comp.area })
+    }
     let body = body_height(all)
     let speck = std.num.max((body * SPECK_FRACTION).to_i32(), 1)
-    let letters: Vec<Blob> = []
+    let mark_limit = body * MARK_FRACTION
+    let letters: Vec<Blob> = Vec.with_capacity(all.len())
     let marks: Vec<Blob> = []
     for blob in all {
         let (width, height) = (width_of(blob.box), height_of(blob.box))
         if std.num.max(width, height) <= speck || is_debris(blob.box, body, bin) {
             continue
         }
-        if height.to_f32() < body * MARK_FRACTION {
+        if height.to_f32() < mark_limit {
             marks.push(blob)
         } else {
             letters.push(blob)
@@ -72,20 +83,41 @@ priv fn body_height(blobs: [Blob]) -> f32 {
 
 /// Width-weighted median of the heights within `low..=high`; 0 if there are none.
 priv fn weighted_median_height(blobs: [Blob], low: i32, high: i32) -> i32 {
-    let sizes: Vec<(i32, i64)> = []
+    let hist: [i64; 256] = [0i64; 256]
+    let tall: Vec<(i32, i64)> = []
     let total: i64 = 0
     for blob in blobs {
         let height = height_of(blob.box)
         if height >= low && height <= high {
             // Cap the weight: connected words are long, and rules are longer.
             let weight = std.num.min(width_of(blob.box).to_i64(), 4 * height.to_i64())
-            sizes.push((height, weight))
             total += weight
+            if height < 256 {
+                hist[height.to_u64()] += weight
+            } else {
+                tall.push((height, weight))
+            }
         }
     }
-    sizes.sort_by { a, b => a.0.cmp(b.0) }
+    if total == 0 {
+        return 0
+    }
     let seen: i64 = 0
-    for (height, weight) in sizes {
+    let start = std.num.max(low, 0).to_u64()
+    let end = std.num.min(high, 255).to_u64()
+    if start <= end {
+        for h in start..end + 1 {
+            let w = hist[h]
+            if w > 0 {
+                seen += w
+                if seen * 2 >= total {
+                    return h.to_i32()
+                }
+            }
+        }
+    }
+    tall.sort_by { a, b => a.0.cmp(b.0) }
+    for (height, weight) in tall {
         seen += weight
         if seen * 2 >= total {
             return height
@@ -105,30 +137,73 @@ priv fn is_debris(box: Edges, body: f32, bin: tess.img.BinaryImage) -> bool {
     is_bar || is_scrap || is_huge
 }
 
+/// First index in `blobs` (sorted by `left`) whose `box.left >= target`.
+priv fn lower_bound_left(blobs: [Blob], target: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = blobs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if blobs[mid].box.left < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
 /// Moves runs of low components, such as a footnote set much smaller than the body, from `marks`
 /// to `letters`.
 priv fn promote_small_print(mut letters: Vec<Blob>, mut marks: Vec<Blob>) {
+    if marks.len() < MIN_SMALL_PRINT {
+        return
+    }
     marks.sort_by { a, b => a.box.left.cmp(b.box.left) }
-    // The run every mark belongs to, as an index into `runs` of the last box and the length.
-    let runs: Vec<(Edges, u64)> = []
+    // Each run stores `(last_box, count, max_next_left)` where `max_next_left = last.right + 2*h`.
+    let runs: Vec<(Edges, u64, i32)> = []
+    let active: Vec<u64> = []
     let run_of: Vec<u64> = Vec.with_capacity(marks.len())
+    let promoted = false
     for mark in marks {
         let height = height_of(mark.box)
-        let found = runs.find_index { run =>
-            let last = run.0
-            let taller = std.num.max(height, height_of(last))
-            let lower = std.num.min(height, height_of(last))
-            taller <= 2 * lower && overlap_y(last, mark.box) * 2 >= lower && -overlap_x(last, mark.box) <= taller
+        let matched: Option<u64> = .None
+        let write: u64 = 0
+        for k in 0..active.len() {
+            let idx = active[k]
+            let run = runs[idx]
+            if mark.box.left > run.2 {
+                continue
+            }
+            active[write] = idx
+            write += 1
+            if matched.is_none() {
+                let last = run.0
+                let taller = std.num.max(height, height_of(last))
+                let lower = std.num.min(height, height_of(last))
+                if taller <= 2 * lower && overlap_y(last, mark.box) * 2 >= lower && -overlap_x(last, mark.box) <= taller {
+                    matched = .Some(idx)
+                }
+            }
         }
-        if found is .Some(at) {
-            runs[at] = (mark.box, runs[at].1 + 1)
+        active.truncate(write)
+        if matched is .Some(at) {
+            let count = runs[at].1 + 1
+            if count >= MIN_SMALL_PRINT {
+                promoted = true
+            }
+            runs[at] = (mark.box, count, mark.box.right + 2 * height)
             run_of.push(at)
         } else {
-            run_of.push(runs.len())
-            runs.push((mark.box, 1))
+            let idx = runs.len()
+            run_of.push(idx)
+            runs.push((mark.box, 1, mark.box.right + 2 * height))
+            active.push(idx)
         }
     }
-    let kept: Vec<Blob> = []
+    if !promoted {
+        return
+    }
+    let kept: Vec<Blob> = Vec.with_capacity(marks.len())
     for i in 0..marks.len() {
         if runs[run_of[i]].1 >= MIN_SMALL_PRINT {
             letters.push(marks[i])
@@ -142,14 +217,33 @@ priv fn promote_small_print(mut letters: Vec<Blob>, mut marks: Vec<Blob>) {
 /// Drops narrow upright components near the left and right edges of the scan that have no text beside,
 /// above, or below them: traces of the paper's edge or of the facing page.
 priv fn drop_edge_dirt(mut letters: Vec<Blob>, body: f32, page_width: i32) {
-    let kept: Vec<Blob> = Vec.with_capacity(letters.len())
+    let has_sliver = for blob in letters {
+        if is_edge_sliver(blob.box, page_width) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_sliver {
+        return
+    }
     let reach = (3.0f32 * body).to_i32()
     let slack = body.to_i32()
-    // Dirt comes in slivers and crumbs, so only letters of some width count as text.
-    let wide = [
-        other.box for other in letters
-        if width_of(other.box).to_f32() >= 0.4f32 * body && !is_edge_sliver(other.box, page_width)
-    ]
+    let margin = page_width * 35 / 1000
+    let left_zone = margin + reach
+    let right_zone = page_width - margin - reach
+    let min_wide = 0.4f32 * body
+    // Dirt comes in slivers and crumbs, so only letters of some width near the margins can give them company.
+    let wide: Vec<Edges> = []
+    for other in letters {
+        if (other.box.left <= left_zone || other.box.right >= right_zone)
+            && width_of(other.box).to_f32() >= min_wide
+            && !is_edge_sliver(other.box, page_width)
+        {
+            wide.push(other.box)
+        }
+    }
+    let kept: Vec<Blob> = Vec.with_capacity(letters.len())
     for blob in letters {
         let has_company = !is_edge_sliver(blob.box, page_width) || (wide.any { other =>
             let gap_x = -overlap_x(other, blob.box)
@@ -169,30 +263,51 @@ priv fn is_edge_sliver(box: Edges, page_width: i32) -> bool {
 
 /// Takes out tall components that stand beside at least two separate lines of letters.
 priv fn take_spanners(mut letters: Vec<Blob>, body: f32) -> Vec<Blob> {
+    let min_tall = 1.8f32 * body
+    let has_tall = false
+    let max_w = 0
+    for blob in letters {
+        max_w = std.num.max(max_w, width_of(blob.box))
+        if height_of(blob.box).to_f32() >= min_tall {
+            has_tall = true
+        }
+    }
+    if !has_tall {
+        return []
+    }
     let spanners: Vec<Blob> = []
     let kept: Vec<Blob> = Vec.with_capacity(letters.len())
     for blob in letters {
-        if height_of(blob.box).to_f32() >= 1.8f32 * body && is_beside_lines(blob, letters, body) {
+        if height_of(blob.box).to_f32() >= min_tall && is_beside_lines(blob, letters, body, max_w) {
             spanners.push(blob)
         } else {
             kept.push(blob)
         }
     }
-    letters = kept
+    if !spanners.is_empty() {
+        letters = kept
+    }
     spanners
 }
 
 /// Whether letters next to `blob` form two groups of at least two, one above the other, within its
 /// height. (One is not enough: the dot of an `i` lies above its stem.)
-priv fn is_beside_lines(blob: Blob, letters: [Blob], body: f32) -> bool {
+priv fn is_beside_lines(blob: Blob, letters: [Blob], body: f32, max_w: i32) -> bool {
     let reach = (4.0f32 * body).to_i32()
     let slack = (0.3f32 * body).to_i32()
     let beside: Vec<Edges> = []
-    for other in letters {
+    let start = lower_bound_left(letters, blob.box.left - reach - max_w)
+    let right_limit = blob.box.right + reach
+    let max_other_h = height_of(blob.box) * 2
+    for i in start..letters.len() {
+        let other = letters[i]
+        if other.box.left > right_limit {
+            break
+        }
         let is_near = -overlap_x(other.box, blob.box) <= reach
             && other.box != blob.box
             && other.box.top >= blob.box.top - slack && other.box.bottom <= blob.box.bottom + slack
-            && height_of(other.box) * 3 <= height_of(blob.box) * 2
+            && height_of(other.box) * 3 <= max_other_h
         if is_near {
             beside.push(other.box)
         }
@@ -219,34 +334,85 @@ priv fn is_beside_lines(blob: Blob, letters: [Blob], body: f32) -> bool {
 /// `marks`: components less than half as tall as a letter right beside them, without company of
 /// their own size on their line.
 priv fn demote_large_marks(mut letters: Vec<Blob>, mut marks: Vec<Blob>, body: f32) {
-    // Only large type has marks this tall.
-    let large = [blob for blob in letters if height_of(blob.box).to_f32() >= 1.6f32 * body]
-    let kept: Vec<Blob> = Vec.with_capacity(letters.len())
+    let min_large = 1.6f32 * body
+    let large: Vec<Blob> = []
+    let max_large_h = 0
+    let max_large_w = 0
+    let max_letter_w = 0
     for blob in letters {
+        let w = width_of(blob.box)
+        let h = height_of(blob.box)
+        max_letter_w = std.num.max(max_letter_w, w)
+        if h.to_f32() >= min_large {
+            large.push(blob)
+            max_large_h = std.num.max(max_large_h, h)
+            max_large_w = std.num.max(max_large_w, w)
+        }
+    }
+    if large.is_empty() {
+        return
+    }
+    let max_owner_gap = max_large_h * 3 / 10 + 1
+    let max_small_h = max_large_h * 5 / 11
+    let demoted: Vec<bool> = Vec.filled(letters.len(), false)
+    let any_demoted = false
+    for idx in 0..letters.len() {
+        let blob = letters[idx]
         let height = height_of(blob.box)
+        if height > max_small_h {
+            continue
+        }
         let has_owner = false
-        let has_mates = false
-        for other in large {
+        let l_start = lower_bound_left(large, blob.box.left - max_owner_gap - max_large_w)
+        let l_right = blob.box.right + max_owner_gap
+        for k in l_start..large.len() {
+            let other = large[k]
+            if other.box.left > l_right {
+                break
+            }
             let tall = height_of(other.box)
             let (gap_x, gap_y) = (-overlap_x(other.box, blob.box), -overlap_y(other.box, blob.box))
             if tall * 5 >= height * 11 && gap_x * 10 <= tall * 3 && gap_y * 2 <= tall {
                 has_owner = true
+                break
             }
         }
-        if has_owner {
-            for other in letters {
-                let tall = height_of(other.box)
-                let is_mate = other.box != blob.box
-                    && tall * 8 >= height * 5 && tall * 5 <= height * 8
-                    && -overlap_x(other.box, blob.box) <= 2 * height
-                    && overlap_y(other.box, blob.box) * 2 >= std.num.min(tall, height)
-                has_mates = has_mates || is_mate
+        if !has_owner {
+            continue
+        }
+        let has_mates = false
+        let mate_gap = 2 * height
+        let m_start = lower_bound_left(letters, blob.box.left - mate_gap - max_letter_w)
+        let m_right = blob.box.right + mate_gap
+        for k in m_start..letters.len() {
+            let other = letters[k]
+            if other.box.left > m_right {
+                break
+            }
+            let tall = height_of(other.box)
+            let is_mate = other.box != blob.box
+                && tall * 8 >= height * 5 && tall * 5 <= height * 8
+                && -overlap_x(other.box, blob.box) <= mate_gap
+                && overlap_y(other.box, blob.box) * 2 >= std.num.min(tall, height)
+            if is_mate {
+                has_mates = true
+                break
             }
         }
-        if has_owner && !has_mates {
-            marks.push(blob)
+        if !has_mates {
+            demoted[idx] = true
+            any_demoted = true
+        }
+    }
+    if !any_demoted {
+        return
+    }
+    let kept: Vec<Blob> = Vec.with_capacity(letters.len())
+    for idx in 0..letters.len() {
+        if demoted[idx] {
+            marks.push(letters[idx])
         } else {
-            kept.push(blob)
+            kept.push(letters[idx])
         }
     }
     letters = kept

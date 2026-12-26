@@ -21,10 +21,12 @@ priv struct Row {
 
 priv fn row_from(move letters: Vec<Blob>) -> Row {
     let box = letters[0].box
+    let heights: Vec<f32> = Vec.with_capacity(letters.len())
     for blob in letters {
         box = joined(box, blob.box)
+        heights.push(height_of(blob.box).to_f32())
     }
-    let height = median_of([height_of(blob.box).to_f32() for blob in letters])
+    let height = median_of(move heights)
     let baseline = fit_baseline(letters, height)
     Row { letters: move letters, marks: [], box, height, baseline }
 }
@@ -46,65 +48,177 @@ priv struct OpenRow {
     pub height: f32
 }
 
-priv fn OpenRow.add(mut row: OpenRow, blob: Blob) {
-    row.letters.push(blob)
-    let first = std.num.max(row.letters.len(), TAIL) - TAIL
-    let tail = blob.box
-    let heights: Vec<f32> = []
-    for i in first..row.letters.len() {
-        tail = joined(tail, row.letters[i].box)
-        heights.push(height_of(row.letters[i].box).to_f32())
+/// Stack-allocated median of `n` (`1..=6`) floats, matching `median_of` (upper middle on even `n`).
+@inline
+priv fn median_small_6(mut values: [f32; 6], n: u64) -> f32 {
+    for i in 1..n {
+        let key = values[i]
+        let j = i
+        while j > 0 && values[j - 1] > key {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = key
     }
-    row.tail = tail
-    row.height = median_of(move heights)
+    values[n / 2]
 }
 
-/// Links letters into rows: each one continues the row whose last letters it lies level with.
+priv fn OpenRow.add(mut row: OpenRow, blob: Blob) {
+    row.letters.push(blob)
+    let len = row.letters.len()
+    let first = std.num.max(len, TAIL) - TAIL
+    let tail = blob.box
+    let heights: [f32; 6] = [0.0f32; 6]
+    let n: u64 = 0
+    for i in first..len {
+        let box = row.letters[i].box
+        tail = joined(tail, box)
+        heights[n] = height_of(box).to_f32()
+        n += 1
+    }
+    row.tail = tail
+    row.height = median_small_6(mut heights, n)
+}
+
+/// A lightweight line fragment for column cutting: only `letters` and `box` are needed.
+priv struct Fragment {
+    pub letters: Vec<Blob>
+    pub box: Edges
+}
+
+/// Links letters into raw fragments without fitting baselines or medians.
+priv fn chain_fragments(letters: [Blob], max_gap: f32, barriers: [Edges]) -> Vec<Fragment> {
+    let rows = chain_open_rows(letters, max_gap, barriers)
+    let done: Vec<Fragment> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let OpenRow { letters: own, .. } = move row
+        let box = own[0].box
+        for blob in own {
+            box = joined(box, blob.box)
+        }
+        done.push(Fragment { letters: move own, box })
+    }
+    done
+}
+
+/// Links letters into rows with deferred baseline/height computation (call `merge_level_rows` next).
+priv fn chain_letters_raw(letters: [Blob], max_gap: f32, barriers: [Edges]) -> Vec<Row> {
+    let rows = chain_open_rows(letters, max_gap, barriers)
+    let done: Vec<Row> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let OpenRow { letters: own, .. } = move row
+        let box = own[0].box
+        for blob in own {
+            box = joined(box, blob.box)
+        }
+        done.push(Row {
+            letters: move own
+            marks: []
+            box
+            height: -1.0f32
+            baseline: Baseline { slope: 0.0f32, intercept: 0.0f32 }
+        })
+    }
+    done
+}
+
+/// Links letters into open rows: each one continues the row whose last letters it lies level with.
 ///
 /// `letters` must be sorted by left edge. A `max_gap` above 0 ends a row at gaps wider than that
 /// many letter heights. No row crosses one of the vertical `barriers`.
-priv fn chain_letters(letters: [Blob], max_gap: f32, barriers: [Edges]) -> Vec<Row> {
+priv fn chain_open_rows(letters: [Blob], max_gap: f32, barriers: [Edges]) -> Vec<OpenRow> {
     let rows: Vec<OpenRow> = []
+    let has_gap = max_gap > 0.0f32
+    let half_max_h = 0.0f32
+    if has_gap {
+        for blob in letters {
+            let h = height_of(blob.box).to_f32() * 0.5f32
+            if h > half_max_h {
+                half_max_h = h
+            }
+        }
+    }
+    let active: Vec<u64> = []
+    let has_barriers = !barriers.is_empty()
     for blob in letters {
         let height = height_of(blob.box)
+        let height_f = height.to_f32()
         let best: Option<u64> = .None
         let best_share = 0.0f32
-        for i in 0..rows.len() {
-            let shared = overlap_y(rows[i].tail, blob.box)
-            if shared <= 0 || shared * 2 < std.num.min(height, height_of(rows[i].tail)) {
-                continue
-            }
-            let last = rows[i].letters[rows[i].letters.len() - 1].box
-            let gap = blob.box.left - rows[i].tail.right
-            if max_gap > 0.0f32 {
-                let scale = std.num.max(rows[i].height, height.to_f32() * 0.5f32)
+        if has_gap {
+            let write: u64 = 0
+            for k in 0..active.len() {
+                let i = active[k]
+                let tail = rows[i].tail
+                let gap = blob.box.left - tail.right
+                let max_scale = std.num.max(rows[i].height, half_max_h)
+                if gap.to_f32() > max_gap * max_scale {
+                    // `letters` is sorted by `left`, so no later blob can bridge this gap either.
+                    continue
+                }
+                active[write] = i
+                write += 1
+                if blob.box.top >= tail.bottom || blob.box.bottom <= tail.top {
+                    continue
+                }
+                let shared = overlap_y(tail, blob.box)
+                if shared * 2 < std.num.min(height, height_of(tail)) {
+                    continue
+                }
+                let scale = std.num.max(rows[i].height, height_f * 0.5f32)
                 if gap.to_f32() > max_gap * scale {
                     continue
                 }
+                if gap > 0 && has_barriers {
+                    let last = rows[i].letters[rows[i].letters.len() - 1].box
+                    if is_blocked(last, blob.box, barriers) {
+                        continue
+                    }
+                }
+                let share = shared.to_f32() / height_f - gap.to_f32() * 1.0e-5f32
+                if best.is_none() || share > best_share {
+                    best = .Some(i)
+                    best_share = share
+                }
             }
-            if gap > 0 && is_blocked(last, blob.box, barriers) {
-                continue
-            }
-            // Of two rows it touches, a letter belongs to the one it shares more height with; of
-            // two equally good ones, to the nearer.
-            let share = shared.to_f32() / height.to_f32() - gap.to_f32() * 1.0e-5f32
-            if best.is_none() || share > best_share {
-                best = .Some(i)
-                best_share = share
+            active.truncate(write)
+        } else {
+            for i in 0..rows.len() {
+                let tail = rows[i].tail
+                if blob.box.top >= tail.bottom || blob.box.bottom <= tail.top {
+                    continue
+                }
+                let shared = overlap_y(tail, blob.box)
+                if shared * 2 < std.num.min(height, height_of(tail)) {
+                    continue
+                }
+                let gap = blob.box.left - tail.right
+                if gap > 0 && has_barriers {
+                    let last = rows[i].letters[rows[i].letters.len() - 1].box
+                    if is_blocked(last, blob.box, barriers) {
+                        continue
+                    }
+                }
+                let share = shared.to_f32() / height_f - gap.to_f32() * 1.0e-5f32
+                if best.is_none() || share > best_share {
+                    best = .Some(i)
+                    best_share = share
+                }
             }
         }
         if best is .Some(at) {
             rows[at].add(blob)
         } else {
-            rows.push(OpenRow { letters: [blob], tail: blob.box, height: height.to_f32() })
+            let idx = rows.len()
+            let own: Vec<Blob> = Vec.with_capacity(8)
+            own.push(blob)
+            rows.push(OpenRow { letters: move own, tail: blob.box, height: height_f })
+            if has_gap {
+                active.push(idx)
+            }
         }
     }
-    let done: Vec<Row> = Vec.with_capacity(rows.len())
-    for row in move rows {
-        let OpenRow { letters: own, .. } = move row
-        done.push(row_from(move own))
-    }
-    done
+    rows
 }
 
 /// Whether a vertical rule stands between two letters.
@@ -120,24 +234,35 @@ priv fn is_blocked(a: Edges, b: Edges, barriers: [Edges]) -> bool {
 
 /// Joins rows that turned out to be parts of the same line: level with each other and side by side.
 priv fn merge_level_rows(mut rows: Vec<Row>) {
-    let changed = true
-    while changed {
-        changed = false
-        rows.sort_by { a, b => a.box.top.cmp(b.box.top) }
-        for i in 0..rows.len() {
-            for j in i + 1..rows.len() {
-                if are_level(rows[i], rows[j]) {
-                    let other = rows.try_remove(j)
-                    if move other is .Some(part) {
-                        absorb(mut rows[i], move part)
-                        changed = true
+    if rows.len() >= 2 {
+        let changed = true
+        while changed {
+            changed = false
+            rows.sort_by { a, b => a.box.top.cmp(b.box.top) }
+            for i in 0..rows.len() {
+                let bottom_i = rows[i].box.bottom
+                for j in i + 1..rows.len() {
+                    if rows[j].box.top >= bottom_i {
+                        break
                     }
+                    if are_level(rows[i], rows[j]) {
+                        let other = rows.try_remove(j)
+                        if move other is .Some(part) {
+                            absorb_raw(mut rows[i], move part)
+                            changed = true
+                        }
+                        break
+                    }
+                }
+                if changed {
                     break
                 }
             }
-            if changed {
-                break
-            }
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].height < 0.0f32 {
+            refresh(mut rows[i])
         }
     }
 }
@@ -207,37 +332,58 @@ priv fn is_interleaved(few: [Blob], many: [Blob]) -> bool {
     level * 3 >= few.len() * 2
 }
 
-/// Adds the letters and marks of `other` to `row`.
-priv fn absorb(mut row: Row, move other: Row) {
-    let Row { letters, marks, .. } = move other
+/// Adds the letters, marks, and box of `other` to `row`, deferring baseline/height refresh.
+priv fn absorb_raw(mut row: Row, move other: Row) {
+    let Row { letters, marks, box, .. } = move other
     row.letters.append_move(move letters)
     row.letters.sort_by { a, b => a.box.left.cmp(b.box.left) }
     row.marks.append_move(move marks)
-    refresh(mut row)
+    row.box = joined(row.box, box)
+    row.height = -1.0f32
 }
 
 /// Recomputes the box and letter height after a change.
 priv fn refresh(mut row: Row) {
     let box = row.letters[0].box
+    let heights: Vec<f32> = Vec.with_capacity(row.letters.len())
     for blob in row.letters {
         box = joined(box, blob.box)
+        heights.push(height_of(blob.box).to_f32())
     }
     for blob in row.marks {
         box = joined(box, blob.box)
     }
     row.box = box
-    row.height = median_of([height_of(blob.box).to_f32() for blob in row.letters])
+    row.height = median_of(move heights)
     row.baseline = fit_baseline(row.letters, row.height)
 }
 
 /// Splits a row at gaps wider than `max_gap` letter heights. Marks level with the row, such as low
 /// letters and dotted leaders, bridge a gap; `marks` must be sorted by left edge.
 priv fn split_at_gaps(move row: Row, max_gap: f32, marks: [Blob]) -> Vec<Row> {
+    if max_gap == std.f32.MAX || row.letters.len() < 2 {
+        return [move row]
+    }
     let limit = max_gap * row.height
+    // Fast path: if no consecutive letter gap exceeds `limit`, no split is possible.
+    let has_wide_gap = false
+    let right = row.letters[0].box.right
+    for i in 1..row.letters.len() {
+        let box = row.letters[i].box
+        if (box.left - right).to_f32() > limit {
+            has_wide_gap = true
+            break
+        }
+        right = std.num.max(right, box.right)
+    }
+    if !has_wide_gap {
+        return [move row]
+    }
+
     let level = [mark.box for mark in marks if overlap_y(mark.box, row.box) * 2 >= height_of(mark.box)]
     let parts: Vec<Row> = []
     let current: Vec<Blob> = []
-    let right = row.box.left
+    right = row.box.left
     let Row { letters, .. } = move row
     for blob in letters {
         if !current.is_empty() && widest_gap(right, blob.box.left, level).to_f32() > limit {
@@ -258,8 +404,11 @@ priv fn widest_gap(from: i32, to: i32, bridges: [Edges]) -> i32 {
     let widest = 0
     let at = from
     for bridge in bridges {
-        if bridge.right <= from || bridge.left >= to {
+        if bridge.right <= from {
             continue
+        }
+        if bridge.left >= to {
+            break
         }
         widest = std.num.max(widest, bridge.left - at)
         at = std.num.max(at, bridge.right)
@@ -277,22 +426,82 @@ priv struct Anchor {
 /// Gives every mark to the row it belongs to: the one with the nearest letter, preferring rows
 /// that have the mark between their accents and descenders. Returns the marks far from any row.
 priv fn attach_marks(mut rows: Vec<Row>, move marks: Vec<Blob>) -> Vec<Blob> {
-    let anchors: Vec<Anchor> = []
-    for i in 0..rows.len() {
-        for blob in rows[i].letters {
-            anchors.push(Anchor { box: blob.box, row: i })
+    if rows.is_empty() || marks.is_empty() {
+        return marks
+    }
+    // Snapshot initial row bounds and max letter widths for fast Pass 1 spatial pruning.
+    let orig_boxes: Vec<Edges> = Vec.with_capacity(rows.len())
+    let max_letter_w: Vec<i32> = Vec.with_capacity(rows.len())
+    for row in rows {
+        orig_boxes.push(row.box)
+        let mw = 0
+        for blob in row.letters {
+            mw = std.num.max(mw, width_of(blob.box))
+        }
+        max_letter_w.push(mw)
+    }
+
+    // Pass 1: match against letter anchors via per-row bounding box filter + binary search.
+    let new_anchors: Vec<Anchor> = []
+    let waiting: Vec<Blob> = []
+    for mark in marks {
+        let best: Option<u64> = .None
+        let least = 0.0f32
+        let mx = center_x(mark.box)
+        let my = center_y(mark.box)
+        for r in 0..rows.len() {
+            let rh = rows[r].height
+            let max_dx = 2.5f32 * rh
+            let max_dy = rh
+            let rbox = orig_boxes[r]
+            if (-overlap_x(mark.box, rbox)).to_f32() > max_dx || (-overlap_y(mark.box, rbox)).to_f32() > max_dy {
+                continue
+            }
+            let max_cost = 2.0f32 * rh
+            let depth = my - baseline_at(rows[r].baseline, mx)
+            let outside = std.num.max(std.num.max(-1.9f32 * rh - depth, depth - 0.3f32 * rh), 0.0f32)
+            if outside > max_cost || (best.is_some() && outside >= least) {
+                continue
+            }
+            let dx_lim = max_dx.to_i32() + 1
+            let letters = rows[r].letters.view_of()
+            let start = lower_bound_left(letters, mark.box.left - dx_lim - max_letter_w[r])
+            let right_lim = mark.box.right + dx_lim
+            for k in start..letters.len() {
+                let anchor = letters[k].box
+                if anchor.left > right_lim {
+                    break
+                }
+                let gap_x = std.num.max(-overlap_x(mark.box, anchor), 0).to_f32()
+                let gap_y = std.num.max(-overlap_y(mark.box, anchor), 0).to_f32()
+                if gap_x > max_dx || gap_y > max_dy {
+                    continue
+                }
+                let cost = gap_y + 0.4f32 * gap_x + outside
+                if cost <= max_cost && (best.is_none() || cost < least) {
+                    best = .Some(r)
+                    least = cost
+                }
+            }
+        }
+        if best is .Some(at) {
+            rows[at].marks.push(mark)
+            rows[at].box = joined(rows[at].box, mark.box)
+            new_anchors.push(Anchor { box: mark.box, row: at })
+        } else {
+            waiting.push(mark)
         }
     }
-    let waiting = marks
-    // Marks can hold on to marks, as dotted leaders do, so go on while new ones get attached.
+
+    // Pass 2+: marks can hold on to newly attached marks, as dotted leaders do.
     let from: u64 = 0
-    while from < anchors.len() && !waiting.is_empty() {
-        let end = anchors.len()
+    while from < new_anchors.len() && !waiting.is_empty() {
+        let end = new_anchors.len()
         let left: Vec<Blob> = []
         for mark in waiting {
             let best: Option<u64> = .None
             let least = 0.0f32
-            for anchor in anchors.view_of()[from..end] {
+            for anchor in new_anchors.view_of()[from..end] {
                 let cost = attachment_cost(mark.box, anchor.box, rows[anchor.row])
                 if cost is .Some(value) && (best.is_none() || value < least) {
                     best = .Some(anchor.row)
@@ -302,7 +511,7 @@ priv fn attach_marks(mut rows: Vec<Row>, move marks: Vec<Blob>) -> Vec<Blob> {
             if best is .Some(at) {
                 rows[at].marks.push(mark)
                 rows[at].box = joined(rows[at].box, mark.box)
-                anchors.push(Anchor { box: mark.box, row: at })
+                new_anchors.push(Anchor { box: mark.box, row: at })
             } else {
                 left.push(mark)
             }
