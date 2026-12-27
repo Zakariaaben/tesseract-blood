@@ -56,6 +56,10 @@ pub fn GrayImage.decode(bytes: [u8]) -> GrayImage fails { Error } {
     if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '5' || bytes[1] == '2') {
         return decode_pgm(bytes)?
     }
+    match try_decode_png_gray(bytes)? {
+        .Decoded(img) => return img
+        .Fallback => ()
+    }
     let rgba = decode_rgba_via_image(bytes)?
     rgba_to_gray(rgba)
 }
@@ -108,19 +112,43 @@ pub fn GrayImage.inverted(img: GrayImage) -> GrayImage {
 
 /// Inverts all pixels in place (`255 - p`).
 pub fn GrayImage.invert_in_place(mut img: GrayImage) {
-    for p in mut img.pixels {
-        p = 255u8 - p
+    let slice = img.pixels.view_of_mut()
+    let n = slice.len()
+    let i: u64 = 0
+    if n >= 32u64 {
+        let ff = std.simd.u8x32.splat(255u8)
+        let lim = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(slice, i)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(ff, v), mut slice, i)
+            i += 32u64
+        }
+    }
+    while i < n {
+        slice[i] = 255u8 - slice[i]
+        i += 1u64
     }
 }
 
 /// Returns a 180-degree rotated copy (matching `pixRotate180`).
 pub fn GrayImage.rotated_180(img: GrayImage) -> GrayImage {
     let n = img.pixels.len()
-    let out: Vec<u8> = Vec.with_capacity(n)
-    let i = n
-    while i > 0 {
-        i -= 1
-        out.push(img.pixels[i])
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    let src = img.pixels.view_of()
+    let dst = out.view_of_mut()
+    let i: u64 = 0
+    if n >= 16u64 {
+        let rev = std.simd.u8x16.from_array([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
+        let lim = n - 16u64
+        while i <= lim {
+            let v = std.simd.u8x16.load(src, n - 16u64 - i)
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(v, rev), mut dst, i)
+            i += 16u64
+        }
+    }
+    while i < n {
+        dst[i] = src[n - 1u64 - i]
+        i += 1u64
     }
     GrayImage { width: img.width, height: img.height, pixels: move out }
 }
@@ -138,15 +166,126 @@ pub fn GrayImage.rotated_orth(img: GrayImage, quads: u32) -> GrayImage {
     let sh = img.height.to_u64()
     let dw = sh
     let dh = sw
-    let out: Vec<u8> = Vec.with_capacity(dw * dh)
-    for dy in 0..dh {
-        for dx in 0..dw {
-            let sx = if q == 1 { dy } else { sw - 1 - dy }
-            let sy = if q == 1 { sh - 1 - dx } else { dx }
-            out.push(img.pixels[sy * sw + sx])
-        }
+    let out: Vec<u8> = Vec.zeroed_u8(dw * dh)
+    let src = img.pixels.view_of()
+    let dst = out.view_of_mut()
+    if q == 1 {
+        rotate_90_cw_tiled(src, sw, sh, mut dst)
+    } else {
+        rotate_270_cw_tiled(src, sw, sh, mut dst)
     }
     GrayImage { width: dw.to_u32(), height: dh.to_u32(), pixels: move out }
+}
+
+/// Cache-blocked 32x32 tiled 90-degree clockwise rotation with 8x8 SIMD byte transpose.
+priv fn rotate_90_cw_tiled(src: [u8], sw: u64, sh: u64, mut dst: [u8]) {
+    let dw = sh
+    let ty: u64 = 0
+    while ty < sh {
+        let ty_end = std.num.min(ty + 32u64, sh)
+        let tx: u64 = 0
+        while tx < sw {
+            let tx_end = std.num.min(tx + 32u64, sw)
+            let sy = ty
+            while sy + 8u64 <= ty_end {
+                let dx_base = sh - 8u64 - sy
+                let sx = tx
+                while sx + 8u64 <= tx_end {
+                    let (w01, w23, w45, w67) = transpose_8x8_u8(
+                        load_u64_pair(src, (sy + 7u64) * sw + sx, (sy + 6u64) * sw + sx),
+                        load_u64_pair(src, (sy + 5u64) * sw + sx, (sy + 4u64) * sw + sx),
+                        load_u64_pair(src, (sy + 3u64) * sw + sx, (sy + 2u64) * sw + sx),
+                        load_u64_pair(src, (sy + 1u64) * sw + sx, sy * sw + sx),
+                    )
+                    store_u64_pair(mut dst, sx * dw + dx_base, (sx + 1u64) * dw + dx_base, w01)
+                    store_u64_pair(mut dst, (sx + 2u64) * dw + dx_base, (sx + 3u64) * dw + dx_base, w23)
+                    store_u64_pair(mut dst, (sx + 4u64) * dw + dx_base, (sx + 5u64) * dw + dx_base, w45)
+                    store_u64_pair(mut dst, (sx + 6u64) * dw + dx_base, (sx + 7u64) * dw + dx_base, w67)
+                    sx += 8u64
+                }
+                while sx < tx_end {
+                    let drow = sx * dw + dx_base
+                    dst[drow] = src[(sy + 7u64) * sw + sx]
+                    dst[drow + 1u64] = src[(sy + 6u64) * sw + sx]
+                    dst[drow + 2u64] = src[(sy + 5u64) * sw + sx]
+                    dst[drow + 3u64] = src[(sy + 4u64) * sw + sx]
+                    dst[drow + 4u64] = src[(sy + 3u64) * sw + sx]
+                    dst[drow + 5u64] = src[(sy + 2u64) * sw + sx]
+                    dst[drow + 6u64] = src[(sy + 1u64) * sw + sx]
+                    dst[drow + 7u64] = src[sy * sw + sx]
+                    sx += 1u64
+                }
+                sy += 8u64
+            }
+            while sy < ty_end {
+                let dx = sh - 1u64 - sy
+                let srow = sy * sw
+                let sx = tx
+                while sx < tx_end {
+                    dst[sx * dw + dx] = src[srow + sx]
+                    sx += 1u64
+                }
+                sy += 1u64
+            }
+            tx += 32u64
+        }
+        ty += 32u64
+    }
+}
+
+/// Cache-blocked 32x32 tiled 270-degree clockwise rotation with 8x8 SIMD byte transpose.
+priv fn rotate_270_cw_tiled(src: [u8], sw: u64, sh: u64, mut dst: [u8]) {
+    let dw = sh
+    let ty: u64 = 0
+    while ty < sh {
+        let ty_end = std.num.min(ty + 32u64, sh)
+        let tx: u64 = 0
+        while tx < sw {
+            let tx_end = std.num.min(tx + 32u64, sw)
+            let sy = ty
+            while sy + 8u64 <= ty_end {
+                let sx = tx
+                while sx + 8u64 <= tx_end {
+                    let dy0 = sw - 1u64 - sx
+                    let (w01, w23, w45, w67) = transpose_8x8_u8(
+                        load_u64_pair(src, sy * sw + sx, (sy + 1u64) * sw + sx),
+                        load_u64_pair(src, (sy + 2u64) * sw + sx, (sy + 3u64) * sw + sx),
+                        load_u64_pair(src, (sy + 4u64) * sw + sx, (sy + 5u64) * sw + sx),
+                        load_u64_pair(src, (sy + 6u64) * sw + sx, (sy + 7u64) * sw + sx),
+                    )
+                    store_u64_pair(mut dst, dy0 * dw + sy, (dy0 - 1u64) * dw + sy, w01)
+                    store_u64_pair(mut dst, (dy0 - 2u64) * dw + sy, (dy0 - 3u64) * dw + sy, w23)
+                    store_u64_pair(mut dst, (dy0 - 4u64) * dw + sy, (dy0 - 5u64) * dw + sy, w45)
+                    store_u64_pair(mut dst, (dy0 - 6u64) * dw + sy, (dy0 - 7u64) * dw + sy, w67)
+                    sx += 8u64
+                }
+                while sx < tx_end {
+                    let drow = (sw - 1u64 - sx) * dw + sy
+                    dst[drow] = src[sy * sw + sx]
+                    dst[drow + 1u64] = src[(sy + 1u64) * sw + sx]
+                    dst[drow + 2u64] = src[(sy + 2u64) * sw + sx]
+                    dst[drow + 3u64] = src[(sy + 3u64) * sw + sx]
+                    dst[drow + 4u64] = src[(sy + 4u64) * sw + sx]
+                    dst[drow + 5u64] = src[(sy + 5u64) * sw + sx]
+                    dst[drow + 6u64] = src[(sy + 6u64) * sw + sx]
+                    dst[drow + 7u64] = src[(sy + 7u64) * sw + sx]
+                    sx += 1u64
+                }
+                sy += 8u64
+            }
+            while sy < ty_end {
+                let srow = sy * sw
+                let sx = tx
+                while sx < tx_end {
+                    dst[(sw - 1u64 - sx) * dw + sy] = src[srow + sx]
+                    sx += 1u64
+                }
+                sy += 1u64
+            }
+            tx += 32u64
+        }
+        ty += 32u64
+    }
 }
 
 /// Clips the image to `rect`, clamped to image bounds (matching `pixClipRectangle`).
@@ -230,15 +369,52 @@ pub fn RgbImage.decode(bytes: [u8]) -> RgbImage fails { Error } {
 
 /// Converts an `RgbImage` to 8-bit grayscale using Leptonica's default weights (`0.3, 0.5, 0.2`).
 pub fn RgbImage.to_gray(img: RgbImage) -> GrayImage {
-    let width = img.width.to_u64()
-    let out: Vec<u8> = Vec.with_capacity(width * img.height.to_u64())
-    let line: Vec<u8> = Vec.filled(width, 0u8)
-    for y in 0..img.height.to_u64() {
-        let row = img.pixels.view_of()[y * width * 3..(y + 1) * width * 3]
-        for x in 0..std.num.min(line.len(), row.len() / 3) {
-            line[x] = rgb_to_luma(row[3 * x], row[3 * x + 1], row[3 * x + 2])
+    let total = img.width.to_u64() * img.height.to_u64()
+    let out: Vec<u8> = Vec.zeroed_u8(total)
+    let src = img.pixels.view_of()
+    let dst = out.view_of_mut()
+    let wr = std.simd.f32x8.splat(0.3f32)
+    let wg = std.simd.f32x8.splat(0.5f32)
+    let wb = std.simd.f32x8.splat(0.2f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let i: u64 = 0
+    if total >= 8u64 && src.len() >= total * 3u64 {
+        let lim = total - 8u64
+        let si: u64 = 0
+        while i <= lim {
+            let r = std.simd.u32x8.from_array([
+                src[si].to_u32(), src[si + 3u64].to_u32(), src[si + 6u64].to_u32(), src[si + 9u64].to_u32(),
+                src[si + 12u64].to_u32(), src[si + 15u64].to_u32(), src[si + 18u64].to_u32(), src[si + 21u64].to_u32(),
+            ]).to_f32()
+            let g = std.simd.u32x8.from_array([
+                src[si + 1u64].to_u32(), src[si + 4u64].to_u32(), src[si + 7u64].to_u32(), src[si + 10u64].to_u32(),
+                src[si + 13u64].to_u32(), src[si + 16u64].to_u32(), src[si + 19u64].to_u32(), src[si + 22u64].to_u32(),
+            ]).to_f32()
+            let bl = std.simd.u32x8.from_array([
+                src[si + 2u64].to_u32(), src[si + 5u64].to_u32(), src[si + 8u64].to_u32(), src[si + 11u64].to_u32(),
+                src[si + 14u64].to_u32(), src[si + 17u64].to_u32(), src[si + 20u64].to_u32(), src[si + 23u64].to_u32(),
+            ]).to_f32()
+            let y = (((wr * r) + (wg * g)) + (wb * bl)) + half
+            let packed = std.simd.f32x8.clamp(y, 0.0f32, 255.0f32).to_u32().to_array()
+            let word = packed[0].to_u64()
+                | (packed[1].to_u64() << 8u64)
+                | (packed[2].to_u64() << 16u64)
+                | (packed[3].to_u64() << 24u64)
+                | (packed[4].to_u64() << 32u64)
+                | (packed[5].to_u64() << 40u64)
+                | (packed[6].to_u64() << 48u64)
+                | (packed[7].to_u64() << 56u64)
+            std.bytes.store_u64_le_slice(mut dst, i, word)
+            i += 8u64
+            si += 24u64
         }
-        out.push_bytes(line)
+    }
+    while i < total {
+        let si = i * 3u64
+        if si + 2u64 < src.len() {
+            dst[i] = rgb_to_luma(src[si], src[si + 1u64], src[si + 2u64])
+        }
+        i += 1u64
     }
     GrayImage { width: img.width, height: img.height, pixels: move out }
 }
@@ -274,26 +450,73 @@ priv fn decode_rgba_via_image(bytes: [u8]) -> image.Image fails { Error } {
 
 priv fn rgba_to_gray(rgba: image.Image) -> GrayImage {
     let n = rgba.w.to_u64() * rgba.h.to_u64()
-    let out: Vec<u8> = Vec.with_capacity(n)
-    for i in 0..n {
-        let base = i * 4
-        let r = rgba.pixels[base]
-        let g = rgba.pixels[base + 1]
-        let b = rgba.pixels[base + 2]
-        let a = rgba.pixels[base + 3]
-        if a == 255u8 {
-            out.push(rgb_to_luma(r, g, b))
-        } else {
-            // Composite transparent pixels over white background, matching Tesseract's alpha handling.
-            let af = a.to_u32()
-            let inv = 255u32 - af
-            let cr = ((r.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
-            let cg = ((g.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
-            let cb = ((b.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
-            out.push(rgb_to_luma(cr, cg, cb))
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    rgba_bytes_to_gray_simd(rgba.pixels.view_of(), n, mut out.view_of_mut())
+    GrayImage { width: rgba.w, height: rgba.h, pixels: move out }
+}
+
+/// Converts `n` RGBA8 pixels into `n` 8-bit gray pixels, taking an 8-pixel AVX2 opaque fast path
+/// when all 8 alpha lanes are `255` and falling back per-group to white compositing otherwise.
+priv fn rgba_bytes_to_gray_simd(src: [u8], n: u64, mut dst: [u8]) {
+    let ff32 = std.simd.u8x32.splat(255u8)
+    let mask_ff = std.simd.u32x8.splat(255u32)
+    let shift8 = std.simd.u32x8.splat(8u32)
+    let shift16 = std.simd.u32x8.splat(16u32)
+    let wr = std.simd.f32x8.splat(0.3f32)
+    let wg = std.simd.f32x8.splat(0.5f32)
+    let wb = std.simd.f32x8.splat(0.2f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let i: u64 = 0
+    if n >= 8u64 && src.len() >= n * 4u64 && dst.len() >= n {
+        let lim = n - 8u64
+        while i <= lim {
+            let base = i * 4u64
+            let v = std.simd.u8x32.load(src, base)
+            let alpha_bits = std.simd.boolx32.bitmask(v == ff32) & 0x8888_8888u32
+            if alpha_bits == 0x8888_8888u32 {
+                let px = std.simd.u32x8.load(src, base)
+                let r = (px & mask_ff).to_f32()
+                let g = ((px >> shift8) & mask_ff).to_f32()
+                let b = ((px >> shift16) & mask_ff).to_f32()
+                let y = (((wr * r) + (wg * g)) + (wb * b)) + half
+                let packed = std.simd.f32x8.clamp(y, 0.0f32, 255.0f32).to_u32().to_array()
+                let word = packed[0].to_u64()
+                    | (packed[1].to_u64() << 8u64)
+                    | (packed[2].to_u64() << 16u64)
+                    | (packed[3].to_u64() << 24u64)
+                    | (packed[4].to_u64() << 32u64)
+                    | (packed[5].to_u64() << 40u64)
+                    | (packed[6].to_u64() << 48u64)
+                    | (packed[7].to_u64() << 56u64)
+                std.bytes.store_u64_le_slice(mut dst, i, word)
+            } else {
+                for k in 0..8u64 {
+                    let b4 = base + k * 4u64
+                    dst[i + k] = rgba_pixel_to_gray(src[b4], src[b4 + 1u64], src[b4 + 2u64], src[b4 + 3u64])
+                }
+            }
+            i += 8u64
         }
     }
-    GrayImage { width: rgba.w, height: rgba.h, pixels: move out }
+    while i < n {
+        let base = i * 4u64
+        dst[i] = rgba_pixel_to_gray(src[base], src[base + 1u64], src[base + 2u64], src[base + 3u64])
+        i += 1u64
+    }
+}
+
+@inline
+priv fn rgba_pixel_to_gray(r: u8, g: u8, b: u8, a: u8) -> u8 {
+    if a == 255u8 {
+        return rgb_to_luma(r, g, b)
+    }
+    // Composite transparent pixels over white background, matching Tesseract's alpha handling.
+    let af = a.to_u32()
+    let inv = 255u32 - af
+    let cr = ((r.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
+    let cg = ((g.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
+    let cb = ((b.to_u32() * af + 255u32 * inv + 127u32) / 255u32).to_u8()
+    rgb_to_luma(cr, cg, cb)
 }
 
 @inline

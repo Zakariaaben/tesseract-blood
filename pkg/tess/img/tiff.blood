@@ -689,30 +689,137 @@ priv fn tiff_page(source: TiffSource, directory: TiffDirectory) -> TiffPage fail
 
     let has_color = layout.color == .Rgb || is_palette_colored(palette)
     let total = layout.width * layout.height
-    let gray = Vec.zeroed_u8(total)
+    let is_fast_bilevel = layout.bits == 1u64
+        && layout.samples == 1u64
+        && layout.alpha == .Opaque
+        && (layout.color == .WhiteIsZero || layout.color == .BlackIsZero)
+    let is_direct_fax = is_fast_bilevel && layout.compression.is_fax() && !layout.has_predictor
+    let is_fast_gray8 = layout.bits == 8u64
+        && layout.samples == 1u64
+        && layout.alpha == .Opaque
+        && (layout.color == .WhiteIsZero || layout.color == .BlackIsZero)
+
+    let gray = if is_direct_fax && layout.color == .WhiteIsZero {
+        Vec.filled(total, 255u8)
+    } else {
+        Vec.zeroed_u8(total)
+    }
     let rgb = Vec.zeroed_u8(if has_color { total * 3 } else { 0 })
     let codes = if layout.compression.is_fax() { FaxCodes.new() } else { FaxCodes { white: [], black: [] } }
-    let planes: Vec<Vec<u8>> = [[] for _ in 0..layout.planes]
-    let samples_per_plane = layout.samples / layout.planes
-    let row = Vec.zeroed_u8(layout.chunk_width * layout.samples)
-
     let chunks = layout.chunks_across * layout.chunks_down
-    for chunk in 0..chunks {
-        let left = (chunk % layout.chunks_across) * layout.chunk_width
-        let top = (chunk / layout.chunks_across) * layout.chunk_height
-        let columns = std.num.min(layout.chunk_width, layout.width - left)
-        let rows = std.num.min(layout.chunk_height, layout.height - top)
-        for plane in 0..layout.planes {
-            planes[plane].clear()
-            tiff_chunk_into(source, layout, plane * chunks + chunk, rows, codes, mut planes[plane])?
+
+    if is_direct_fax {
+        let black_val: u8 = if layout.color == .WhiteIsZero { 0u8 } else { 255u8 }
+        let gray_slice = gray.view_of_mut()
+        for chunk in 0..chunks {
+            let left = (chunk % layout.chunks_across) * layout.chunk_width
+            let top = (chunk / layout.chunks_across) * layout.chunk_height
+            let columns = std.num.min(layout.chunk_width, layout.width - left)
+            let rows = std.num.min(layout.chunk_height, layout.height - top)
+            tiff_fax_chunk_direct_gray(
+                source,
+                layout,
+                chunk,
+                rows,
+                columns,
+                top,
+                left,
+                black_val,
+                codes,
+                mut gray_slice,
+            )?
         }
-        for y in 0..rows {
-            let from = y * layout.row_bytes
-            for plane in 0..layout.planes {
-                let stored = planes[plane].view_of()[from..from + layout.row_bytes]
-                unpack_tiff_row(stored, layout, source.big_endian, columns * samples_per_plane, mut row, plane)
+    } else if is_fast_bilevel {
+        let bit_lut = make_1bit_gray_lut(layout.color == .WhiteIsZero)
+        let plane_buf: Vec<u8> = []
+        let gray_slice = gray.view_of_mut()
+        for chunk in 0..chunks {
+            let left = (chunk % layout.chunks_across) * layout.chunk_width
+            let top = (chunk / layout.chunks_across) * layout.chunk_height
+            let columns = std.num.min(layout.chunk_width, layout.width - left)
+            let rows = std.num.min(layout.chunk_height, layout.height - top)
+            if layout.compression == .Plain && !layout.is_lsb_first {
+                let raw = tiff_chunk_slice(source, layout, chunk)?
+                let need = layout.row_bytes * rows
+                if raw.len() < need {
+                    fail .DecodeFailed
+                }
+                for y in 0..rows {
+                    let from = y * layout.row_bytes
+                    unpack_1bit_row_lut(
+                        raw[from..from + layout.row_bytes],
+                        columns,
+                        bit_lut,
+                        mut gray_slice,
+                        (top + y) * layout.width + left,
+                    )
+                }
+            } else {
+                plane_buf.clear()
+                tiff_chunk_into(source, layout, chunk, rows, codes, mut plane_buf)?
+                let raw = plane_buf.view_of()
+                for y in 0..rows {
+                    let from = y * layout.row_bytes
+                    unpack_1bit_row_lut(
+                        raw[from..from + layout.row_bytes],
+                        columns,
+                        bit_lut,
+                        mut gray_slice,
+                        (top + y) * layout.width + left,
+                    )
+                }
             }
-            paint_tiff_row(row, layout, palette, columns, (top + y) * layout.width + left, mut gray, mut rgb)
+        }
+    } else if is_fast_gray8 {
+        let is_inverted = layout.color == .WhiteIsZero
+        let plane_buf: Vec<u8> = []
+        let gray_slice = gray.view_of_mut()
+        for chunk in 0..chunks {
+            let left = (chunk % layout.chunks_across) * layout.chunk_width
+            let top = (chunk / layout.chunks_across) * layout.chunk_height
+            let columns = std.num.min(layout.chunk_width, layout.width - left)
+            let rows = std.num.min(layout.chunk_height, layout.height - top)
+            if layout.compression == .Plain && !layout.is_lsb_first {
+                let raw = tiff_chunk_slice(source, layout, chunk)?
+                let need = layout.row_bytes * rows
+                if raw.len() < need {
+                    fail .DecodeFailed
+                }
+                for y in 0..rows {
+                    let from = y * layout.row_bytes
+                    copy_gray8_row(raw[from..from + columns], is_inverted, mut gray_slice, (top + y) * layout.width + left)
+                }
+            } else {
+                plane_buf.clear()
+                tiff_chunk_into(source, layout, chunk, rows, codes, mut plane_buf)?
+                let raw = plane_buf.view_of()
+                for y in 0..rows {
+                    let from = y * layout.row_bytes
+                    copy_gray8_row(raw[from..from + columns], is_inverted, mut gray_slice, (top + y) * layout.width + left)
+                }
+            }
+        }
+    } else {
+        let planes: Vec<Vec<u8>> = [[] for _ in 0..layout.planes]
+        let samples_per_plane = layout.samples / layout.planes
+        let row = Vec.zeroed_u8(layout.chunk_width * layout.samples)
+        for chunk in 0..chunks {
+            let left = (chunk % layout.chunks_across) * layout.chunk_width
+            let top = (chunk / layout.chunks_across) * layout.chunk_height
+            let columns = std.num.min(layout.chunk_width, layout.width - left)
+            let rows = std.num.min(layout.chunk_height, layout.height - top)
+            for plane in 0..layout.planes {
+                planes[plane].clear()
+                tiff_chunk_into(source, layout, plane * chunks + chunk, rows, codes, mut planes[plane])?
+            }
+            for y in 0..rows {
+                let from = y * layout.row_bytes
+                for plane in 0..layout.planes {
+                    let stored = planes[plane].view_of()[from..from + layout.row_bytes]
+                    unpack_tiff_row(stored, layout, source.big_endian, columns * samples_per_plane, mut row, plane)
+                }
+                paint_tiff_row(row, layout, palette, columns, (top + y) * layout.width + left, mut gray, mut rgb)
+            }
         }
     }
 
@@ -736,6 +843,119 @@ priv fn tiff_page(source: TiffSource, directory: TiffDirectory) -> TiffPage fail
         is_bilevel: layout.bits == 1 && layout.samples == 1 && layout.color != .Palette
         gray: GrayImage { width, height, pixels: move upright }
         rgb: move color
+    }
+}
+
+priv fn tiff_chunk_slice(source: TiffSource, layout: TiffLayout, index: u64) -> [u8] fails { Error } {
+    let file_len = source.bytes.len()
+    let at = source.integer(layout.offsets, index)?
+    if at > file_len {
+        fail .DecodeFailed
+    }
+    let len = if layout.byte_counts is .Some(field) { source.integer(field, index)? } else { file_len - at }
+    if len > file_len - at {
+        fail .DecodeFailed
+    }
+    source.bytes[at..at + len]
+}
+
+priv fn copy_gray8_row(src: [u8], invert: bool, mut dst: [u8], dst_at: u64) {
+    let n = src.len()
+    if !invert {
+        let _ = std.slice.copy_bytes(mut dst[dst_at..dst_at + n], src)
+        return
+    }
+    let i: u64 = 0
+    if n >= 32u64 && dst_at + n <= dst.len() {
+        let ff = std.simd.u8x32.splat(255u8)
+        let lim = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(src, i)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(ff, v), mut dst, dst_at + i)
+            i += 32u64
+        }
+    }
+    while i < n {
+        dst[dst_at + i] = 255u8 - src[i]
+        i += 1u64
+    }
+}
+
+priv fn tiff_fax_chunk_direct_gray(
+    source: TiffSource,
+    layout: TiffLayout,
+    index: u64,
+    rows: u64,
+    columns: u64,
+    top: u64,
+    left: u64,
+    black_val: u8,
+    codes: FaxCodes,
+    mut gray: [u8],
+) fails { Error } {
+    let stored = tiff_chunk_slice(source, layout, index)?
+    let flipped: Vec<u8> = []
+    if layout.is_lsb_first {
+        flipped.reserve(stored.len())
+        for b in stored {
+            flipped.push(b.reverse_bits())
+        }
+    }
+    let data: [u8] = if layout.is_lsb_first { flipped.view_of() } else { stored }
+    let bits = TiffBits.new(data)
+    let reference: Vec<u64> = Vec.with_capacity(256)
+    let row: Vec<u64> = Vec.with_capacity(256)
+    for y in 0..rows {
+        match layout.compression {
+            .FaxRle => {
+                bits.align()
+                fax_row_1d(mut bits, codes, layout.chunk_width, mut row)?
+            }
+            .FaxGroup3 { two_dimensional } => {
+                let has_marker = skip_fax_eol(mut bits)?
+                if !two_dimensional {
+                    fax_row_1d(mut bits, codes, layout.chunk_width, mut row)?
+                } else if !has_marker {
+                    fail .DecodeFailed
+                } else if bits.take(1)? == 1 {
+                    fax_row_1d(mut bits, codes, layout.chunk_width, mut row)?
+                } else {
+                    fax_row_2d(mut bits, codes, layout.chunk_width, reference, mut row)?
+                }
+            }
+            _ => fax_row_2d(mut bits, codes, layout.chunk_width, reference, mut row)?
+        }
+        paint_fax_row_gray(row, columns, (top + y) * layout.width + left, black_val, mut gray)
+        std.mem.swap(mut reference, mut row)
+    }
+}
+
+/// Paints black runs directly onto an already white-initialized grayscale row.
+priv fn paint_fax_row_gray(row: [u64], columns: u64, row_base: u64, black_val: u8, mut gray: [u8]) {
+    let i: u64 = 0
+    let rlen = row.len()
+    let fill32 = std.simd.u8x32.splat(black_val)
+    while i < rlen {
+        let from = row[i]
+        if from >= columns {
+            break
+        }
+        let raw_to = if i + 1u64 < rlen { row[i + 1u64] } else { columns }
+        let to = if raw_to > columns { columns } else { raw_to }
+        let at = row_base + from
+        let end = row_base + to
+        if end - at >= 32u64 && end <= gray.len() {
+            let lim = end - 32u64
+            while at <= lim {
+                std.simd.u8x32.store(fill32, mut gray, at)
+                at += 32u64
+            }
+        }
+        while at < end {
+            gray[at] = black_val
+            at += 1u64
+        }
+        i += 2u64
     }
 }
 
@@ -1074,51 +1294,89 @@ priv fn upright_tiff_pixels(
     out
 }
 
-/// Bit cursor, most significant bit first. `at` never passes the last bit of `data`.
+/// Buffered MSB-first bit cursor holding up to 64 bits in a register reservoir.
+/// Valid unread bits occupy the top `avail` bits of `buf`; all lower `64 - avail` bits are zero.
 @derive(Copy)
 priv struct TiffBits {
     data: [u8]
-    at: u64
+    byte_pos: u64
+    buf: u64
+    avail: u64
 }
 
 priv fn TiffBits.new(data: [u8]) -> TiffBits {
-    TiffBits { data, at: 0 }
+    let bits = TiffBits { data, byte_pos: 0, buf: 0, avail: 0 }
+    bits.refill()
+    bits
 }
 
-/// Returns the next `count` bits (at most 24) without consuming them, padding with zeros past the end.
 @inline
-priv fn TiffBits.peek(bits: TiffBits, count: u64) -> u64 {
-    let first = bits.at / 8
-    let left = bits.data.len() - first
-    let window: u64 = 0
-    if left >= 4 {
-        window = std.bytes.load_u32_be(bits.data, first).to_u64()
-    } else {
-        for i in 0..left {
-            window |= bits.data[first + i].to_u64() << (24 - i * 8)
+priv fn TiffBits.refill(mut bits: TiffBits) {
+    let len = bits.data.len()
+    let pos = bits.byte_pos
+    if pos < len {
+        let rem = len - pos
+        if rem >= 8u64 {
+            let bytes = (64u64 - bits.avail) >> 3u64
+            if bytes > 0u64 {
+                let word = std.bytes.load_u64_be(bits.data, pos)
+                let clear = 64u64 - (bytes << 3u64)
+                bits.buf |= (word >> clear) << (clear - bits.avail)
+                bits.byte_pos = pos + bytes
+                bits.avail += bytes << 3u64
+            }
+        } else {
+            while bits.avail <= 56u64 && bits.byte_pos < len {
+                bits.buf |= bits.data[bits.byte_pos].to_u64() << (56u64 - bits.avail)
+                bits.byte_pos += 1u64
+                bits.avail += 8u64
+            }
         }
     }
-    (window >> (32 - bits.at % 8 - count)) & ((1u64 << count) - 1)
+}
+
+/// Returns the next `count` bits (`1..=24`) without consuming them, padding with zeros past the end.
+@inline
+priv fn TiffBits.peek(mut bits: TiffBits, count: u64) -> u64 {
+    if bits.avail < count {
+        bits.refill()
+    }
+    bits.buf >> (64u64 - count)
 }
 
 @inline
 priv fn TiffBits.skip(mut bits: TiffBits, count: u64) fails { Error } {
-    if count > bits.data.len() * 8 - bits.at {
-        fail .DecodeFailed
+    if bits.avail < count {
+        bits.refill()
+        if count > bits.avail {
+            fail .DecodeFailed
+        }
     }
-    bits.at += count
+    bits.buf <<= count
+    bits.avail -= count
 }
 
 @inline
 priv fn TiffBits.take(mut bits: TiffBits, count: u64) -> u64 fails { Error } {
-    let value = bits.peek(count)
-    bits.skip(count)?
+    if bits.avail < count {
+        bits.refill()
+        if count > bits.avail {
+            fail .DecodeFailed
+        }
+    }
+    let value = bits.buf >> (64u64 - count)
+    bits.buf <<= count
+    bits.avail -= count
     value
 }
 
 /// Moves to the next byte boundary.
 priv fn TiffBits.align(mut bits: TiffBits) {
-    bits.at = (bits.at + 7) / 8 * 8
+    let rem = bits.avail & 7u64
+    if rem > 0u64 {
+        bits.buf <<= rem
+        bits.avail -= rem
+    }
 }
 
 /// T.4 white run codes with a leading 1 marking where each code starts. Index `i` below 64 is run `i`;
@@ -1236,17 +1494,26 @@ priv fn skip_fax_eol(mut bits: TiffBits) -> bool fails { Error } {
 }
 
 /// Reads one run length: any number of make-up codes, then a terminating code below 64.
+@inline
 priv fn fax_run(mut bits: TiffBits, table: [u16]) -> u64 fails { Error } {
     let total: u64 = 0
     while total <= TIFF_MAX_DIMENSION {
-        let entry = table[bits.peek(FAX_LOOKUP_BITS)].to_u64()
-        if entry == 0 {
+        if bits.avail < FAX_LOOKUP_BITS {
+            bits.refill()
+        }
+        let entry = table[bits.buf >> (64u64 - FAX_LOOKUP_BITS)].to_u64()
+        if entry == 0u64 {
             fail .DecodeFailed
         }
-        bits.skip(entry % 16)?
-        let run = entry / 16
+        let len = entry & 15u64
+        if len > bits.avail {
+            fail .DecodeFailed
+        }
+        bits.buf <<= len
+        bits.avail -= len
+        let run = entry >> 4u64
         total += run
-        if run < 64 {
+        if run < 64u64 {
             return total
         }
     }
@@ -1283,44 +1550,36 @@ priv fn fax_row_1d(mut bits: TiffBits, codes: FaxCodes, width: u64, mut row: Vec
     }
 }
 
-@derive(Copy)
-priv enum FaxMode {
-    Pass
-    Horizontal
-    /// The next color change is this many columns right of the reference change.
-    Vertical { offset: i64 }
-}
-
-priv fn fax_mode(mut bits: TiffBits) -> FaxMode fails { Error } {
-    let head = bits.peek(7)
-    let (mode, len) = if head >= 0b1000000 {
-        (FaxMode.Vertical { offset: 0 }, 1u64)
-    } else if head >= 0b0110000 {
-        (FaxMode.Vertical { offset: 1 }, 3u64)
-    } else if head >= 0b0100000 {
-        (FaxMode.Vertical { offset: -1 }, 3u64)
-    } else if head >= 0b0010000 {
-        (FaxMode.Horizontal, 3u64)
-    } else if head >= 0b0001000 {
-        (FaxMode.Pass, 4u64)
-    } else if head >= 0b0000110 {
-        (FaxMode.Vertical { offset: 2 }, 6u64)
-    } else if head >= 0b0000100 {
-        (FaxMode.Vertical { offset: -2 }, 6u64)
-    } else if head == 0b0000011 {
-        (FaxMode.Vertical { offset: 3 }, 7u64)
-    } else if head == 0b0000010 {
-        (FaxMode.Vertical { offset: -3 }, 7u64)
-    } else if head == 0b0000001 {
-        // Extension codes switch to uncompressed mode, which T.6 leaves optional.
-        fail .UnsupportedFormat
-    } else {
-        // An end-of-block code or garbage before all rows were decoded.
-        fail .DecodeFailed
-    }
-    bits.skip(len)?
-    mode
-}
+/// 7-bit lookup table for T.4 2-D / T.6 mode codes: `(kind << 4) | bit_len`.
+/// Kind: `0` invalid, `1` extension, `2` pass, `3` horizontal, `4..=10` vertical (`offset = kind - 7`).
+priv const FAX_MODE_LUT: [u8; 128] = [
+    // 0b0000000..0b0000011: invalid, extension, V(-3), V(+3)
+    0x00, 0x17, 0x47, 0xA7,
+    // 0b0000100..0b0000101: V(-2) (6 bits)
+    0x56, 0x56,
+    // 0b0000110..0b0000111: V(+2) (6 bits)
+    0x96, 0x96,
+    // 0b0001000..0b0001111: Pass (4 bits)
+    0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24, 0x24,
+    // 0b0010000..0b0011111: Horizontal (3 bits)
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    // 0b0100000..0b0101111: V(-1) (3 bits)
+    0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63,
+    0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63,
+    // 0b0110000..0b0111111: V(+1) (3 bits)
+    0x83, 0x83, 0x83, 0x83, 0x83, 0x83, 0x83, 0x83,
+    0x83, 0x83, 0x83, 0x83, 0x83, 0x83, 0x83, 0x83,
+    // 0b1000000..0b1111111: V(0) (1 bit)
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+    0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71, 0x71,
+]
 
 /// Decodes a two-dimensional (T.4 2-D or T.6) row against the previous row's color changes.
 priv fn fax_row_2d(
@@ -1332,49 +1591,93 @@ priv fn fax_row_2d(
 ) fails { Error } {
     row.clear()
     let at: u64 = 0
-    // First column where the next change may lie: 0 at the start of the row, then right of `at`.
     let floor: u64 = 0
     let is_black = false
     let i: u64 = 0
+    let ref_len = reference.len()
+    let white_tbl = codes.white.view_of()
+    let black_tbl = codes.black.view_of()
     while at < width {
-        // `i` becomes the first reference change at or after `floor` that turns away from the current color.
-        // A vertical code moves back by at most 3 columns, so stepping back once is enough.
-        if i > 0 {
-            i -= 1
+        if i > 0u64 {
+            i -= 1u64
         }
-        if (i % 2 == 1) != is_black {
-            i += 1
+        if ((i & 1u64) == 1u64) != is_black {
+            i += 1u64
         }
-        while i < reference.len() && reference[i] < floor {
-            i += 2
+        while i < ref_len && reference[i] < floor {
+            i += 2u64
         }
-        let below = if i < reference.len() { reference[i] } else { width }
-        match fax_mode(mut bits)? {
-            .Pass => {
-                at = if i + 1 < reference.len() { reference[i + 1] } else { width }
-            }
-            .Horizontal => {
-                let near = if is_black { codes.black.view_of() } else { codes.white.view_of() }
-                let far = if is_black { codes.white.view_of() } else { codes.black.view_of() }
-                let middle = at + fax_run(mut bits, near)?
-                at = middle + fax_run(mut bits, far)?
-                if at > width {
-                    fail .DecodeFailed
+        // Fast burst for consecutive V(0) (1-bit '1') transitions, which dominate T.6 pages.
+        if bits.avail < 24u64 {
+            bits.refill()
+        }
+        let ones = (~bits.buf).leading_zeros()
+        if ones > 0u64 && i < ref_len {
+            let take = std.num.min(ones, std.num.min(bits.avail, ref_len - i))
+            if take > 0u64 {
+                if take == 64u64 {
+                    bits.buf = 0u64
+                    bits.avail = 0u64
+                } else {
+                    bits.buf <<= take
+                    bits.avail -= take
                 }
-                push_fax_edge(mut row, middle, width)
-                push_fax_edge(mut row, at, width)
-            }
-            .Vertical { offset } => {
-                let change = below.to_i64() + offset
-                if change < floor.to_i64() || change > width.to_i64() {
-                    fail .DecodeFailed
+                for k in 0..take {
+                    row.push(reference[i + k])
                 }
-                at = change.to_u64()
-                push_fax_edge(mut row, at, width)
-                is_black = !is_black
+                i += take
+                at = reference[i - 1u64]
+                if (take & 1u64) != 0u64 {
+                    is_black = !is_black
+                }
+                floor = at + 1u64
+                continue
             }
         }
-        floor = at + 1
+        if at >= width {
+            break
+        }
+        let below = if i < ref_len { reference[i] } else { width }
+        if bits.avail < 7u64 {
+            bits.refill()
+        }
+        let entry = FAX_MODE_LUT[bits.buf >> 57u64]
+        let kind = entry >> 4u8
+        if kind == 0u8 {
+            fail .DecodeFailed
+        }
+        if kind == 1u8 {
+            fail .UnsupportedFormat
+        }
+        let mlen = (entry & 15u8).to_u64()
+        if mlen > bits.avail {
+            fail .DecodeFailed
+        }
+        bits.buf <<= mlen
+        bits.avail -= mlen
+        if kind == 2u8 {
+            at = if i + 1u64 < ref_len { reference[i + 1u64] } else { width }
+        } else if kind == 3u8 {
+            let near = if is_black { black_tbl } else { white_tbl }
+            let far = if is_black { white_tbl } else { black_tbl }
+            let middle = at + fax_run(mut bits, near)?
+            at = middle + fax_run(mut bits, far)?
+            if at > width {
+                fail .DecodeFailed
+            }
+            push_fax_edge(mut row, middle, width)
+            push_fax_edge(mut row, at, width)
+        } else {
+            let offset = kind.to_i64() - 7i64
+            let change = below.to_i64() + offset
+            if change < floor.to_i64() || change > width.to_i64() {
+                fail .DecodeFailed
+            }
+            at = change.to_u64()
+            push_fax_edge(mut row, at, width)
+            is_black = !is_black
+        }
+        floor = at + 1u64
     }
 }
 

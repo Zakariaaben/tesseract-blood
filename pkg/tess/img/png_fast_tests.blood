@@ -1,0 +1,653 @@
+namespace tess.img
+
+// --------------------- PNG builder helpers for synthetic test coverage ---------------------
+
+priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+@overflow(wrap)
+priv fn paeth_ref(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let da = if p >= a { p - a } else { a - p }
+    let db = if p >= b { p - b } else { b - p }
+    let dc = if p >= c { p - c } else { c - p }
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+/// Applies PNG scanline filter `filter` to `row` given `prev` (length `row.len()` or empty on y=0).
+priv fn filter_scanline(row: [u8], prev: [u8], bpp: u64, filter: u8, mut out: Vec<u8>) {
+    let n = row.len()
+    let has_up = !prev.is_empty()
+    out.push(filter)
+    for i in 0..n {
+        let cur = row[i]
+        let left: u8 = if i >= bpp { row[i - bpp] } else { 0u8 }
+        let up: u8 = if has_up { prev[i] } else { 0u8 }
+        let diag: u8 = if has_up && i >= bpp { prev[i - bpp] } else { 0u8 }
+        let pred: u8 = match filter {
+            0 => 0u8
+            1 => left
+            2 => up
+            3 => ((left.to_u32() + up.to_u32()) >> 1u32).to_u8()
+            _ => paeth_ref(left.to_i32(), up.to_i32(), diag.to_i32()).to_u8()
+        }
+        out.push(cur.wrapping_sub(pred))
+    }
+}
+
+/// Encodes raw unfiltered scanline rows into a complete valid PNG byte stream.
+priv fn build_synthetic_png(
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    interlace: u8,
+    palette: [u8],
+    trns: [u8],
+    raw_rows: [u8],
+    row_bytes: u64,
+    filters: [u8],
+    idat_split: u64,
+) -> Vec<u8> {
+    let bpp = ((if color == 2u8 { 3u64 } else if color == 4u8 { 2u64 } else if color == 6u8 { 4u64 } else { 1u64 }) * depth.to_u64() + 7u64) / 8u64
+    let filtered: Vec<u8> = Vec.with_capacity(height.to_u64() * (row_bytes + 1u64))
+    let empty: [u8] = []
+    for y in 0..height.to_u64() {
+        let cur = raw_rows[y * row_bytes..(y + 1u64) * row_bytes]
+        let prev = if y > 0u64 { raw_rows[(y - 1u64) * row_bytes..y * row_bytes] } else { empty }
+        let f = filters[y % filters.len()]
+        filter_scanline(cur, prev, bpp, f, mut filtered)
+    }
+    let zlib = std.compress.deflate.deflate_zlib(filtered.view_of())
+
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr: Vec<u8> = []
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push(depth)
+    ihdr.push(color)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(interlace)
+    push_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    if !palette.is_empty() {
+        push_png_chunk(mut out, b"PLTE", palette)
+    }
+    if !trns.is_empty() {
+        push_png_chunk(mut out, b"tRNS", trns)
+    }
+    // Add an ancillary pHYs chunk to verify ancillary skipping before IDAT.
+    let phys: Vec<u8> = [0u8, 0, 0x0B, 0x13, 0, 0, 0x0B, 0x13, 1]
+    push_png_chunk(mut out, b"pHYs", phys.view_of())
+    if idat_split == 0u64 || idat_split >= zlib.len() {
+        push_png_chunk(mut out, b"IDAT", zlib.view_of())
+    } else {
+        let pos: u64 = 0
+        while pos < zlib.len() {
+            let take = std.num.min(idat_split, zlib.len() - pos)
+            push_png_chunk(mut out, b"IDAT", zlib.view_of()[pos..pos + take])
+            pos += take
+        }
+    }
+    // Add an ancillary tEXt chunk after IDAT to verify skipping after IDAT.
+    push_png_chunk(mut out, b"tEXt", b"Comment\x00test")
+    push_png_chunk(mut out, b"IEND", empty)
+    out
+}
+
+/// Generates deterministic test pixels mixing sparse zero-delta margins and high-entropy runs.
+priv fn make_test_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let state = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    for i in 0..len {
+        if (i % 64u64) < 20u64 {
+            out.push(255u8)
+        } else {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            out.push(((state >> 33u64) & 255u64).to_u8())
+        }
+    }
+    out
+}
+
+priv fn assert_fast_png_matches_reference(png: [u8]) fails { Error } {
+    let outcome = try_decode_png_gray(png)?
+    let .Decoded(fast) = move outcome else {
+        assert false
+        fail .DecodeFailed
+    }
+    let ref_rgba = decode_rgba_via_image(png)?
+    let reference = rgba_to_gray_scalar(ref_rgba)
+    assert fast.width == reference.width
+    assert fast.height == reference.height
+    assert fast.pixels == reference.pixels
+    let via_public = GrayImage.decode(png)?
+    assert via_public.width == reference.width
+    assert via_public.height == reference.height
+    assert via_public.pixels == reference.pixels
+}
+
+// --------------------- Scalar reference functions for SIMD equivalence tests ---------------------
+
+/// Scalar reference for PNG scanline unfiltering (`bpp == 1` or `bpp == 3`).
+priv fn unfilter_row_scalar(src: [u8], prev: [u8], bpp: u64, filter: u8, has_up: bool) -> Vec<u8> {
+    let n = src.len()
+    let dst: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..n {
+        let left: u8 = if i >= bpp { dst[i - bpp] } else { 0u8 }
+        let up: u8 = if has_up { prev[i] } else { 0u8 }
+        let diag: u8 = if has_up && i >= bpp { prev[i - bpp] } else { 0u8 }
+        let pred: u8 = match filter {
+            0 => 0u8
+            1 => left
+            2 => up
+            3 => ((left.to_u32() + up.to_u32()) >> 1u32).to_u8()
+            _ => paeth_ref(left.to_i32(), up.to_i32(), diag.to_i32()).to_u8()
+        }
+        dst[i] = src[i].wrapping_add(pred)
+    }
+    dst
+}
+
+/// Scalar reference for `unpack_1bit_row_lut`.
+priv fn unpack_1bit_row_scalar(src: [u8], width: u64, white_is_zero: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width)
+    for x in 0..width {
+        let bit = (src[x / 8u64] >> (7u64 - (x % 8u64)).to_u8()) & 1u8
+        let v: u8 = if white_is_zero {
+            if bit == 0u8 { 255u8 } else { 0u8 }
+        } else {
+            if bit == 0u8 { 0u8 } else { 255u8 }
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// Scalar reference for `rgba_to_gray`.
+priv fn rgba_to_gray_scalar(rgba: image.Image) -> GrayImage {
+    let n = rgba.w.to_u64() * rgba.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base = i * 4u64
+        out.push(rgba_pixel_to_gray(
+            rgba.pixels[base],
+            rgba.pixels[base + 1u64],
+            rgba.pixels[base + 2u64],
+            rgba.pixels[base + 3u64],
+        ))
+    }
+    GrayImage { width: rgba.w, height: rgba.h, pixels: move out }
+}
+
+/// Scalar reference for `GrayImage.rotated_orth`.
+priv fn rotate_orth_scalar(img: GrayImage, quads: u32) -> GrayImage {
+    let q = quads % 4u32
+    if q == 0u32 {
+        return GrayImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    }
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    if q == 2u32 {
+        let out: Vec<u8> = Vec.with_capacity(sw * sh)
+        let i = sw * sh
+        while i > 0u64 {
+            i -= 1u64
+            out.push(img.pixels[i])
+        }
+        return GrayImage { width: img.width, height: img.height, pixels: move out }
+    }
+    let dw = sh
+    let dh = sw
+    let out: Vec<u8> = Vec.with_capacity(dw * dh)
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let sx = if q == 1u32 { dy } else { sw - 1u64 - dy }
+            let sy = if q == 1u32 { sh - 1u64 - dx } else { dx }
+            out.push(img.pixels[sy * sw + sx])
+        }
+    }
+    GrayImage { width: dw.to_u32(), height: dh.to_u32(), pixels: move out }
+}
+
+// --------------------- SIMD kernel equivalence tests ---------------------
+
+test "SIMD PNG unfilter kernels match scalar reference across all filters and edge widths" {
+    let widths: [u64; 13] = [1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 137]
+    for w in widths {
+        let prev = make_test_bytes(w, w * 11u64 + 3u64)
+        let src_sparse = make_test_bytes(w, w * 29u64 + 7u64)
+        // Force large all-zero spans to exercise 32B/16B/8B zero-skip in Paeth.
+        let src_zeroed = src_sparse.clone()
+        for k in 0..w {
+            if (k % 48u64) < 36u64 {
+                src_zeroed[k] = 0u8
+            }
+        }
+        let cases: [Vec<u8>; 2] = [src_sparse, src_zeroed]
+        for ci in 0..2u64 {
+            let src = cases[ci].view_of()
+            for filter in 0u8..5u8 {
+                for has_up_i in 0..2u64 {
+                    let has_up = has_up_i == 1u64
+                    let expected = unfilter_row_scalar(src, prev.view_of(), 1u64, filter, has_up)
+
+                    // Test both in-place compaction (`dst = w`, `src = w + 5`, overlapping!) and exact in-place (`dst == src`).
+                    let buf: Vec<u8> = Vec.with_capacity(w * 2u64 + 8u64)
+                    buf.push_bytes(prev.view_of())
+                    buf.push_bytes([0u8, 0, 0, 0, 0])
+                    buf.push_bytes(src)
+                    buf.push_bytes([0u8, 0, 0])
+                    unfilter_row_bpp1(mut buf.view_of_mut(), filter, w, w + 5u64, 0u64, w, has_up)?
+                    assert buf.view_of()[w..w * 2u64] == expected.view_of()
+                }
+            }
+        }
+
+        // Test bpp == 3 (RGB) unfilters against scalar reference.
+        let w3 = w * 3u64
+        let prev3 = make_test_bytes(w3, w * 41u64 + 5u64)
+        let src3 = make_test_bytes(w3, w * 53u64 + 9u64)
+        for filter in 0u8..5u8 {
+            for has_up_i in 0..2u64 {
+                let has_up = has_up_i == 1u64
+                let expected3 = unfilter_row_scalar(src3.view_of(), prev3.view_of(), 3u64, filter, has_up)
+                let buf3: Vec<u8> = Vec.with_capacity(w3 * 2u64 + 2u64)
+                buf3.push_bytes(prev3.view_of())
+                buf3.push(filter)
+                buf3.push_bytes(src3.view_of())
+                unfilter_row_bpp3(mut buf3.view_of_mut(), filter, w3 + 1u64, 0u64, w3, has_up)?
+                assert buf3.view_of()[w3 + 1u64..w3 * 2u64 + 1u64] == expected3.view_of()
+            }
+        }
+    }
+}
+
+test "SIMD 8-row wavefront Average and Mixed unfilters match scalar reference" {
+    let widths: [u64; 7] = [16, 17, 23, 31, 32, 65, 137]
+    let filter_sets: [[u8; 8]; 4] = [
+        [4, 4, 4, 4, 4, 4, 4, 4],
+        [2, 4, 2, 4, 4, 2, 4, 2],
+        [0, 1, 2, 4, 1, 4, 0, 2],
+        [4, 1, 0, 2, 4, 4, 1, 0],
+    ]
+    for w in widths {
+        let stride = w + 1u64
+        let prev = make_test_bytes(w, w * 13u64 + 1u64)
+        // Average wavefront (all 8 rows filter 3).
+        {
+            let raw: Vec<u8> = Vec.with_capacity(stride * 9u64)
+            raw.push(0u8)
+            raw.push_bytes(prev.view_of())
+            let ref_prev = prev.clone()
+            let ref_rows: Vec<Vec<u8>> = []
+            for k in 0..8u64 {
+                let r = make_test_bytes(w, w * 97u64 + k * 31u64)
+                raw.push(3u8)
+                raw.push_bytes(r.view_of())
+                let dec = unfilter_row_scalar(r.view_of(), ref_prev.view_of(), 1u64, 3u8, true)
+                ref_prev = dec.clone()
+                ref_rows.push(move dec)
+            }
+            unfilter_wave8_bpp1_avg_simd(mut raw.view_of_mut(), stride + 1u64, 1u64, stride, w)
+            for k in 0..8u64 {
+                let at = (k + 1u64) * stride + 1u64
+                assert raw.view_of()[at..at + w] == ref_rows[k].view_of()
+            }
+        }
+        // Mixed and all-Paeth wavefronts.
+        for fi in 0..4u64 {
+            let fs = filter_sets[fi]
+            let raw: Vec<u8> = Vec.with_capacity(stride * 9u64)
+            raw.push(0u8)
+            raw.push_bytes(prev.view_of())
+            let ref_prev = prev.clone()
+            let ref_rows: Vec<Vec<u8>> = []
+            for k in 0..8u64 {
+                let r = make_test_bytes(w, w * 71u64 + fi * 19u64 + k * 17u64)
+                raw.push(fs[k])
+                raw.push_bytes(r.view_of())
+                let dec = unfilter_row_scalar(r.view_of(), ref_prev.view_of(), 1u64, fs[k], true)
+                ref_prev = dec.clone()
+                ref_rows.push(move dec)
+            }
+            unfilter_wave8_bpp1_mixed_simd(mut raw.view_of_mut(), stride + 1u64, 1u64, stride, w, fs)
+            for k in 0..8u64 {
+                let at = (k + 1u64) * stride + 1u64
+                assert raw.view_of()[at..at + w] == ref_rows[k].view_of()
+            }
+        }
+    }
+}
+
+test "1-bit LUT unpack, SIMD rgba_to_gray, SIMD rgb_to_gray, and tiled rotate_orth match scalar references" {
+    let widths: [u64; 12] = [0, 1, 2, 7, 8, 9, 15, 16, 31, 32, 33, 65]
+    let lut_w0 = make_1bit_gray_lut(true)
+    let lut_b0 = make_1bit_gray_lut(false)
+    for w in widths {
+        let packed_len = (w + 7u64) / 8u64
+        let src = make_test_bytes(packed_len, w * 17u64 + 5u64)
+        let dst_w0 = Vec.zeroed_u8(w)
+        unpack_1bit_row_lut(src.view_of(), w, lut_w0, mut dst_w0.view_of_mut(), 0u64)
+        assert dst_w0 == unpack_1bit_row_scalar(src.view_of(), w, true)
+
+        let dst_b0 = Vec.zeroed_u8(w)
+        unpack_1bit_row_lut(src.view_of(), w, lut_b0, mut dst_b0.view_of_mut(), 0u64)
+        assert dst_b0 == unpack_1bit_row_scalar(src.view_of(), w, false)
+
+        if w > 0u64 {
+            // RGBA -> gray SIMD (both all-opaque and mixed-alpha).
+            let rgba_opaque = make_test_bytes(w * 4u64, w * 23u64 + 11u64)
+            for p in 0..w {
+                rgba_opaque[p * 4u64 + 3u64] = 255u8
+            }
+            let got_op = rgba_to_gray(image.Image { w: w.to_u32(), h: 1u32, pixels: rgba_opaque.clone() })
+            let exp_op = rgba_to_gray_scalar(image.Image { w: w.to_u32(), h: 1u32, pixels: move rgba_opaque })
+            assert got_op.pixels == exp_op.pixels
+
+            let rgba_alpha = make_test_bytes(w * 4u64, w * 31u64 + 13u64)
+            let got_al = rgba_to_gray(image.Image { w: w.to_u32(), h: 1u32, pixels: rgba_alpha.clone() })
+            let exp_al = rgba_to_gray_scalar(image.Image { w: w.to_u32(), h: 1u32, pixels: move rgba_alpha })
+            assert got_al.pixels == exp_al.pixels
+
+            // RGB -> gray SIMD.
+            let rgb = make_test_bytes(w * 3u64, w * 43u64 + 19u64)
+            let rgb_img = RgbImage.from_raw(w.to_u32(), 1u32, rgb.clone())?
+            let got_rgb = rgb_img.to_gray()
+            for x in 0..w {
+                assert got_rgb.pixels[x] == rgb_to_luma(rgb[x * 3u64], rgb[x * 3u64 + 1u64], rgb[x * 3u64 + 2u64])
+            }
+        }
+    }
+
+    // Tiled SIMD rotated_orth & rotated_180 & invert_in_place across awkward dimensions.
+    let dims: [(u32, u32); 8] = [
+        (1, 1), (7, 9), (8, 8), (9, 17), (31, 33), (32, 32), (33, 65), (67, 41),
+    ]
+    for dim in dims {
+        let (dw, dh) = dim
+        let pixels = make_test_bytes(dw.to_u64() * dh.to_u64(), dw.to_u64() * 131u64 + dh.to_u64())
+        let img = GrayImage.from_raw(dw, dh, move pixels)?
+        for q in 0u32..4u32 {
+            let got = img.rotated_orth(q)
+            let exp = rotate_orth_scalar(img, q)
+            assert got.width == exp.width
+            assert got.height == exp.height
+            assert got.pixels == exp.pixels
+        }
+        let inv = img.inverted()
+        for idx in 0..img.pixels.len() {
+            assert inv.pixels[idx] == 255u8 - img.pixels[idx]
+        }
+    }
+}
+
+// --------------------- Full PNG fast-path vs reference oracle tests ---------------------
+
+test "direct PNG fast path matches reference across all 5 filters, bit depths 1/2/4/8, and edge widths" {
+    let widths: [u32; 9] = [1, 2, 7, 8, 16, 31, 32, 33, 65]
+    let heights: [u32; 3] = [1, 9, 18]
+    let empty: [u8] = []
+
+    // Color type 0 (Grayscale), bit depth 8: every single filter + mixed + multi-IDAT.
+    for w in widths {
+        for h in heights {
+            let raw = make_test_bytes(w.to_u64() * h.to_u64(), w.to_u64() * 101u64 + h.to_u64())
+            for f in 0u8..5u8 {
+                let png = build_synthetic_png(w, h, 8u8, 0u8, 0u8, empty, empty, raw.view_of(), w.to_u64(), [f], 0u64)
+                assert_fast_png_matches_reference(png.view_of())?
+            }
+            let mixed: [u8; 6] = [1, 2, 4, 0, 3, 4]
+            let png_multi = build_synthetic_png(w, h, 8u8, 0u8, 0u8, empty, empty, raw.view_of(), w.to_u64(), mixed, 17u64)
+            assert_fast_png_matches_reference(png_multi.view_of())?
+        }
+    }
+
+    // Color type 0 (Grayscale), bit depths 1, 2, 4.
+    let sub_depths: [u8; 3] = [1, 2, 4]
+    for depth in sub_depths {
+        for w in widths {
+            let h: u32 = 11
+            let row_bytes = (w.to_u64() * depth.to_u64() + 7u64) / 8u64
+            let raw = make_test_bytes(row_bytes * h.to_u64(), w.to_u64() * 37u64 + depth.to_u64())
+            let fs: [u8; 5] = [0, 1, 2, 3, 4]
+            let png = build_synthetic_png(w, h, depth, 0u8, 0u8, empty, empty, raw.view_of(), row_bytes, fs, 23u64)
+            assert_fast_png_matches_reference(png.view_of())?
+        }
+    }
+}
+
+test "direct PNG fast path matches reference for RGB8 and Indexed palettes (1/2/4/8-bit)" {
+    let widths: [u32; 7] = [1, 2, 7, 16, 31, 33, 65]
+    let empty: [u8] = []
+
+    // Color type 2 (RGB8) across all 5 filters + runs of 8 Average/Paeth.
+    for w in widths {
+        let h: u32 = 10
+        let row_bytes = w.to_u64() * 3u64
+        let raw = make_test_bytes(row_bytes * h.to_u64(), w.to_u64() * 59u64 + 13u64)
+        for f in 0u8..5u8 {
+            let png = build_synthetic_png(w, h, 8u8, 2u8, 0u8, empty, empty, raw.view_of(), row_bytes, [f], 0u64)
+            assert_fast_png_matches_reference(png.view_of())?
+        }
+    }
+
+    // Color type 3 (Indexed/Palette) with 2, 4, 16, and 200 (< 256!) RGB palette entries.
+    let pal2: [u8; 6] = [10, 20, 30, 220, 240, 250]
+    let pal4: [u8; 12] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 200, 200, 200]
+    let pal16: Vec<u8> = make_test_bytes(48u64, 777u64)
+    let pal200: Vec<u8> = make_test_bytes(600u64, 888u64)
+    let fs: [u8; 5] = [0, 1, 2, 3, 4]
+
+    for w in widths {
+        let h: u32 = 10
+        // 1-bit indexed (2 entries).
+        let rb1 = (w.to_u64() + 7u64) / 8u64
+        let raw1 = make_test_bytes(rb1 * h.to_u64(), w.to_u64() + 1u64)
+        let png1 = build_synthetic_png(w, h, 1u8, 3u8, 0u8, pal2, empty, raw1.view_of(), rb1, fs, 0u64)
+        assert_fast_png_matches_reference(png1.view_of())?
+
+        // 2-bit indexed (4 entries).
+        let rb2 = (w.to_u64() * 2u64 + 7u64) / 8u64
+        let raw2 = make_test_bytes(rb2 * h.to_u64(), w.to_u64() + 2u64)
+        let png2 = build_synthetic_png(w, h, 2u8, 3u8, 0u8, pal4, empty, raw2.view_of(), rb2, fs, 0u64)
+        assert_fast_png_matches_reference(png2.view_of())?
+
+        // 4-bit indexed (16 entries).
+        let rb4 = (w.to_u64() * 4u64 + 7u64) / 8u64
+        let raw4 = make_test_bytes(rb4 * h.to_u64(), w.to_u64() + 4u64)
+        let png4 = build_synthetic_png(w, h, 4u8, 3u8, 0u8, pal16.view_of(), empty, raw4.view_of(), rb4, fs, 0u64)
+        assert_fast_png_matches_reference(png4.view_of())?
+
+        // 8-bit indexed (200 entries, exercising SIMD `< 200` range check).
+        let rb8 = w.to_u64()
+        let raw8 = make_test_bytes(rb8 * h.to_u64(), w.to_u64() + 8u64)
+        for p in mut raw8 {
+            p = (p.to_u64() % 200u64).to_u8()
+        }
+        let png8 = build_synthetic_png(w, h, 8u8, 3u8, 0u8, pal200.view_of(), empty, raw8.view_of(), rb8, fs, 31u64)
+        assert_fast_png_matches_reference(png8.view_of())?
+    }
+}
+
+test "unhandled PNG variants fall back seamlessly to image.decode" {
+    let empty: [u8] = []
+    let raw = make_test_bytes(16u64 * 8u64, 42u64)
+
+    // Grayscale with tRNS chunk must fall back and composite transparent pixels over white.
+    let trns_gray: [u8; 2] = [0u8, 255u8]
+    let png_trns = build_synthetic_png(16u32, 8u32, 8u8, 0u8, 0u8, empty, trns_gray, raw.view_of(), 16u64, [0u8], 0u64)
+    let out_trns = try_decode_png_gray(png_trns.view_of())?
+    assert out_trns is .Fallback
+    let dec_trns = GrayImage.decode(png_trns.view_of())?
+    let ref_trns = rgba_to_gray_scalar(decode_rgba_via_image(png_trns.view_of())?)
+    assert dec_trns.pixels == ref_trns.pixels
+
+    // Indexed with tRNS chunk must fall back.
+    let pal: [u8; 6] = [0, 0, 0, 100, 150, 200]
+    let trns_pal: [u8; 2] = [128u8, 255u8]
+    let raw_idx = Vec.filled(16u64 * 8u64, 0u8)
+    let png_idx_trns = build_synthetic_png(16u32, 8u32, 8u8, 3u8, 0u8, pal, trns_pal, raw_idx.view_of(), 16u64, [0u8], 0u64)
+    assert try_decode_png_gray(png_idx_trns.view_of())? is .Fallback
+    let dec_idx = GrayImage.decode(png_idx_trns.view_of())?
+    let ref_idx = rgba_to_gray_scalar(decode_rgba_via_image(png_idx_trns.view_of())?)
+    assert dec_idx.pixels == ref_idx.pixels
+
+    // Color type 6 (RGBA) falls back cleanly and composites alpha over white.
+    let rgba_raw = make_test_bytes(8u64 * 8u64 * 4u64, 99u64)
+    let png_rgba = build_synthetic_png(8u32, 8u32, 8u8, 6u8, 0u8, empty, empty, rgba_raw.view_of(), 32u64, [0u8], 0u64)
+    assert try_decode_png_gray(png_rgba.view_of())? is .Fallback
+    let dec_rgba = GrayImage.decode(png_rgba.view_of())?
+    let ref_rgba = rgba_to_gray_scalar(decode_rgba_via_image(png_rgba.view_of())?)
+    assert dec_rgba.pixels == ref_rgba.pixels
+
+    // Color type 4 (Gray+Alpha) falls back cleanly.
+    let ga_raw = make_test_bytes(8u64 * 8u64 * 2u64, 101u64)
+    let png_ga = build_synthetic_png(8u32, 8u32, 8u8, 4u8, 0u8, empty, empty, ga_raw.view_of(), 16u64, [0u8], 0u64)
+    assert try_decode_png_gray(png_ga.view_of())? is .Fallback
+    let dec_ga = GrayImage.decode(png_ga.view_of())?
+    let ref_ga = rgba_to_gray_scalar(decode_rgba_via_image(png_ga.view_of())?)
+    assert dec_ga.pixels == ref_ga.pixels
+
+    // 16-bit Grayscale falls back cleanly.
+    let g16_raw = make_test_bytes(8u64 * 4u64 * 2u64, 102u64)
+    let png_g16 = build_synthetic_png(8u32, 4u32, 16u8, 0u8, 0u8, empty, empty, g16_raw.view_of(), 16u64, [0u8], 0u64)
+    assert try_decode_png_gray(png_g16.view_of())? is .Fallback
+    let dec_g16 = GrayImage.decode(png_g16.view_of())?
+    let ref_g16 = rgba_to_gray_scalar(decode_rgba_via_image(png_g16.view_of())?)
+    assert dec_g16.pixels == ref_g16.pixels
+
+    // GrayImage.encode_png round-trips pixel-identically.
+    let img_src = GrayImage.from_raw(8u32, 8u32, make_test_bytes(64u64, 99u64))?
+    let enc_png = img_src.encode_png()?
+    let dec_enc = GrayImage.decode(enc_png.view_of())?
+    assert dec_enc.pixels == img_src.pixels
+}
+
+test "corrupt, truncated, and oversized PNGs fail with typed errors and never trap" {
+    let empty: [u8] = []
+    let raw = make_test_bytes(16u64 * 8u64, 123u64)
+    let valid = build_synthetic_png(16u32, 8u32, 8u8, 0u8, 0u8, empty, empty, raw.view_of(), 16u64, [4u8], 0u64)
+
+    // Every prefix truncation of a valid PNG must fail cleanly.
+    for cut in 8u64..valid.len() {
+        let res = try GrayImage.decode(valid.view_of()[0..cut])
+        assert res is .Err(.DecodeFailed)
+    }
+
+    // Trailing byte after IEND must fail.
+    let with_trailer = valid.clone()
+    with_trailer.push(0u8)
+    assert (try GrayImage.decode(with_trailer.view_of())) is .Err(.DecodeFailed)
+
+    // Corrupt IHDR CRC.
+    let bad_ihdr_crc = valid.clone()
+    bad_ihdr_crc[30] ^= 0xFFu8
+    assert (try GrayImage.decode(bad_ihdr_crc.view_of())) is .Err(.DecodeFailed)
+
+    // Corrupt IDAT CRC (12-byte IEND + 24-byte tEXt sit after IDAT).
+    let bad_idat_crc = valid.clone()
+    let idat_crc_pos = valid.len() - 12u64 - 24u64 - 2u64
+    bad_idat_crc[idat_crc_pos] ^= 0x01u8
+    assert (try GrayImage.decode(bad_idat_crc.view_of())) is .Err(.DecodeFailed)
+
+    // Corrupt IEND CRC.
+    let bad_iend_crc = valid.clone()
+    bad_iend_crc[valid.len() - 1u64] ^= 0x01u8
+    assert (try GrayImage.decode(bad_iend_crc.view_of())) is .Err(.DecodeFailed)
+
+    // Oversized image exceeding DEFAULT_MAX_PIXELS (32,000,000) fails PixelLimitExceeded.
+    let big: Vec<u8> = []
+    big.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr_big: Vec<u8> = []
+    ihdr_big.push_u32_be(10_000u32)
+    ihdr_big.push_u32_be(4_000u32)
+    ihdr_big.push(8u8)
+    ihdr_big.push(0u8)
+    ihdr_big.push(0u8)
+    ihdr_big.push(0u8)
+    ihdr_big.push(0u8)
+    push_png_chunk(mut big, b"IHDR", ihdr_big.view_of())
+    push_png_chunk(mut big, b"IEND", empty)
+    let big_res = try GrayImage.decode(big.view_of())
+    assert big_res is .Err(.PixelLimitExceeded { width: 10_000u32, height: 4_000u32 })
+
+    // Out-of-range palette index (index 2 with 2-entry palette) must fail DecodeFailed.
+    let pal2: [u8; 6] = [0, 0, 0, 255, 255, 255]
+    let bad_idx_raw = Vec.filled(64u64, 0u8)
+    bad_idx_raw[40] = 2u8
+    let bad_pal_png = build_synthetic_png(64u32, 1u32, 8u8, 3u8, 0u8, pal2, empty, bad_idx_raw.view_of(), 64u64, [0u8], 0u64)
+    assert (try GrayImage.decode(bad_pal_png.view_of())) is .Err(.DecodeFailed)
+
+    // Invalid scanline filter byte (5) must fail DecodeFailed.
+    let bad_filter_stream: Vec<u8> = [5u8, 10, 20, 30, 40]
+    let bad_z = std.compress.deflate.deflate_zlib(bad_filter_stream.view_of())
+    let bad_f_png: Vec<u8> = []
+    bad_f_png.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr_f: Vec<u8> = []
+    ihdr_f.push_u32_be(4u32)
+    ihdr_f.push_u32_be(1u32)
+    ihdr_f.push(8u8)
+    ihdr_f.push(0u8)
+    ihdr_f.push(0u8)
+    ihdr_f.push(0u8)
+    ihdr_f.push(0u8)
+    push_png_chunk(mut bad_f_png, b"IHDR", ihdr_f.view_of())
+    push_png_chunk(mut bad_f_png, b"IDAT", bad_z.view_of())
+    push_png_chunk(mut bad_f_png, b"IEND", empty)
+    assert (try GrayImage.decode(bad_f_png.view_of())) is .Err(.DecodeFailed)
+
+    // Unknown critical chunk fails UnsupportedFormat.
+    let crit_png: Vec<u8> = []
+    crit_png.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    push_png_chunk(mut crit_png, b"IHDR", ihdr_f.view_of())
+    push_png_chunk(mut crit_png, b"XYZZ", empty)
+    push_png_chunk(mut crit_png, b"IEND", empty)
+    assert (try GrayImage.decode(crit_png.view_of())) is .Err(.UnsupportedFormat)
+}
+
+test "direct PNG fast path matches reference pixel-for-pixel on real corpus PNGs" {
+    provide { std.sys.Host } {
+        let base = "/home/zakaria/dev/personal/tesseract-blood/testdata"
+        let paths: [str; 6] = [
+            "$base/generated/lines/en_01_pangram.png",
+            "$base/generated/pages/page_en_single_col.png",
+            "$base/generated/pages/page_osd_en_0.png",
+            "$base/generated/pages/page_osd_en_90.png",
+            "$base/generated/pages/page_en_skewed.png",
+            "$base/generated/pages/scan_unlv_8071_093.png",
+        ]
+        let checked: u64 = 0
+        for p in paths {
+            if std.sys.Fs.exists(p)? {
+                let bytes = std.sys.Fs.read(p)?
+                assert_fast_png_matches_reference(bytes.view_of())?
+                checked += 1u64
+            }
+        }
+        // Also cross-check optimized TIFF decode against PNG twins when present.
+        let pairs: [(str, str); 3] = [
+            ("$base/downloads/raw/8071_093.3B.tif", "$base/generated/pages/scan_unlv_8071_093.png"),
+            ("$base/downloads/raw/phototest.tif", "$base/generated/pages/scan_phototest.png"),
+            ("$base/downloads/raw/eurotext.tif", "$base/generated/pages/scan_eurotext.png"),
+        ]
+        for pair in pairs {
+            let (tif_path, png_path) = pair
+            if std.sys.Fs.exists(tif_path)? && std.sys.Fs.exists(png_path)? {
+                let tif_img = GrayImage.decode(std.sys.Fs.read(tif_path)?)?
+                let png_img = GrayImage.decode(std.sys.Fs.read(png_path)?)?
+                assert tif_img.width == png_img.width
+                assert tif_img.height == png_img.height
+                assert tif_img.pixels == png_img.pixels
+            }
+        }
+        assert checked == 0u64 || checked == 6u64
+    }
+}
