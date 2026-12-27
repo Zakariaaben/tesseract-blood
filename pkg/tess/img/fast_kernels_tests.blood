@@ -1,0 +1,624 @@
+namespace tess.img
+
+/// Scalar single-table reference for `Histogram.add`.
+priv fn histogram_scalar(values: [u8], first: u64, step: u64) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled(256u64, 0u64)
+    let i = first
+    while i < values.len() {
+        let v = values[i].to_u64()
+        counts[v] = counts[v] + 1u64
+        i += step
+    }
+    counts
+}
+
+/// Scalar per-pixel reference for `alignment_score_with_scratch`.
+priv fn alignment_score_scalar(bin: BinaryImage, angle_deg: f32) -> f32 {
+    let height = bin.height.to_u64()
+    let skip = std.num.min(height / 10u64, (0.05f64 * bin.width.to_f64()).to_u64())
+    let margin = std.num.max(skip / 2u64, 1u64)
+    let end_y = std.num.max(height, 2u64 * margin) - margin
+    let counts: Vec<u64> = Vec.filled(height, 0u64)
+    for band in shear_bands(bin.width, 0, to_radians(angle_deg)) {
+        for y in 0..height {
+            let dst_y = y.to_i64() + band.shift.to_i64()
+            if dst_y < 0 || dst_y >= height.to_i64() {
+                continue
+            }
+            for x in band.start..band.start + band.len {
+                if bin.pixel(x.to_u32(), y.to_u32()) {
+                    let dy = dst_y.to_u64()
+                    counts[dy] = counts[dy] + 1u64
+                }
+            }
+        }
+    }
+    let score = 0.0f32
+    for y in margin..end_y {
+        let step = counts[y].to_f32() - counts[y - 1u64].to_f32()
+        score += step * step
+    }
+    score
+}
+
+/// Scalar `next_run` + full-run union-find reference for `conn_comp`.
+priv fn conn_comp_scalar(bin: BinaryImage, diagonal: bool) -> Vec<ConnComp> {
+    let slack: u64 = if diagonal { 1u64 } else { 0u64 }
+    let runs_y: Vec<u64> = []
+    let runs_start: Vec<u64> = []
+    let runs_end: Vec<u64> = []
+    let parent: Vec<u64> = []
+    let wpl = bin.wpl.to_u64()
+    let width = bin.width.to_u64()
+    let above: u64 = 0
+    for y in 0..bin.height.to_u64() {
+        let row_first = runs_y.len()
+        let from: u64 = 0
+        while next_run(bin.words, y * wpl, width, from) is .Some(run) {
+            let idx = runs_y.len()
+            runs_y.push(y)
+            runs_start.push(run.start)
+            runs_end.push(run.end)
+            parent.push(idx)
+            while above < row_first && runs_end[above] + slack <= run.start {
+                above += 1u64
+            }
+            let other = above
+            while other < row_first && runs_start[other] < run.end + slack {
+                let ra = scalar_find(mut parent, other)
+                let rb = scalar_find(mut parent, idx)
+                if ra < rb {
+                    parent[rb] = ra
+                } else {
+                    parent[ra] = rb
+                }
+                other += 1u64
+            }
+            if other > above + 1u64 {
+                above = other - 1u64
+            }
+            from = run.end
+        }
+        above = row_first
+    }
+    let comp_of: Vec<u64> = []
+    let areas: Vec<Area> = []
+    let counts: Vec<u64> = []
+    for i in 0..runs_y.len() {
+        let root = scalar_find(mut parent, i)
+        if root == i {
+            let id = areas.len()
+            comp_of.push(id)
+            areas.push(Area {
+                x0: runs_start[i],
+                y0: runs_y[i],
+                x1: runs_end[i],
+                y1: runs_y[i] + 1u64,
+            })
+            counts.push(runs_end[i] - runs_start[i])
+        } else {
+            let id = comp_of[root]
+            comp_of.push(id)
+            areas[id].x0 = std.num.min(areas[id].x0, runs_start[i])
+            areas[id].x1 = std.num.max(areas[id].x1, runs_end[i])
+            areas[id].y1 = runs_y[i] + 1u64
+            counts[id] = counts[id] + runs_end[i] - runs_start[i]
+        }
+    }
+    let out: Vec<ConnComp> = []
+    for i in 0..areas.len() {
+        let a = areas[i]
+        out.push(ConnComp {
+            box: Rect {
+                x: a.x0.to_i32(),
+                y: a.y0.to_i32(),
+                width: (a.x1 - a.x0).to_i32(),
+                height: (a.y1 - a.y0).to_i32(),
+            },
+            area: counts[i],
+        })
+    }
+    out
+}
+
+priv fn scalar_find(mut parent: Vec<u64>, index: u64) -> u64 {
+    let i = index
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+/// Scalar per-pixel reference for brick dilation (`dilate = true`) and erosion (`dilate = false`).
+priv fn morph_scalar_reference(bin: BinaryImage, hsize: u32, vsize: u32, dilate: bool) -> BinaryImage {
+    let out = blank_binary(bin.width, bin.height)
+    let x_before = if dilate { (hsize - 1) / 2 } else { hsize / 2 }
+    let x_after = if dilate { hsize / 2 } else { (hsize - 1) / 2 }
+    let y_before = if dilate { (vsize - 1) / 2 } else { vsize / 2 }
+    let y_after = if dilate { vsize / 2 } else { (vsize - 1) / 2 }
+    for y in 0..bin.height.to_i64() {
+        for x in 0..bin.width.to_i64() {
+            let hit = !dilate
+            for dy in -y_before.to_i64()..y_after.to_i64() + 1 {
+                for dx in -x_before.to_i64()..x_after.to_i64() + 1 {
+                    let on = ink_at(bin, x + dx, y + dy)
+                    if dilate && on {
+                        hit = true
+                    } else if !dilate && !on {
+                        hit = false
+                    }
+                }
+            }
+            if hit {
+                out.set_pixel(x.to_u32(), y.to_u32(), true)
+            }
+        }
+    }
+    out
+}
+
+/// Scalar fixed-point per-pixel reference for `seedfill_binary`.
+/// Matches Leptonica's word-wide overlap (`min(seed.wpl, mask.wpl)` words): within the overlapping
+/// words, pixels past `mask.width` see mask background (0); words past `mask.wpl` are kept as is.
+priv fn seedfill_scalar_reference(seed: BinaryImage, mask: BinaryImage, diagonal: bool) -> BinaryImage {
+    let out = seed.clone()
+    let rows = std.num.min(seed.height, mask.height)
+    let cols = std.num.min(seed.width, std.num.min(seed.wpl, mask.wpl) * 32u32)
+    for y in 0..rows {
+        for x in 0..cols {
+            if !ink_at(mask, x.to_i64(), y.to_i64()) {
+                out.set_pixel(x, y, false)
+            }
+        }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for y in 0..rows {
+            for x in 0..cols {
+                if out.pixel(x, y) || !ink_at(mask, x.to_i64(), y.to_i64()) {
+                    continue
+                }
+                let xi = x.to_i64()
+                let yi = y.to_i64()
+                let touch = (xi > 0 && out.pixel(x - 1, y))
+                    || (x + 1 < cols && out.pixel(x + 1, y))
+                    || (yi > 0 && out.pixel(x, y - 1))
+                    || (y + 1 < rows && out.pixel(x, y + 1))
+                    || (diagonal && (
+                        (xi > 0 && yi > 0 && out.pixel(x - 1, y - 1))
+                        || (x + 1 < cols && yi > 0 && out.pixel(x + 1, y - 1))
+                        || (xi > 0 && y + 1 < rows && out.pixel(x - 1, y + 1))
+                        || (x + 1 < cols && y + 1 < rows && out.pixel(x + 1, y + 1))
+                    ))
+                if touch {
+                    out.set_pixel(x, y, true)
+                    grew = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic pseudo-random helper local to this test file.
+@overflow(wrap)
+priv fn fast_rand_below(mut state: u32, limit: u32) -> u32 {
+    state = state * 1664525u32 + 1013904223u32
+    (state >> 16u32) % limit
+}
+
+/// Deterministic pseudo-random grayscale image.
+priv fn noisy_gray(width: u32, height: u32, seed: u32) -> GrayImage {
+    let state = seed
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64())
+    for _ in 0..width.to_u64() * height.to_u64() {
+        pixels.push(fast_rand_below(mut state, 256u32).to_u8())
+    }
+    GrayImage { width, height, pixels: move pixels }
+}
+
+/// Grayscale image that mixes bilevel (0/255) blocks and anti-aliased gray patches.
+priv fn mixed_bilevel_gray(len: u64, seed: u32) -> Vec<u8> {
+    let state = seed
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let block = (i / 32u64) % 5u64
+        let v: u8 = if block == 0u64 {
+            255u8
+        } else if block == 1u64 {
+            if fast_rand_below(mut state, 8u32) == 0u32 { 0u8 } else { 255u8 }
+        } else if block == 2u64 {
+            fast_rand_below(mut state, 256u32).to_u8()
+        } else if block == 3u64 {
+            0u8
+        } else {
+            if i % 32u64 == 19u64 { 128u8 } else { 255u8 }
+        }
+        out.push(v)
+    }
+    out
+}
+
+test "fast Histogram and Otsu match scalar reference" {
+    let lengths: [u64; 14] = [0, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 127, 128, 325]
+    let tables: Vec<u32> = Vec.filled(8u64 * HIST_STRIDE, 0u32)
+    let counts: Vec<u64> = Vec.filled(256u64, 0u64)
+    for len in lengths {
+        // Uniform 0, uniform 255, uniform 127, mixed bilevel + gray, full random noise.
+        let patterns: Vec<Vec<u8>> = [
+            Vec.filled(len, 0u8),
+            Vec.filled(len, 255u8),
+            Vec.filled(len, 127u8),
+            mixed_bilevel_gray(len, 100u32 + len.to_u32()),
+            noisy_gray(std.num.max(len.to_u32(), 1u32), 1u32, 900u32 + len.to_u32()).pixels.view_of()[0..len].to_vec(),
+        ]
+        for p in patterns {
+            std.slice.fill(mut tables.view_of_mut(), 0u32)
+            std.slice.fill(mut counts.view_of_mut(), 0u64)
+            hist_add_contiguous_u32(mut tables.view_of_mut(), p.view_of())
+            hist_fold_u32(mut counts.view_of_mut(), tables.view_of())
+            assert counts == histogram_scalar(p.view_of(), 0u64, 1u64)
+
+            // Strided RGB channels and step=5.
+            for first in 0..3u64 {
+                std.slice.fill(mut tables.view_of_mut(), 0u32)
+                std.slice.fill(mut counts.view_of_mut(), 0u64)
+                let _ = hist_add_strided_u32(mut tables.view_of_mut(), p.view_of(), first, p.len(), 3u64)
+                hist_fold_u32(mut counts.view_of_mut(), tables.view_of())
+                assert counts == histogram_scalar(p.view_of(), first, 3u64)
+            }
+            std.slice.fill(mut tables.view_of_mut(), 0u32)
+            std.slice.fill(mut counts.view_of_mut(), 0u64)
+            let _ = hist_add_strided_u32(mut tables.view_of_mut(), p.view_of(), 1u64, p.len(), 5u64)
+            hist_fold_u32(mut counts.view_of_mut(), tables.view_of())
+            assert counts == histogram_scalar(p.view_of(), 1u64, 5u64)
+        }
+    }
+
+    // Multiple contiguous adds accumulated before folding.
+    std.slice.fill(mut tables.view_of_mut(), 0u32)
+    std.slice.fill(mut counts.view_of_mut(), 0u64)
+    let a = mixed_bilevel_gray(193u64, 42u32)
+    let b = mixed_bilevel_gray(77u64, 99u32)
+    hist_add_contiguous_u32(mut tables.view_of_mut(), a.view_of())
+    hist_add_contiguous_u32(mut tables.view_of_mut(), b.view_of())
+    hist_fold_u32(mut counts.view_of_mut(), tables.view_of())
+    let want_a = histogram_scalar(a.view_of(), 0u64, 1u64)
+    let want_b = histogram_scalar(b.view_of(), 0u64, 1u64)
+    for v in 0..256u64 {
+        assert counts[v] == want_a[v] + want_b[v]
+    }
+
+    // Exercise Histogram.reset reuse across multiple tiles in binarize_otsu_tiled vs scalar per-tile histogram.
+    let tiled_img = noisy_gray(96u32, 64u32, 777u32)
+    let tiled_bin = binarize_otsu_tiled(tiled_img, 32u32, 32u32, 0u32, 0u32, 0.1f32)?
+    let want_tiled = blank_binary(96u32, 64u32)
+    for ty in 0..2u32 {
+        for tx in 0..3u32 {
+            let tile_pixels: Vec<u8> = []
+            for y in ty * 32u32..(ty + 1u32) * 32u32 {
+                for x in tx * 32u32..(tx + 1u32) * 32u32 {
+                    tile_pixels.push(tiled_img.pixel(x, y))
+                }
+            }
+            let limit = split_histogram(histogram_scalar(tile_pixels.view_of(), 0u64, 1u64), 0.1f32)
+            for y in ty * 32u32..(ty + 1u32) * 32u32 {
+                for x in tx * 32u32..(tx + 1u32) * 32u32 {
+                    if tiled_img.pixel(x, y) < limit {
+                        want_tiled.set_pixel(x, y, true)
+                    }
+                }
+            }
+        }
+    }
+    assert_same("binarize_otsu_tiled reuse", tiled_bin, want_tiled)
+
+    // Dark-on-light, light-on-dark, and uniform images through binarize_otsu.
+    let dark_on_light = GrayImage.filled(65u32, 17u32, 240u8)?
+    for y in 4..10u32 {
+        for x in 10..30u32 {
+            dark_on_light.set_pixel(x, y, 20u8)
+        }
+    }
+    let split_dark = otsu_threshold(dark_on_light)
+    assert split_dark.ink == .Dark
+    assert_same(
+        "binarize_otsu dark",
+        binarize_otsu(dark_on_light),
+        binary_below(dark_on_light, (split_dark.threshold + 1).to_u32()),
+    )
+
+    let light_on_dark = GrayImage.filled(65u32, 17u32, 15u8)?
+    for y in 4..10u32 {
+        for x in 10..30u32 {
+            light_on_dark.set_pixel(x, y, 235u8)
+        }
+    }
+    let split_light = otsu_threshold(light_on_dark)
+    assert split_light.ink == .Light
+    assert_same(
+        "binarize_otsu light",
+        binarize_otsu(light_on_dark),
+        binary_below(light_on_dark, (split_light.threshold + 1).to_u32()).invert(),
+    )
+
+    let flat = GrayImage.filled(33u32, 9u32, 180u8)?
+    assert binarize_otsu(flat).is_zero()
+}
+
+test "fast rotate_gray and find_skew match scalar references" {
+    // Exhaustive corner check for SIMD blend_16_store vs scalar formula.
+    let pack_idx = std.simd.u8x32.from_array([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+    ])
+    let vals: [u8; 6] = [0u8, 1u8, 127u8, 128u8, 254u8, 255u8]
+    let out16: [u8; 16] = [0u8; 16]
+    let fx_arr0 = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let fx_arr1 = std.simd.i32x8.from_array([8, 9, 10, 11, 12, 13, 14, 15])
+    for fy in 0..16i32 {
+        let vy = std.simd.i32x8.splat(fy)
+        for u0v in vals {
+            for u1v in vals {
+                for l0v in vals {
+                    for l1v in vals {
+                        blend_16_store(
+                            std.simd.u8x16.splat(u0v),
+                            std.simd.u8x16.splat(u1v),
+                            std.simd.u8x16.splat(l0v),
+                            std.simd.u8x16.splat(l1v),
+                            fx_arr0,
+                            fx_arr1,
+                            vy,
+                            vy,
+                            pack_idx,
+                            mut out16,
+                            0u64,
+                        )
+                        for fx in 0..16u32 {
+                            let top = (16u32 - fx) * u0v.to_u32() + fx * u1v.to_u32()
+                            let bot = (16u32 - fx) * l0v.to_u32() + fx * l1v.to_u32()
+                            let expected = (((16u32 - fy.to_u32()) * top + fy.to_u32() * bot + 128u32) / 256u32).to_u8()
+                            assert out16[fx.to_u64()] == expected
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Compare rotate_gray_fast against scalar rotate_gray_by_pixel across angles, sizes, and content.
+    let angles: [f32; 10] = [-135.0f32, -90.0f32, -30.5f32, -3.03f32, -0.5f32, 0.5f32, 3.03f32, 3.5f32, 30.5f32, 90.0f32]
+    let sizes: [(u32, u32); 7] = [
+        (1u32, 1u32),
+        (2u32, 2u32),
+        (17u32, 19u32),
+        (63u32, 21u32),
+        (65u32, 65u32),
+        (131u32, 71u32),
+        (197u32, 83u32),
+    ]
+    for size in sizes {
+        let img = noisy_gray(size.0, size.1, 700u32 + size.0 * 3u32 + size.1)
+        for angle_deg in angles {
+            let rad = to_radians(angle_deg)
+            let got = rotate_gray(img, angle_deg, 255u8)
+            let want = rotate_gray_by_pixel(img, rad, 255u8)
+            assert got.pixels == want.pixels
+        }
+    }
+
+    // Uniform white page with isolated dark specks on tile boundaries (stresses is_patch_65_uniform).
+    let sparse = GrayImage.filled(195u32, 95u32, 255u8)?
+    sparse.set_pixel(64u32, 20u32, 0u8)
+    sparse.set_pixel(65u32, 21u32, 12u8)
+    sparse.set_pixel(129u32, 47u32, 33u8)
+    sparse.set_pixel(0u32, 0u32, 0u8)
+    sparse.set_pixel(194u32, 94u32, 0u8)
+    for angle_deg in [-3.03f32, -0.5f32, 0.5f32, 3.03f32] {
+        let got = rotate_gray(sparse, angle_deg, 128u8)
+        let want = rotate_gray_by_pixel(sparse, to_radians(angle_deg), 128u8)
+        assert got.pixels == want.pixels
+    }
+
+    // Verify alignment_score_with_scratch matches scalar bit-for-bit across margins and angles.
+    let skew_imgs: Vec<BinaryImage> = [
+        skewed_page(180u32, 120u32, -3.0),
+        speckled(97u32, 67u32, 20u32, 314u32),
+        blank_binary(40u32, 30u32),
+    ]
+    // Add a page with blank left/right/top/bottom margins.
+    let margined = blank_binary(160u32, 100u32)
+    let inner = skewed_page(80u32, 50u32, 2.5)
+    margined.rasterop(40, 25, 80, 50, .Src, inner, 0, 0)
+    skew_imgs.push(move margined)
+
+    let bands: Vec<ShearBand> = []
+    for img in skew_imgs {
+        let cols = word_columns_from(img)
+        let scratch_i16: Vec<i16> = Vec.filled(img.height.to_u64(), 0i16)
+        let scratch_u32: Vec<u32> = []
+        for angle_deg in [-7.0f32, -3.03f32, -0.5f32, 0.0f32, 0.5f32, 3.03f32, 7.0f32] {
+            let got = alignment_score_with_scratch(cols, angle_deg, mut bands, mut scratch_i16, mut scratch_u32)
+            let want = alignment_score_scalar(img, angle_deg)
+            assert got.to_bits() == want.to_bits()
+        }
+    }
+
+    // Verify add_popcounts_i16 wrapping past 32767 decodes identically via to_u16().
+    let acc: Vec<i16> = Vec.filled(45u64, 32760i16)
+    let pops: Vec<u8> = [((i * 7 + 5) % 33).to_u8() for i in 0..45u64]
+    add_popcounts_i16(mut acc.view_of_mut(), pops.view_of())
+    for i in 0..45u64 {
+        assert acc[i].to_u16() == (32760u32 + pops[i].to_u32()).to_u16()
+    }
+}
+
+test "fast conn_comp kernels match scalar reference" {
+    let cases: Vec<BinaryImage> = [
+        blank_binary(1u32, 1u32),
+        blank_binary(300u32, 17u32),
+        BinaryImage.filled(1u32, 1u32, true)?,
+        BinaryImage.filled(33u32, 5u32, true)?,
+        BinaryImage.filled(260u32, 4u32, true)?,
+        speckled(31u32, 23u32, 35u32, 11u32),
+        speckled(32u32, 24u32, 50u32, 22u32),
+        speckled(65u32, 29u32, 25u32, 33u32),
+        speckled(257u32, 31u32, 12u32, 44u32),
+        speckled(300u32, 35u32, 45u32, 55u32),
+    ]
+    // Multi-word runs and late U-merges spanning across SIMD 8-word (256px) boundaries.
+    let late = blank_binary(300u32, 12u32)
+    late.fill_in_rect(Rect { x: 2, y: 1, width: 100, height: 2 })
+    late.fill_in_rect(Rect { x: 200, y: 0, width: 95, height: 2 })
+    late.fill_in_rect(Rect { x: 90, y: 2, width: 120, height: 2 })
+    late.fill_in_rect(Rect { x: 10, y: 5, width: 280, height: 1 })
+    late.set_pixel(10u32, 4u32, true)
+    late.set_pixel(289u32, 4u32, true)
+    late.set_pixel(299u32, 11u32, true)
+    cases.push(move late)
+
+    for bin in cases {
+        for conn in [4u8, 8u8] {
+            let want = conn_comp_scalar(bin, conn == 8u8)
+            let got = conn_comp(bin, conn)
+            assert got == want
+            assert count_conn_comp(bin, conn) == want.len()
+
+            let masked = conn_comp_with_masks(bin, conn)
+            assert masked.len() == want.len()
+            let rebuilt = blank_binary(bin.width, bin.height)
+            for i in 0..masked.len() {
+                assert masked[i].0 == want[i].box
+                assert masked[i].1.count_pixels() == want[i].area
+                rebuilt.rasterop(
+                    masked[i].0.x,
+                    masked[i].0.y,
+                    masked[i].0.width,
+                    masked[i].0.height,
+                    .DstOrSrc,
+                    masked[i].1,
+                    0,
+                    0,
+                )
+            }
+            assert_same("conn_comp_with_masks rebuild", rebuilt, bin)
+        }
+    }
+}
+
+test "fast morphology and seedfill kernels match scalar references" {
+    // Verify words_all_zero across SIMD 8-word boundaries and tails.
+    for len in 0..20u64 {
+        let zeros: Vec<u32> = Vec.filled(len, 0u32)
+        assert words_all_zero(zeros.view_of())
+        for pos in 0..len {
+            zeros[pos] = 1u32 << (pos % 32u64).to_u32()
+            assert !words_all_zero(zeros.view_of())
+            zeros[pos] = 0u32
+        }
+    }
+
+    // Verify dilate_brick, erode_brick, open_brick, close_safe_brick against scalar per-pixel reference.
+    let morph_cases: Vec<BinaryImage> = [
+        speckled(37u32, 23u32, 28u32, 501u32),
+        speckled(73u32, 19u32, 65u32, 502u32),
+        blank_binary(65u32, 15u32),
+    ]
+    for bin in morph_cases {
+        for size in [(1u32, 4u32), (4u32, 1u32), (4u32, 4u32), (5u32, 3u32), (3u32, 5u32)] {
+            assert_same(
+                "dilate",
+                dilate_brick(bin, size.0, size.1),
+                morph_scalar_reference(bin, size.0, size.1, true),
+            )
+            assert_same(
+                "erode",
+                erode_brick(bin, size.0, size.1),
+                morph_scalar_reference(bin, size.0, size.1, false),
+            )
+        }
+    }
+
+    // Verify word-aligned and unaligned copy_area via clipped().
+    let src = speckled(130u32, 45u32, 40u32, 601u32)
+    for rect in [
+        Rect { x: 0, y: 0, width: 64, height: 20 },
+        Rect { x: 32, y: 5, width: 65, height: 30 },
+        Rect { x: 64, y: 10, width: 31, height: 17 },
+        Rect { x: 1, y: 3, width: 64, height: 19 },
+        Rect { x: 31, y: 7, width: 50, height: 21 },
+    ] {
+        let got = src.clipped(rect)?
+        let want = blank_binary(rect.width.to_u32(), rect.height.to_u32())
+        for y in 0..rect.height.to_u32() {
+            for x in 0..rect.width.to_u32() {
+                if src.pixel(rect.x.to_u32() + x, rect.y.to_u32() + y) {
+                    want.set_pixel(x, y, true)
+                }
+            }
+        }
+        assert_same("clipped copy_area", got, want)
+    }
+
+    // Verify seedfill_binary (4- and 8-connected) including empty seed, seed outside mask,
+    // mismatched seed/mask sizes, and sparse/dense mazes.
+    let mask = speckled(97u32, 41u32, 55u32, 701u32)
+    let seed = speckled(97u32, 41u32, 5u32, 702u32)
+    for conn in [4u8, 8u8] {
+        assert_same(
+            "seedfill random",
+            seedfill_binary(seed, mask, conn),
+            seedfill_scalar_reference(seed, mask, conn == 8u8),
+        )
+        assert_same(
+            "seedfill empty",
+            seedfill_binary(blank_binary(97u32, 41u32), mask, conn),
+            blank_binary(97u32, 41u32),
+        )
+    }
+    // Seed wider/taller than mask, and mask wider/taller than seed.
+    let big_seed = speckled(80u32, 30u32, 20u32, 703u32)
+    let small_mask = speckled(45u32, 18u32, 60u32, 704u32)
+    for conn in [4u8, 8u8] {
+        assert_same(
+            "seedfill oversized seed",
+            seedfill_binary(big_seed, small_mask, conn),
+            seedfill_scalar_reference(big_seed, small_mask, conn == 8u8),
+        )
+        assert_same(
+            "seedfill oversized mask",
+            seedfill_binary(small_mask, big_seed, conn),
+            seedfill_scalar_reference(small_mask, big_seed, conn == 8u8),
+        )
+    }
+    // Seed with a pixel outside mask inside overlap (must be cleared by mask).
+    let clear_seed = blank_binary(65u32, 20u32)
+    clear_seed.set_pixel(10u32, 5u32, true)
+    clear_seed.set_pixel(40u32, 12u32, true)
+    let clear_mask = blank_binary(65u32, 20u32)
+    clear_mask.fill_in_rect(Rect { x: 38, y: 10, width: 10, height: 5 })
+    for conn in [4u8, 8u8] {
+        assert_same(
+            "seedfill masked-out seed",
+            seedfill_binary(clear_seed, clear_mask, conn),
+            seedfill_scalar_reference(clear_seed, clear_mask, conn == 8u8),
+        )
+    }
+
+    // Verify gen_halftone_mask empty-seed short-circuit size rounding AND non-empty halftone block.
+    let sparse_page = blank_binary(123u32, 107u32)
+    sparse_page.fill_in_rect(Rect { x: 10, y: 10, width: 3, height: 3 })
+    let empty_ht = gen_halftone_mask(sparse_page)
+    assert empty_ht.width == 120u32 && empty_ht.height == 104u32 && empty_ht.is_zero()
+
+    let photo_page = blank_binary(131u32, 115u32)
+    photo_page.fill_in_rect(Rect { x: 20, y: 20, width: 44, height: 40 })
+    let photo_ht = gen_halftone_mask(photo_page)
+    let want_solid = halved(halved(photo_page, 4u32), 4u32)
+    let want_seed = expanded(open_brick(want_solid, 5u32, 5u32), 4u32)
+    let want_ht = seedfill_scalar_reference(want_seed, close_safe_brick(photo_page, 4u32, 4u32), false)
+    assert_same("gen_halftone_mask non-empty", photo_ht, want_ht)
+}

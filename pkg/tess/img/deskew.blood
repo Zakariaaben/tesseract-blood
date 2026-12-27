@@ -1,3 +1,8 @@
+// Kernel: rotate_gray uses O(log W) per-row bounds + 64-pixel uniform-patch bypass + split
+// zero-spill AVX2 coordinate evaluation and 16-pixel i16x16 bilinear blending; find_skew uses
+// strip-transposed WordColumns with per-column ink bounds and i16x16.widen_u8 SIMD popcount adds.
+// Reference: pkg/tess/img/deskew.blood#rotate_gray_by_pixel
+// Test: pkg/tess/img/fast_kernels_tests.blood#fast rotate_gray and find_skew match scalar references
 namespace tess.img
 
 /// Result of a skew search.
@@ -43,12 +48,25 @@ pub fn find_skew(bin: BinaryImage) -> SkewResult {
     }
     let quarter_columns = WordColumns.new(halved(half, 1))
     let half_columns = WordColumns.new(half)
+    let bands: Vec<ShearBand> = Vec.with_capacity(256u64)
+    let scratch_i16: Vec<i16> = Vec.filled(half.height.to_u64(), 0i16)
+    let scratch_u32: Vec<u32> = if half.width > 65535u32 {
+        Vec.filled(half.height.to_u64(), 0u32)
+    } else {
+        []
+    }
 
     let steps = (2.0f32 * SWEEP_RANGE_DEG / SWEEP_STEP_DEG).to_u32()
     let best_step: u32 = 0
     let best_score = -1.0f32
     for i in 0..steps + 1 {
-        let score = alignment_score(quarter_columns, i.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG)
+        let score = alignment_score_with_scratch(
+            quarter_columns,
+            i.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG,
+            mut bands,
+            mut scratch_i16,
+            mut scratch_u32,
+        )
         if score > best_score {
             best_score = score
             best_step = i
@@ -59,13 +77,19 @@ pub fn find_skew(bin: BinaryImage) -> SkewResult {
     }
 
     let center = best_step.to_f32() * SWEEP_STEP_DEG - SWEEP_RANGE_DEG
-    let peak = alignment_score(half_columns, center)
-    let worst = std.num.min(peak, alignment_score(half_columns, center - SWEEP_STEP_DEG))
-    worst = std.num.min(worst, alignment_score(half_columns, center + SWEEP_STEP_DEG))
+    let peak = alignment_score_with_scratch(half_columns, center, mut bands, mut scratch_i16, mut scratch_u32)
+    let worst = std.num.min(
+        peak,
+        alignment_score_with_scratch(half_columns, center - SWEEP_STEP_DEG, mut bands, mut scratch_i16, mut scratch_u32),
+    )
+    worst = std.num.min(
+        worst,
+        alignment_score_with_scratch(half_columns, center + SWEEP_STEP_DEG, mut bands, mut scratch_i16, mut scratch_u32),
+    )
     let step = 0.5f32 * SWEEP_STEP_DEG
     while step >= SEARCH_MIN_STEP_DEG {
-        let left = alignment_score(half_columns, center - step)
-        let right = alignment_score(half_columns, center + step)
+        let left = alignment_score_with_scratch(half_columns, center - step, mut bands, mut scratch_i16, mut scratch_u32)
+        let right = alignment_score_with_scratch(half_columns, center + step, mut bands, mut scratch_i16, mut scratch_u32)
         worst = std.num.min(worst, std.num.min(left, right))
         // Recenter on the best of the three angles; on a tie the leftmost wins.
         if left >= peak && left >= right {
@@ -101,25 +125,7 @@ pub fn rotate_gray(img: GrayImage, angle_deg: f32, fill: u8) -> GrayImage {
     if !has_small_positions(img.width, img.height) {
         return rotate_gray_by_pixel(img, angle, fill)
     }
-    let right = img.width.to_i32() - 1
-    let below = img.height.to_i32() - 1
-    // Source positions in sixteenths of a pixel.
-    let turn = Turn.new(img.width, img.height, angle, 16)
-    let pixels: Vec<u8> = Vec.with_capacity(img.pixels.len())
-    let line: Vec<u8> = Vec.filled(img.width.to_u64(), fill)
-    let corners = Corners.new(img.width)
-    for y in 0..img.height {
-        turn.aim(y)
-        // All four pixels that surround the position have to exist.
-        let inside = turn.inside { x, y => x >= 0 && y >= 0 && (x >> 4) < right && (y >> 4) < below }
-        std.slice.fill(mut line.view_of_mut(), fill)
-        let xs = turn.xs.view_of()[inside.start..inside.end]
-        let ys = turn.ys.view_of()[inside.start..inside.end]
-        corners.load(img, xs, ys)
-        corners.blend_into(mut line.slice_mut(inside.start, inside.end))
-        pixels.push_bytes(line)
-    }
-    GrayImage { width: img.width, height: img.height, pixels: move pixels }
+    rotate_gray_fast(img, angle, fill)
 }
 
 /// Rotates clockwise by `angle_deg` around the image center, keeping the size and bringing in
@@ -190,9 +196,18 @@ priv fn to_radians(degrees: f32) -> f32 {
 /// Leptonica's `pixVShear` and `pixHShear`. Shifts grow away from the pivot in proportion to
 /// `tan(angle)`.
 priv fn shear_bands(len: u32, pivot: u32, angle: f32) -> Vec<ShearBand> {
+    let bands: Vec<ShearBand> = []
+    fill_shear_bands(mut bands, len, pivot, angle)
+    bands
+}
+
+/// Appends the shear bands of `(len, pivot, angle)` into `bands` after clearing it.
+priv fn fill_shear_bands(mut bands: Vec<ShearBand>, len: u32, pivot: u32, angle: f32) {
+    bands.clear()
     let tangent = angle.to_f64().tan().to_f32()
     if tangent == 0.0f32 {
-        return [ShearBand { start: 0, len: len.to_u64(), shift: 0 }]
+        bands.push(ShearBand { start: 0, len: len.to_u64(), shift: 0 })
+        return
     }
     let end = len.to_i64()
     let origin = pivot.to_i64()
@@ -200,7 +215,6 @@ priv fn shear_bands(len: u32, pivot: u32, angle: f32) -> Vec<ShearBand> {
     // Pixels per unit of shift.
     let run = (1.0f64 / tangent.to_f64()).abs().to_f32().to_f64()
     let half = (run / 2.0).to_i64()
-    let bands: Vec<ShearBand> = []
     push_band(mut bands, origin - half, origin + half, end, 0)
     let at = origin + half
     let shift: i64 = 1
@@ -218,7 +232,6 @@ priv fn shear_bands(len: u32, pivot: u32, angle: f32) -> Vec<ShearBand> {
         at = next
         shift -= 1
     }
-    bands
 }
 
 /// Adds the part of `start..end` inside `0..len`, if any.
@@ -271,58 +284,231 @@ priv struct ColumnPiece {
     pub mask: u32
 }
 
-/// A binary image with each column of words stored in one piece.
+/// A binary image with each column of words stored contiguously, along with precomputed per-word
+/// popcounts (`0..=32`) and tight per-column ink row bounds `[y_first, y_last)` so
+/// `alignment_score_with_scratch` skips blank columns and top/bottom margins and accumulates full
+/// words via byte-widening SIMD adds without recomputing popcounts.
 priv struct WordColumns {
     pub width: u32
     pub height: u32
     pub words: Vec<u32>
+    pub popcounts: Vec<u8>
+    pub col_y_first: Vec<u64>
+    pub col_y_last: Vec<u64>
 }
 
 priv fn WordColumns.new(bin: BinaryImage) -> WordColumns {
     let wpl = bin.wpl.to_u64()
     let height = bin.height.to_u64()
-    let words: Vec<u32> = Vec.with_capacity(bin.words.len())
-    for i in 0..wpl {
-        for y in 0..height {
-            words.push(bin.words[y * wpl + i])
+    let total = wpl * height
+    let words: Vec<u32> = Vec.filled(total, 0u32)
+    let popcounts: Vec<u8> = Vec.zeroed_u8(total)
+    let col_y_first: Vec<u64> = Vec.filled(wpl, height)
+    let col_y_last: Vec<u64> = Vec.filled(wpl, 0u64)
+    let src = bin.words.view_of()
+    let dst_w = words.view_of_mut()
+    let dst_p = popcounts.view_of_mut()
+    let y_first = col_y_first.view_of_mut()
+    let y_last = col_y_last.view_of_mut()
+    for y in 0..height {
+        let row_off = y * wpl
+        let row = src[row_off..row_off + wpl]
+        for i in 0..wpl {
+            let w = row[i]
+            if w != 0u32 {
+                let at = i * height + y
+                dst_w[at] = w
+                dst_p[at] = w.popcount().to_u8()
+                if y < y_first[i] {
+                    y_first[i] = y
+                }
+                y_last[i] = y + 1u64
+            }
         }
     }
-    WordColumns { width: bin.width, height: bin.height, words: move words }
+    WordColumns {
+        width: bin.width,
+        height: bin.height,
+        words: move words,
+        popcounts: move popcounts,
+        col_y_first: move col_y_first,
+        col_y_last: move col_y_last,
+    }
+}
+
+/// Package-visible constructor for `WordColumns` (used by sibling unit tests).
+priv fn word_columns_from(bin: BinaryImage) -> WordColumns {
+    WordColumns.new(bin)
 }
 
 /// Scores how well text runs along rows once columns are sheared by `angle_deg` around the left
-/// edge (`pixVShearCorner`, then `pixFindDifferentialSquareSum`). Counts the sheared rows
-/// directly instead of building the sheared image.
-priv fn alignment_score(bin: WordColumns, angle_deg: f32) -> f32 {
+/// edge (`pixVShearCorner`, then `pixFindDifferentialSquareSum`). Reuses `bands`, `scratch_i16`,
+/// and `scratch_u32` across angle probes with zero heap allocations.
+priv fn alignment_score_with_scratch(
+    bin: WordColumns,
+    angle_deg: f32,
+    mut bands: Vec<ShearBand>,
+    mut scratch_i16: Vec<i16>,
+    mut scratch_u32: Vec<u32>,
+) -> f32 {
     let height = bin.height.to_u64()
-    let counts: Vec<u32> = Vec.filled(height, 0u32)
-    for band in shear_bands(bin.width, 0, to_radians(angle_deg)) {
-        // Source row `y` lands on row `y + shift`; rows pushed off either end are lost.
+    let skip = std.num.min(height / 10u64, (0.05f64 * bin.width.to_f64()).to_u64())
+    let margin = std.num.max(skip / 2u64, 1u64)
+    let end_y = std.num.max(height, 2u64 * margin) - margin
+    if margin >= end_y {
+        return 0.0f32
+    }
+    let need_lo = margin - 1u64
+    let need_hi = end_y
+    fill_shear_bands(mut bands, bin.width, 0, to_radians(angle_deg))
+    let pops_all = bin.popcounts.view_of()
+    let words_all = bin.words.view_of()
+    let y_first = bin.col_y_first.view_of()
+    let y_last = bin.col_y_last.view_of()
+    if bin.width <= 65535u32 {
+        std.slice.fill(mut scratch_i16.slice_mut(need_lo, need_hi), 0i16)
+        for bi in 0..bands.len() {
+            let band = bands[bi]
+            let up = std.num.min(std.num.max(-band.shift.to_i64(), 0).to_u64(), height)
+            let down = std.num.min(std.num.max(band.shift.to_i64(), 0).to_u64(), height)
+            if down + up >= height {
+                continue
+            }
+            let src_max = height - down
+            for i in band.start / 32u64..(band.start + band.len - 1u64) / 32u64 + 1u64 {
+                let col_y0 = y_first[i]
+                let col_y1 = y_last[i]
+                if col_y0 >= col_y1 {
+                    continue
+                }
+                let sy_lo = std.num.max(up, col_y0)
+                let sy_hi = std.num.min(src_max, col_y1)
+                if sy_lo >= sy_hi {
+                    continue
+                }
+                let dy_lo = (sy_lo - up) + down
+                let dy_hi = (sy_hi - up) + down
+                let dst_lo = std.num.max(dy_lo, need_lo)
+                let dst_hi = std.num.min(dy_hi, need_hi)
+                if dst_lo >= dst_hi {
+                    continue
+                }
+                let src_lo = (dst_lo - down) + up
+                let run_len = dst_hi - dst_lo
+                let mask = span_mask(i, band.start, band.start + band.len)
+                let col_base = i * height + src_lo
+                if mask == std.u32.MAX {
+                    add_popcounts_i16(
+                        mut scratch_i16.slice_mut(dst_lo, dst_hi),
+                        pops_all[col_base..col_base + run_len],
+                    )
+                } else {
+                    add_masked_i16(
+                        mut scratch_i16.slice_mut(dst_lo, dst_hi),
+                        words_all[col_base..col_base + run_len],
+                        mask,
+                    )
+                }
+            }
+        }
+        let counts = scratch_i16.view_of()
+        let score = 0.0f32
+        for y in margin..end_y {
+            let step = counts[y].to_u16().to_f32() - counts[y - 1u64].to_u16().to_f32()
+            score += step * step
+        }
+        return score
+    }
+    std.slice.fill(mut scratch_u32.slice_mut(need_lo, need_hi), 0u32)
+    for bi in 0..bands.len() {
+        let band = bands[bi]
         let up = std.num.min(std.num.max(-band.shift.to_i64(), 0).to_u64(), height)
         let down = std.num.min(std.num.max(band.shift.to_i64(), 0).to_u64(), height)
-        for i in band.start / 32..(band.start + band.len - 1) / 32 + 1 {
+        if down + up >= height {
+            continue
+        }
+        let src_max = height - down
+        for i in band.start / 32u64..(band.start + band.len - 1u64) / 32u64 + 1u64 {
+            let col_y0 = y_first[i]
+            let col_y1 = y_last[i]
+            if col_y0 >= col_y1 {
+                continue
+            }
+            let sy_lo = std.num.max(up, col_y0)
+            let sy_hi = std.num.min(src_max, col_y1)
+            if sy_lo >= sy_hi {
+                continue
+            }
+            let dy_lo = (sy_lo - up) + down
+            let dy_hi = (sy_hi - up) + down
+            let dst_lo = std.num.max(dy_lo, need_lo)
+            let dst_hi = std.num.min(dy_hi, need_hi)
+            if dst_lo >= dst_hi {
+                continue
+            }
+            let src_lo = (dst_lo - down) + up
+            let run_len = dst_hi - dst_lo
             let mask = span_mask(i, band.start, band.start + band.len)
-            let column = bin.words.view_of()[i * height..(i + 1) * height]
-            count_masked(mut counts.slice_mut(down, height - up), column[up..height - down], mask)
+            let col_base = i * height + src_lo
+            count_masked(
+                mut scratch_u32.slice_mut(dst_lo, dst_hi),
+                words_all[col_base..col_base + run_len],
+                mask,
+            )
         }
     }
-    // Skip rows at the top and bottom, where a mostly black page would add a false signal.
-    let skip = std.num.min(height / 10, (0.05f64 * bin.width.to_f64()).to_u64())
-    let margin = std.num.max(skip / 2, 1)
+    let counts = scratch_u32.view_of()
     let score = 0.0f32
-    for y in margin..std.num.max(height, 2 * margin) - margin {
-        let step = counts[y].to_f32() - counts[y - 1].to_f32()
+    for y in margin..end_y {
+        let step = counts[y].to_f32() - counts[y - 1u64].to_f32()
         score += step * step
     }
     score
 }
 
-/// Adds the number of set bits of each word under `mask`.
-priv fn count_masked(mut counts: [u32], words: [u32], mask: u32) {
-    let n = counts.len()
-    let row = words[0..n]
+/// Adds precomputed `u8` word popcounts into wrapping 16-bit `counts` 32 rows per iteration
+/// using `i16x16.widen_u8` + vector add (`0..=65535` exact mod 2^16).
+@overflow(wrap)
+priv fn add_popcounts_i16(mut counts: [i16], pops: [u8]) {
+    let n = std.num.min(counts.len(), pops.len())
+    let i: u64 = 0
+    while i + 32u64 <= n {
+        let p0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(pops, i))
+        let p1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(pops, i + 16u64))
+        let c0 = std.simd.i16x16.load_slice(counts, i)
+        let c1 = std.simd.i16x16.load_slice(counts, i + 16u64)
+        std.simd.i16x16.store_slice(c0 + p0, mut counts, i)
+        std.simd.i16x16.store_slice(c1 + p1, mut counts, i + 16u64)
+        i += 32u64
+    }
+    while i + 16u64 <= n {
+        let p = std.simd.i16x16.widen_u8(std.simd.u8x16.load(pops, i))
+        let c = std.simd.i16x16.load_slice(counts, i)
+        std.simd.i16x16.store_slice(c + p, mut counts, i)
+        i += 16u64
+    }
+    while i < n {
+        counts[i] = counts[i] + pops[i].to_i16()
+        i += 1u64
+    }
+}
+
+/// Adds the number of set bits of each word under `mask` into wrapping 16-bit `counts`.
+@overflow(wrap)
+priv fn add_masked_i16(mut counts: [i16], words: [u32], mask: u32) {
+    let n = std.num.min(counts.len(), words.len())
+    let src = words[0..n]
     for i in 0..n {
-        counts[i] = counts[i].wrapping_add((row[i] & mask).popcount())
+        counts[i] = counts[i] + (src[i] & mask).popcount().to_i16()
+    }
+}
+
+/// Adds the number of set bits of each word under `mask` into 32-bit `counts`.
+@overflow(wrap)
+priv fn count_masked(mut counts: [u32], words: [u32], mask: u32) {
+    let n = std.num.min(counts.len(), words.len())
+    for i in 0..n {
+        counts[i] = counts[i] + (words[i] & mask).popcount()
     }
 }
 
@@ -421,61 +607,415 @@ priv fn has_small_positions(width: u32, height: u32) -> bool {
     w + h <= 1_000_000 && (w + 31) * h <= std.u32.MAX.to_u64()
 }
 
-/// The four source pixels around each position in a row, and how to weight them.
+/// Fast 1/16-pixel bilinear grayscale rotation for images passing `has_small_positions`.
 ///
-/// Picking pixels one by one and blending them all afterwards lets the blending be vectorized.
-priv struct Corners {
-    /// Index of the upper left pixel.
-    pub places: Vec<u32>
-    /// The upper two pixels, the left one in the low byte.
-    pub upper: Vec<u16>
-    pub lower: Vec<u16>
-    /// Weights of the right and of the lower pixels, in sixteenths.
-    pub right: Vec<u16>
-    pub down: Vec<u16>
+/// Finds each row's exact in-bounds `[start, end)` run in O(log W), fills only the exterior
+/// margins directly into the output image, and processes interior pixels in 64-pixel L1 tiles:
+/// uniform tiles bypass coordinate generation and blending completely via monotonic endpoint
+/// bounding boxes, while non-uniform tiles run separate zero-spill AVX2 coordinate evaluation
+/// (`offset_positions`) followed by zero-spill 16-pixel 2-row/3-row SIMD bilinear blending.
+priv fn rotate_gray_fast(img: GrayImage, angle: f32, fill: u8) -> GrayImage {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let pixels: Vec<u8> = Vec.zeroed_u8(w * h)
+    if img.width < 2u32 || img.height < 2u32 {
+        std.slice.fill(mut pixels.view_of_mut(), fill)
+        return GrayImage { width: img.width, height: img.height, pixels: move pixels }
+    }
+    let right16 = (img.width.to_i32() - 1i32) * 16i32
+    let below16 = (img.height.to_i32() - 1i32) * 16i32
+    let sin16 = (16.0f64 * angle.to_f64().sin()).to_f32()
+    let cos16 = (16.0f64 * angle.to_f64().cos()).to_f32()
+    let center_col = (img.width / 2u32).to_i32()
+    let center_row = (img.height / 2u32).to_i64()
+    let center_x16 = center_col * 16i32
+    let center_y16 = (img.height / 2u32).to_i32() * 16i32
+    let across_x = [(x.to_i32() - center_col).to_f32() * cos16 for x in 0..img.width]
+    let across_y = [-(x.to_i32() - center_col).to_f32() * sin16 for x in 0..img.width]
+    let xs_tile: Vec<i32> = Vec.filled(64u64, 0i32)
+    let ys_tile: Vec<i32> = Vec.filled(64u64, 0i32)
+    let src = img.pixels.view_of()
+    let ax_view = across_x.view_of()
+    let ay_view = across_y.view_of()
+    let x_inc = cos16 >= 0.0f32
+    let y_inc = sin16 <= 0.0f32
+    for y in 0..h {
+        let down = (y.to_i64() - center_row).to_f32()
+        let down_x = down * sin16
+        let down_y = down * cos16
+        let rx = monotonic_in_bounds(ax_view, down_x, center_x16, right16, x_inc)
+        let ry = monotonic_in_bounds(ay_view, down_y, center_y16, below16, y_inc)
+        let start = std.num.max(rx.start, ry.start)
+        let end = std.num.min(rx.end, ry.end)
+        let row_off = y * w
+        if start >= end {
+            std.slice.fill(mut pixels.slice_mut(row_off, row_off + w), fill)
+            continue
+        }
+        if start > 0u64 {
+            std.slice.fill(mut pixels.slice_mut(row_off, row_off + start), fill)
+        }
+        if end < w {
+            std.slice.fill(mut pixels.slice_mut(row_off + end, row_off + w), fill)
+        }
+        rotate_gray_row_tiled(
+            mut pixels.slice_mut(row_off + start, row_off + end),
+            src,
+            w,
+            ax_view[start..end],
+            ay_view[start..end],
+            down_x,
+            down_y,
+            center_x16,
+            center_y16,
+            mut xs_tile.view_of_mut(),
+            mut ys_tile.view_of_mut(),
+        )
+    }
+    GrayImage { width: img.width, height: img.height, pixels: move pixels }
 }
 
-priv fn Corners.new(width: u32) -> Corners {
-    let n = width.to_u64()
-    Corners {
-        places: Vec.filled(n, 0u32),
-        upper: Vec.filled(n, 0u16),
-        lower: Vec.filled(n, 0u16),
-        right: Vec.filled(n, 0u16),
-        down: Vec.filled(n, 0u16),
+/// Binary-searches `[0, across.len())` for the half-open index range where
+/// `0 <= center + whole(across[x] + down) < limit`.
+@inline
+priv fn monotonic_in_bounds(across: [f32], down: f32, center: i32, limit: i32, increasing: bool) -> Run {
+    let n = across.len()
+    if increasing {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            if center.wrapping_add(whole(across[mid] + down)) < 0i32 {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        let start = lo
+        hi = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            if center.wrapping_add(whole(across[mid] + down)) < limit {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        return Run { start, end: lo }
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if center.wrapping_add(whole(across[mid] + down)) >= limit {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start = lo
+    hi = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if center.wrapping_add(whole(across[mid] + down)) >= 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    Run { start, end: lo }
+}
+
+/// Returns `true` if every byte in the `(y_hi - y_lo + 2) x 65` source patch starting at `(x0, y_lo)`
+/// equals `c0` (the top-left byte), breaking on the first mismatching row.
+@inline
+priv fn is_patch_65_uniform(src: [u8], width: u64, x0: u64, y_lo: u64, y_hi: u64, c0: u8) -> bool {
+    let last_off = (y_hi + 1u64) * width + x0
+    if last_off + 65u64 > src.len() {
+        return false
+    }
+    let pv = std.simd.u8x32.splat(c0)
+    let row_off = y_lo * width + x0
+    let rows = y_hi - y_lo + 2u64
+    for _ in 0..rows {
+        let s = src[row_off..row_off + 65u64]
+        let v0 = std.simd.u8x32.load(s, 0u64)
+        let v1 = std.simd.u8x32.load(s, 32u64)
+        if s[64] != c0 || !std.simd.boolx32.all((v0 == pv) & (v1 == pv)) {
+            return false
+        }
+        row_off += width
+    }
+    true
+}
+
+/// Processes one row's in-bounds span in 64-pixel L1 tiles. Uniform tiles are filled directly with
+/// two 32-byte SIMD stores; non-uniform tiles evaluate 64 coordinate pairs with AVX2 `fill_coords_64`
+/// and blend with zero-spill `rotate_tile_simd`.
+priv fn rotate_gray_row_tiled(
+    mut dst: [u8],
+    src: [u8],
+    width: u64,
+    ax: [f32],
+    ay: [f32],
+    down_x: f32,
+    down_y: f32,
+    cx16: i32,
+    cy16: i32,
+    mut xs_tile: [i32],
+    mut ys_tile: [i32],
+) {
+    let n = std.num.min(dst.len(), std.num.min(ax.len(), ay.len()))
+    let t: u64 = 0
+    while t + 64u64 <= n {
+        let x0 = cx16.wrapping_add(whole(ax[t] + down_x)) >> 4i32
+        let x63 = cx16.wrapping_add(whole(ax[t + 63u64] + down_x)) >> 4i32
+        let y0 = cy16.wrapping_add(whole(ay[t] + down_y)) >> 4i32
+        let y63 = cy16.wrapping_add(whole(ay[t + 63u64] + down_y)) >> 4i32
+        let y_lo = std.num.min(y0, y63)
+        let y_hi = std.num.max(y0, y63)
+        if x0 >= 0i32 && x0 <= x63 && x63 - x0 <= 63i32 && y_lo >= 0i32 && y_hi - y_lo <= 4i32 {
+            let top_off = y_lo.to_u64() * width + x0.to_u64()
+            if top_off < src.len() {
+                let c0 = src[top_off]
+                if is_patch_65_uniform(src, width, x0.to_u64(), y_lo.to_u64(), y_hi.to_u64(), c0) {
+                    let pv = std.simd.u8x32.splat(c0)
+                    std.simd.u8x32.store(pv, mut dst, t)
+                    std.simd.u8x32.store(pv, mut dst, t + 32u64)
+                    t += 64u64
+                    continue
+                }
+            }
+        }
+        fill_coords_64(mut xs_tile, mut ys_tile, ax[t..t + 64u64], ay[t..t + 64u64], down_x, down_y, cx16, cy16)
+        rotate_tile_n_simd(mut dst, t, 64u64, src, width, xs_tile, ys_tile)
+        t += 64u64
+    }
+    let rem = n - t
+    if rem > 0u64 {
+        offset_positions_n(mut xs_tile, ax[t..n], down_x, cx16, rem)
+        offset_positions_n(mut ys_tile, ay[t..n], down_y, cy16, rem)
+        rotate_tile_n_simd(mut dst, t, rem, src, width, xs_tile, ys_tile)
     }
 }
 
-/// Fetches the pixels around positions in sixteenths of a pixel, all of them inside the image.
-priv fn Corners.load(mut corners: Corners, img: GrayImage, xs: [i32], ys: [i32]) {
-    let n = xs.len()
-    let width = img.width.to_u64()
-    flat_places(mut corners.places.slice_mut(0, n), xs, ys, 4, img.width)
-    low_bits(mut corners.right.slice_mut(0, n), xs)
-    low_bits(mut corners.down.slice_mut(0, n), ys)
-    let upper = corners.upper.slice_mut(0, n)
-    let lower = corners.lower.slice_mut(0, n)
-    let places = corners.places.view_of()[0..n]
+/// Vectorized `center + whole(across[i] + down)` for both X and Y over a 64-element tile.
+@inline(never)
+priv fn fill_coords_64(
+    mut xs: [i32],
+    mut ys: [i32],
+    ax: [f32],
+    ay: [f32],
+    down_x: f32,
+    down_y: f32,
+    cx16: i32,
+    cy16: i32,
+) {
+    if xs.len() < 64u64 || ys.len() < 64u64 || ax.len() < 64u64 || ay.len() < 64u64 {
+        return
+    }
+    for i in 0..64u64 {
+        xs[i] = cx16.wrapping_add(whole(ax[i] + down_x))
+    }
+    for i in 0..64u64 {
+        ys[i] = cy16.wrapping_add(whole(ay[i] + down_y))
+    }
+}
+
+/// Vectorized `center + whole(across[i] + down)` over `len <= 64` tail pixels.
+priv fn offset_positions_n(mut out: [i32], across: [f32], down: f32, center: i32, len: u64) {
+    let n = std.num.min(len, std.num.min(out.len(), across.len()))
     for i in 0..n {
-        let at = places[i].to_u64()
-        upper[i] = std.bytes.load_u16_le(img.pixels, at)
-        lower[i] = std.bytes.load_u16_le(img.pixels, at + width)
+        out[i] = center.wrapping_add(whole(across[i] + down))
     }
 }
 
-/// Interpolates between the loaded pixels. No sum exceeds `256 * 255 + 128`.
+/// Zero-spill 16-pixel SIMD bilinear sampler for `len` pixels (`<= 64`) writing to `dst[dst_base..]`.
+@inline(never)
+priv fn rotate_tile_n_simd(
+    mut dst: [u8],
+    dst_base: u64,
+    len: u64,
+    src: [u8],
+    width: u64,
+    xs: [i32],
+    ys: [i32],
+) {
+    let n = std.num.min(len, std.num.min(xs.len(), ys.len()))
+    if dst_base + n > dst.len() {
+        return
+    }
+    let src_len = src.len()
+    let step0 = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let step8 = std.simd.i32x8.from_array([8, 9, 10, 11, 12, 13, 14, 15])
+    let shift4 = std.simd.i32x8.splat(4i32)
+    let lanes16 = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let pack_idx = std.simd.u8x32.from_array([
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+    ])
+    let i: u64 = 0
+    while i + 16u64 <= n {
+        let vx0 = std.simd.i32x8.load_slice(xs, i)
+        let vx1 = std.simd.i32x8.load_slice(xs, i + 8u64)
+        let sx0 = vx0 >> shift4
+        let sx1 = vx1 >> shift4
+        let x_base = xs[i] >> 4i32
+        let base_v = std.simd.i32x8.splat(x_base)
+        let sx_contiguous = std.simd.boolx8.all(
+            (sx0 == std.simd.i32x8.wrapping_add(base_v, step0))
+                & (sx1 == std.simd.i32x8.wrapping_add(base_v, step8)),
+        )
+        if sx_contiguous && x_base >= 0i32 {
+            let y_first = ys[i] >> 4i32
+            let y_last = ys[i + 15u64] >> 4i32
+            if y_first == y_last && y_first >= 0i32 {
+                let off0 = y_first.to_u64() * width + x_base.to_u64()
+                let off1 = off0 + width
+                if off1 + 17u64 <= src_len {
+                    let s0 = src[off0..off0 + 17u64]
+                    let s1 = src[off1..off1 + 17u64]
+                    let u0 = std.simd.u8x16.load(s0, 0u64)
+                    let u1 = std.simd.u8x16.load(s0, 1u64)
+                    let l0 = std.simd.u8x16.load(s1, 0u64)
+                    let l1 = std.simd.u8x16.load(s1, 1u64)
+                    if std.simd.boolx16.all((u0 == u1) & (u0 == l0) & (u0 == l1)) {
+                        std.simd.u8x16.store(u0, mut dst, dst_base + i)
+                    } else {
+                        let vy0 = std.simd.i32x8.load_slice(ys, i)
+                        let vy1 = std.simd.i32x8.load_slice(ys, i + 8u64)
+                        blend_16_store(u0, u1, l0, l1, vx0, vx1, vy0, vy1, pack_idx, mut dst, dst_base + i)
+                    }
+                    i += 16u64
+                    continue
+                }
+            } else {
+                let y_lo = std.num.min(y_first, y_last)
+                let y_hi = std.num.max(y_first, y_last)
+                if y_lo >= 0i32 && y_hi == y_lo + 1i32 {
+                    let off0 = y_lo.to_u64() * width + x_base.to_u64()
+                    let off1 = off0 + width
+                    let off2 = off1 + width
+                    if off2 + 17u64 <= src_len {
+                        let s0 = src[off0..off0 + 17u64]
+                        let s1 = src[off1..off1 + 17u64]
+                        let s2 = src[off2..off2 + 17u64]
+                        let r0_0 = std.simd.u8x16.load(s0, 0u64)
+                        let r0_1 = std.simd.u8x16.load(s0, 1u64)
+                        let r1_0 = std.simd.u8x16.load(s1, 0u64)
+                        let r1_1 = std.simd.u8x16.load(s1, 1u64)
+                        let r2_0 = std.simd.u8x16.load(s2, 0u64)
+                        let r2_1 = std.simd.u8x16.load(s2, 1u64)
+                        if std.simd.boolx16.all(
+                            (r0_0 == r0_1) & (r0_0 == r1_0) & (r0_0 == r1_1) & (r0_0 == r2_0) & (r0_0 == r2_1),
+                        ) {
+                            std.simd.u8x16.store(r0_0, mut dst, dst_base + i)
+                        } else {
+                            let vy0 = std.simd.i32x8.load_slice(ys, i)
+                            let vy1 = std.simd.i32x8.load_slice(ys, i + 8u64)
+                            let yhi_v = std.simd.i32x8.splat(y_hi)
+                            let m0 = std.simd.boolx8.bitmask((vy0 >> shift4) == yhi_v)
+                            let m1 = std.simd.boolx8.bitmask((vy1 >> shift4) == yhi_v)
+                            let mask16 = m0 | (m1 << 8u32)
+                            let use_hi = if y_first < y_last {
+                                let split = mask16.trailing_zeros().to_u8()
+                                lanes16 >= std.simd.u8x16.splat(split)
+                            } else {
+                                let split = (~mask16).trailing_zeros().to_u8()
+                                lanes16 < std.simd.u8x16.splat(split)
+                            }
+                            let u0 = std.simd.u8x16.select(use_hi, r1_0, r0_0)
+                            let u1 = std.simd.u8x16.select(use_hi, r1_1, r0_1)
+                            let l0 = std.simd.u8x16.select(use_hi, r2_0, r1_0)
+                            let l1 = std.simd.u8x16.select(use_hi, r2_1, r1_1)
+                            blend_16_store(u0, u1, l0, l1, vx0, vx1, vy0, vy1, pack_idx, mut dst, dst_base + i)
+                        }
+                        i += 16u64
+                        continue
+                    }
+                }
+            }
+        }
+        for k in 0..16u64 {
+            let idx = i + k
+            dst[dst_base + idx] = sample_bilinear_scalar(src, width, xs[idx], ys[idx])
+        }
+        i += 16u64
+    }
+    while i < n {
+        dst[dst_base + i] = sample_bilinear_scalar(src, width, xs[i], ys[i])
+        i += 1u64
+    }
+}
+
+/// Scalar 1/16-pixel bilinear sample at an in-bounds coordinate `(sub_x, sub_y)`.
+@inline(always)
 @overflow(wrap)
-priv fn Corners.blend_into(corners: Corners, mut out: [u8]) {
-    let n = out.len()
-    let upper = corners.upper.view_of()[0..n]
-    let lower = corners.lower.view_of()[0..n]
-    let right = corners.right.view_of()[0..n]
-    let down = corners.down.view_of()[0..n]
-    for i in 0..n {
-        let top = (16 - right[i]) * (upper[i] & 255) + right[i] * (upper[i] >> 8)
-        let bottom = (16 - right[i]) * (lower[i] & 255) + right[i] * (lower[i] >> 8)
-        out[i] = (((16 - down[i]) * top + down[i] * bottom + 128) >> 8).to_u8()
-    }
+priv fn sample_bilinear_scalar(src: [u8], width: u64, sub_x: i32, sub_y: i32) -> u8 {
+    let sx = (sub_x >> 4i32).to_u64()
+    let sy = (sub_y >> 4i32).to_u64()
+    let fx = (sub_x & 15i32).to_u32()
+    let fy = (sub_y & 15i32).to_u32()
+    let at = sy * width + sx
+    let up = std.bytes.load_u16_le(src, at).to_u32()
+    let lo = std.bytes.load_u16_le(src, at + width).to_u32()
+    let top = (16u32 - fx) * (up & 255u32) + fx * (up >> 8u32)
+    let bot = (16u32 - fx) * (lo & 255u32) + fx * (lo >> 8u32)
+    (((16u32 - fy) * top + fy * bot + 128u32) >> 8u32).to_u8()
+}
+
+/// Blends 16 2x2 neighborhoods `(u0, u1, l0, l1)` with 1/16-pixel weights extracted from the low
+/// 4 bits of `(vx0, vx1)` and `(vy0, vy1)` and stores 16 bytes into `dst[at..at + 16]`.
+@inline(always)
+@overflow(wrap)
+priv fn blend_16_store(
+    u0: simd<u8, 16>,
+    u1: simd<u8, 16>,
+    l0: simd<u8, 16>,
+    l1: simd<u8, 16>,
+    vx0: simd<i32, 8>,
+    vx1: simd<i32, 8>,
+    vy0: simd<i32, 8>,
+    vy1: simd<i32, 8>,
+    pack_idx: simd<u8, 32>,
+    mut dst: [u8],
+    at: u64,
+) {
+    let mask15 = std.simd.i32x8.splat(15i32)
+    let fx0 = std.simd.i32x8.to_array(vx0 & mask15)
+    let fx1 = std.simd.i32x8.to_array(vx1 & mask15)
+    let fy0 = std.simd.i32x8.to_array(vy0 & mask15)
+    let fy1 = std.simd.i32x8.to_array(vy1 & mask15)
+    let fx = std.simd.i16x16.from_array([
+        fx0[0].to_i16(), fx0[1].to_i16(), fx0[2].to_i16(), fx0[3].to_i16(),
+        fx0[4].to_i16(), fx0[5].to_i16(), fx0[6].to_i16(), fx0[7].to_i16(),
+        fx1[0].to_i16(), fx1[1].to_i16(), fx1[2].to_i16(), fx1[3].to_i16(),
+        fx1[4].to_i16(), fx1[5].to_i16(), fx1[6].to_i16(), fx1[7].to_i16(),
+    ])
+    let fy = std.simd.i16x16.from_array([
+        fy0[0].to_i16(), fy0[1].to_i16(), fy0[2].to_i16(), fy0[3].to_i16(),
+        fy0[4].to_i16(), fy0[5].to_i16(), fy0[6].to_i16(), fy0[7].to_i16(),
+        fy1[0].to_i16(), fy1[1].to_i16(), fy1[2].to_i16(), fy1[3].to_i16(),
+        fy1[4].to_i16(), fy1[5].to_i16(), fy1[6].to_i16(), fy1[7].to_i16(),
+    ])
+    let sh4 = std.simd.i16x16.splat(4i16)
+    let sh8 = std.simd.i16x16.splat(8i16)
+    let c2048 = std.simd.i16x16.splat(2048i16)
+    let c128 = std.simd.i16x16.splat(128i16)
+    let u0w = std.simd.i16x16.widen_u8(u0)
+    let u1w = std.simd.i16x16.widen_u8(u1)
+    let l0w = std.simd.i16x16.widen_u8(l0)
+    let l1w = std.simd.i16x16.widen_u8(l1)
+    let top = (u0w << sh4) + fx * (u1w - u0w)
+    let bot = (l0w << sh4) + fx * (l1w - l0w)
+    let d = ((top - c2048) << sh4) + fy * (bot - top) + c128
+    let res = (d >> sh8) + c128
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.i16x16.store(res, mut tmp, 0u64)
+    let packed = std.simd.u8x32.swizzle(std.simd.u8x32.load(tmp, 0u64), pack_idx)
+    std.simd.u8x32.store(packed, mut tmp, 0u64)
+    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(tmp, 0u64))
+    std.bytes.store_u64_le_slice(mut dst, at + 8u64, std.bytes.load_u64_le(tmp, 16u64))
 }
 
 /// Turns pairs of positions with `fraction` extra bits into indexes for rows of `stride` items.
@@ -487,15 +1027,6 @@ priv fn flat_places(mut out: [u32], xs: [i32], ys: [i32], fraction: i32, stride:
     let rows = ys[0..n]
     for i in 0..n {
         out[i] = (rows[i] >> fraction).to_u32() * stride + (columns[i] >> fraction).to_u32()
-    }
-}
-
-/// The sixteenths in each position.
-priv fn low_bits(mut out: [u16], positions: [i32]) {
-    let n = out.len()
-    let from = positions[0..n]
-    for i in 0..n {
-        out[i] = (from[i] & 15).to_u16()
     }
 }
 

@@ -1,3 +1,8 @@
+// Kernel: conn_comp, count_conn_comp, and label_runs scan packed 1-bpp rows using std.simd.u32x8
+// zero-word skipping and register-resident bit-run extraction, streaming online union-find with
+// two row-sized run buffers so conn_comp never materializes a full-image run list.
+// Reference: pkg/tess/img/fast_kernels_tests.blood#conn_comp_scalar
+// Test: pkg/tess/img/fast_kernels_tests.blood#fast conn_comp kernels match scalar reference
 namespace tess.img
 
 /// Bounding box and foreground pixel count of one connected component.
@@ -12,7 +17,7 @@ pub struct ConnComp {
 pub fn conn_comp(bin: BinaryImage, connectivity: u8) -> Vec<ConnComp>
     requires connectivity == 4 || connectivity == 8
 {
-    measure(label_runs(bin, connectivity == 8))
+    conn_comp_streaming(bin, connectivity == 8)
 }
 
 /// Finds connected components like `conn_comp` and pairs each box with a mask of its size holding
@@ -29,8 +34,12 @@ pub fn conn_comp_with_masks(bin: BinaryImage, connectivity: u8) -> Vec<(Rect, Bi
         let run = labels.runs[i]
         let at = labels.component[i].to_u64()
         let left = found[at].0.x.to_u64()
-        let row = (run.y - found[at].0.y.to_u64()) * found[at].1.wpl.to_u64()
-        set_run(mut found[at].1.words, row, Run { start: run.start - left, end: run.end - left })
+        let row = (run.y.to_u64() - found[at].0.y.to_u64()) * found[at].1.wpl.to_u64()
+        set_run(
+            mut found[at].1.words,
+            row,
+            Run { start: run.start.to_u64() - left, end: run.end.to_u64() - left },
+        )
     }
     found
 }
@@ -39,15 +48,34 @@ pub fn conn_comp_with_masks(bin: BinaryImage, connectivity: u8) -> Vec<(Rect, Bi
 pub fn count_conn_comp(bin: BinaryImage, connectivity: u8) -> u64
     requires connectivity == 4 || connectivity == 8
 {
-    label_runs(bin, connectivity == 8).count
+    count_conn_comp_streaming(bin, connectivity == 8)
 }
 
-/// A horizontal run `start..end` of foreground pixels in row `y`.
+/// One active run in the current or previous row with its tentative component label.
+@derive(Copy)
+priv struct SpanLabel {
+    pub start: u32
+    pub end: u32
+    pub label: u32
+}
+
+/// Per-label union-find node and running bounding box + pixel area (32 bytes).
+@derive(Copy)
+priv struct CompState {
+    pub parent: u32
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+    pub area: u64
+}
+
+/// A horizontal run `start..end` of foreground pixels in row `y` (compact 12 bytes).
 @derive(Copy)
 priv struct RowRun {
-    pub y: u64
-    pub start: u64
-    pub end: u64
+    pub y: u32
+    pub start: u32
+    pub end: u32
 }
 
 /// All foreground runs in reading order, each with the index of its component.
@@ -57,32 +85,329 @@ priv struct RunLabels {
     pub count: u64
 }
 
-/// Unions touching runs of adjacent rows. The smallest run index stands for each component, which
-/// is also the component's first run in reading order.
+/// Single-pass streaming connected-component finder using SIMD zero-word skipping and two small
+/// row run buffers. Labels are created strictly in reading order of first pixel and unions always
+/// point `max(root) -> min(root)`, preserving exact reading order without storing all image runs.
+@overflow(wrap)
+priv fn conn_comp_streaming(bin: BinaryImage, diagonal: bool) -> Vec<ConnComp> {
+    let width = bin.width
+    let height = bin.height
+    let wpl = bin.wpl.to_u64()
+    if width == 0u32 || height == 0u32 || wpl == 0u64 {
+        return []
+    }
+    let slack: u32 = if diagonal { 1u32 } else { 0u32 }
+    let row_cap = std.num.min(width.to_u64() / 4u64 + 16u64, 512u64)
+    let state_cap = std.num.min(std.num.max(height.to_u64() * 2u64, 256u64), 8192u64)
+    let prev_runs: Vec<SpanLabel> = Vec.with_capacity(row_cap)
+    let curr_runs: Vec<SpanLabel> = Vec.with_capacity(row_cap)
+    let states: Vec<CompState> = Vec.with_capacity(state_cap)
+    let words = bin.words.view_of()
+    let zero8 = std.simd.u32x8.splat(0u32)
+
+    for y in 0..height {
+        curr_runs.clear()
+        let row_off = y.to_u64() * wpl
+        let row_words = words[row_off..row_off + wpl]
+        let prev_len = prev_runs.len()
+        let above: u64 = 0
+        let wi: u64 = 0
+        while wi < wpl {
+            while wi + 8u64 <= wpl {
+                let v = std.simd.u32x8.load_slice(row_words, wi)
+                let nz = std.simd.boolx8.bitmask(v != zero8)
+                if nz != 0u32 {
+                    wi += nz.trailing_zeros().to_u64()
+                    break
+                }
+                wi += 8u64
+            }
+            while wi < wpl && row_words[wi] == 0u32 {
+                wi += 1u64
+            }
+            if wi >= wpl {
+                break
+            }
+            let word = row_words[wi]
+            while word != 0u32 {
+                let lz = word.leading_zeros()
+                let start = (wi.to_u32() << 5u32) + lz
+                let shifted = word << lz
+                let run_len = (~shifted).leading_zeros()
+                let end: u32 = 0
+                if lz + run_len < 32u32 {
+                    let end_bit = lz + run_len
+                    end = (wi.to_u32() << 5u32) + end_bit
+                    word = word & (std.u32.MAX >> end_bit)
+                } else {
+                    wi += 1u64
+                    while wi < wpl && row_words[wi] == std.u32.MAX {
+                        wi += 1u64
+                    }
+                    if wi < wpl {
+                        let next_w = row_words[wi]
+                        let extra = (~next_w).leading_zeros()
+                        end = (wi.to_u32() << 5u32) + extra
+                        word = next_w & (std.u32.MAX >> extra)
+                    } else {
+                        end = width
+                        word = 0u32
+                    }
+                }
+
+                while above < prev_len && prev_runs[above].end + slack <= start {
+                    above += 1u64
+                }
+                let label: u32 = 0
+                if above < prev_len && prev_runs[above].start < end + slack {
+                    let root = find_state_root(mut states, prev_runs[above].label)
+                    let r = root.to_u64()
+                    states[r].x0 = std.num.min(states[r].x0, start)
+                    states[r].x1 = std.num.max(states[r].x1, end)
+                    states[r].y1 = y + 1u32
+                    states[r].area = states[r].area + (end - start).to_u64()
+                    let other = above + 1u64
+                    while other < prev_len && prev_runs[other].start < end + slack {
+                        let other_root = find_state_root(mut states, prev_runs[other].label)
+                        if other_root != root {
+                            let keep = std.num.min(root, other_root)
+                            let drop = std.num.max(root, other_root)
+                            let k = keep.to_u64()
+                            let d = drop.to_u64()
+                            states[d].parent = keep
+                            states[k].x0 = std.num.min(states[k].x0, states[d].x0)
+                            states[k].x1 = std.num.max(states[k].x1, states[d].x1)
+                            states[k].y1 = std.num.max(states[k].y1, states[d].y1)
+                            states[k].area = states[k].area + states[d].area
+                            root = keep
+                        }
+                        other += 1u64
+                    }
+                    if other > above + 1u64 {
+                        above = other - 1u64
+                    }
+                    label = root
+                } else {
+                    label = states.len().to_u32()
+                    states.push(CompState {
+                        parent: label,
+                        x0: start,
+                        y0: y,
+                        x1: end,
+                        y1: y + 1u32,
+                        area: (end - start).to_u64(),
+                    })
+                }
+                curr_runs.push(SpanLabel { start, end, label })
+            }
+            wi += 1u64
+        }
+        std.mem.swap(mut prev_runs, mut curr_runs)
+    }
+
+    let root_count: u64 = 0
+    for i in 0..states.len() {
+        if states[i].parent.to_u64() == i {
+            root_count += 1u64
+        }
+    }
+    let comps: Vec<ConnComp> = Vec.with_capacity(root_count)
+    for i in 0..states.len() {
+        let st = states[i]
+        if st.parent.to_u64() == i {
+            comps.push(ConnComp {
+                box: Rect {
+                    x: st.x0.to_i32(),
+                    y: st.y0.to_i32(),
+                    width: (st.x1 - st.x0).to_i32(),
+                    height: (st.y1 - st.y0).to_i32(),
+                },
+                area: st.area,
+            })
+        }
+    }
+    comps
+}
+
+/// Single-pass streaming component counter without bounding-box tracking.
+@overflow(wrap)
+priv fn count_conn_comp_streaming(bin: BinaryImage, diagonal: bool) -> u64 {
+    let width = bin.width
+    let height = bin.height
+    let wpl = bin.wpl.to_u64()
+    if width == 0u32 || height == 0u32 || wpl == 0u64 {
+        return 0u64
+    }
+    let slack: u32 = if diagonal { 1u32 } else { 0u32 }
+    let row_cap = std.num.min(width.to_u64() / 4u64 + 16u64, 512u64)
+    let prev_runs: Vec<SpanLabel> = Vec.with_capacity(row_cap)
+    let curr_runs: Vec<SpanLabel> = Vec.with_capacity(row_cap)
+    let parent: Vec<u32> = Vec.with_capacity(256u64)
+    let count: u64 = 0
+    let words = bin.words.view_of()
+    let zero8 = std.simd.u32x8.splat(0u32)
+
+    for y in 0..height {
+        curr_runs.clear()
+        let row_off = y.to_u64() * wpl
+        let row_words = words[row_off..row_off + wpl]
+        let prev_len = prev_runs.len()
+        let above: u64 = 0
+        let wi: u64 = 0
+        while wi < wpl {
+            while wi + 8u64 <= wpl {
+                let v = std.simd.u32x8.load_slice(row_words, wi)
+                let nz = std.simd.boolx8.bitmask(v != zero8)
+                if nz != 0u32 {
+                    wi += nz.trailing_zeros().to_u64()
+                    break
+                }
+                wi += 8u64
+            }
+            while wi < wpl && row_words[wi] == 0u32 {
+                wi += 1u64
+            }
+            if wi >= wpl {
+                break
+            }
+            let word = row_words[wi]
+            while word != 0u32 {
+                let lz = word.leading_zeros()
+                let start = (wi.to_u32() << 5u32) + lz
+                let shifted = word << lz
+                let run_len = (~shifted).leading_zeros()
+                let end: u32 = 0
+                if lz + run_len < 32u32 {
+                    let end_bit = lz + run_len
+                    end = (wi.to_u32() << 5u32) + end_bit
+                    word = word & (std.u32.MAX >> end_bit)
+                } else {
+                    wi += 1u64
+                    while wi < wpl && row_words[wi] == std.u32.MAX {
+                        wi += 1u64
+                    }
+                    if wi < wpl {
+                        let next_w = row_words[wi]
+                        let extra = (~next_w).leading_zeros()
+                        end = (wi.to_u32() << 5u32) + extra
+                        word = next_w & (std.u32.MAX >> extra)
+                    } else {
+                        end = width
+                        word = 0u32
+                    }
+                }
+
+                while above < prev_len && prev_runs[above].end + slack <= start {
+                    above += 1u64
+                }
+                let label: u32 = 0
+                if above < prev_len && prev_runs[above].start < end + slack {
+                    let root = find_root(mut parent, prev_runs[above].label.to_u64()).to_u32()
+                    let other = above + 1u64
+                    while other < prev_len && prev_runs[other].start < end + slack {
+                        let other_root = find_root(mut parent, prev_runs[other].label.to_u64()).to_u32()
+                        if other_root != root {
+                            let keep = std.num.min(root, other_root)
+                            let drop = std.num.max(root, other_root)
+                            parent[drop.to_u64()] = keep
+                            root = keep
+                            count -= 1u64
+                        }
+                        other += 1u64
+                    }
+                    if other > above + 1u64 {
+                        above = other - 1u64
+                    }
+                    label = root
+                } else {
+                    label = parent.len().to_u32()
+                    parent.push(label)
+                    count += 1u64
+                }
+                curr_runs.push(SpanLabel { start, end, label })
+            }
+            wi += 1u64
+        }
+        std.mem.swap(mut prev_runs, mut curr_runs)
+    }
+    count
+}
+
+/// Unions touching runs of adjacent rows, keeping all runs for `conn_comp_with_masks`.
+@overflow(wrap)
 priv fn label_runs(bin: BinaryImage, diagonal: bool) -> RunLabels {
-    let width = bin.width.to_u64()
-    // Diagonal neighbors touch across a one-pixel offset.
-    let slack: u64 = if diagonal { 1 } else { 0 }
-    let runs: Vec<RowRun> = []
-    let parent: Vec<u32> = []
+    let width = bin.width
+    let height = bin.height
+    let wpl = bin.wpl.to_u64()
+    let slack: u32 = if diagonal { 1u32 } else { 0u32 }
+    let runs: Vec<RowRun> = Vec.with_capacity(256u64)
+    let parent: Vec<u32> = Vec.with_capacity(256u64)
+    let words = bin.words.view_of()
+    let zero8 = std.simd.u32x8.splat(0u32)
     let above: u64 = 0
-    for y in 0..bin.height.to_u64() {
-        let row = y * bin.wpl.to_u64()
+    for y in 0..height {
+        let row_off = y.to_u64() * wpl
+        let row_words = words[row_off..row_off + wpl]
         let row_first = runs.len()
-        let from: u64 = 0
-        while next_run(bin.words, row, width, from) is .Some(run) {
-            let index = runs.len()
-            runs.push(RowRun { y, start: run.start, end: run.end })
-            parent.push(index.to_u32())
-            while above < row_first && runs[above].end + slack <= run.start {
-                above += 1
+        let wi: u64 = 0
+        while wi < wpl {
+            while wi + 8u64 <= wpl {
+                let v = std.simd.u32x8.load_slice(row_words, wi)
+                let nz = std.simd.boolx8.bitmask(v != zero8)
+                if nz != 0u32 {
+                    wi += nz.trailing_zeros().to_u64()
+                    break
+                }
+                wi += 8u64
             }
-            let other = above
-            while other < row_first && runs[other].start < run.end + slack {
-                union(mut parent, other, index)
-                other += 1
+            while wi < wpl && row_words[wi] == 0u32 {
+                wi += 1u64
             }
-            from = run.end
+            if wi >= wpl {
+                break
+            }
+            let word = row_words[wi]
+            while word != 0u32 {
+                let lz = word.leading_zeros()
+                let start = (wi.to_u32() << 5u32) + lz
+                let shifted = word << lz
+                let run_len = (~shifted).leading_zeros()
+                let end: u32 = 0
+                if lz + run_len < 32u32 {
+                    let end_bit = lz + run_len
+                    end = (wi.to_u32() << 5u32) + end_bit
+                    word = word & (std.u32.MAX >> end_bit)
+                } else {
+                    wi += 1u64
+                    while wi < wpl && row_words[wi] == std.u32.MAX {
+                        wi += 1u64
+                    }
+                    if wi < wpl {
+                        let next_w = row_words[wi]
+                        let extra = (~next_w).leading_zeros()
+                        end = (wi.to_u32() << 5u32) + extra
+                        word = next_w & (std.u32.MAX >> extra)
+                    } else {
+                        end = width
+                        word = 0u32
+                    }
+                }
+                let index = runs.len()
+                runs.push(RowRun { y, start, end })
+                parent.push(index.to_u32())
+                while above < row_first && runs[above].end + slack <= start {
+                    above += 1u64
+                }
+                let other = above
+                while other < row_first && runs[other].start < end + slack {
+                    union(mut parent, other, index)
+                    other += 1u64
+                }
+                if other > above + 1u64 {
+                    above = other - 1u64
+                }
+            }
+            wi += 1u64
         }
         above = row_first
     }
@@ -93,7 +418,7 @@ priv fn label_runs(bin: BinaryImage, diagonal: bool) -> RunLabels {
         let root = find_root(mut parent, i)
         if root == i {
             component.push(count.to_u32())
-            count += 1
+            count += 1u64
         } else {
             component.push(component[root])
         }
@@ -107,15 +432,17 @@ priv fn measure(labels: RunLabels) -> Vec<ConnComp> {
     for i in 0..labels.runs.len() {
         let run = labels.runs[i]
         let at = labels.component[i].to_u64()
+        let start = run.start.to_u64()
+        let end = run.end.to_u64()
+        let y = run.y.to_u64()
         if at == areas.len() {
-            areas.push(Area { x0: run.start, y0: run.y, x1: run.end, y1: run.y + 1 })
-            counts.push(run.end - run.start)
+            areas.push(Area { x0: start, y0: y, x1: end, y1: y + 1u64 })
+            counts.push(end - start)
         } else {
-            // Runs come in reading order, so `y0` never moves.
-            areas[at].x0 = std.num.min(areas[at].x0, run.start)
-            areas[at].x1 = std.num.max(areas[at].x1, run.end)
-            areas[at].y1 = run.y + 1
-            counts[at] = counts[at] + run.end - run.start
+            areas[at].x0 = std.num.min(areas[at].x0, start)
+            areas[at].x1 = std.num.max(areas[at].x1, end)
+            areas[at].y1 = y + 1u64
+            counts[at] = counts[at] + end - start
         }
     }
     let comps: Vec<ConnComp> = Vec.with_capacity(labels.count)
@@ -132,7 +459,25 @@ priv fn measure(labels: RunLabels) -> Vec<ConnComp> {
     comps
 }
 
+/// Follows `CompState.parent` to the root label with path halving.
+@inline
+priv fn find_state_root(mut states: Vec<CompState>, index: u32) -> u32 {
+    let i = index
+    let p = states[i.to_u64()].parent
+    if p == i {
+        return i
+    }
+    while p != i {
+        let gp = states[p.to_u64()].parent
+        states[i.to_u64()].parent = gp
+        i = gp
+        p = states[i.to_u64()].parent
+    }
+    i
+}
+
 /// Follows parents to the smallest index of a set, shortening the path on the way.
+@inline
 priv fn find_root(mut parent: Vec<u32>, index: u64) -> u64 {
     let i = index
     while parent[i].to_u64() != i {
@@ -142,6 +487,7 @@ priv fn find_root(mut parent: Vec<u32>, index: u64) -> u64 {
     i
 }
 
+@inline
 priv fn union(mut parent: Vec<u32>, a: u64, b: u64) {
     let root_a = find_root(mut parent, a)
     let root_b = find_root(mut parent, b)

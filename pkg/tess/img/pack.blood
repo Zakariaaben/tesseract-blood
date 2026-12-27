@@ -1,44 +1,129 @@
-// Kernel: pack_up_to compares 32 bytes at a time and turns the mask into one bitmap word.
+// Kernel: pack_up_to, pack_above, and pack_below compare 32 bytes at a time, swizzle each
+// 16-byte lane to reverse bit order without scalar reverse_bits, and rotate-16 into MSB-first words.
 // Reference: pkg/tess/img/pack_tests.blood#pack_by_pixel
-// Test: pkg/tess/img/pack_tests.blood#SIMD pack_up_to and pack_below match the per-pixel reference
+// Test: pkg/tess/img/pack_tests.blood#SIMD pack_up_to, pack_above, and pack_below match the per-pixel reference
 namespace tess.img
+
+/// Reverses the 16 bytes inside each 128-bit lane so `boolx32.bitmask(...).rotate_left(16)` places
+/// pixel 0 in bit 31 and pixel 31 in bit 0 without scalar bit-reversal.
+@inline
+priv fn pack_rev_indices() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    ])
+}
 
 /// Packs a row of gray pixels into bitmap words, leftmost pixel in the most significant bit: a
 /// bit is set where the pixel is at most `highest`. Padding bits come out clear.
 priv fn pack_up_to(mut words: [u32], row: [u8], highest: u8) {
+    let rev = pack_rev_indices()
     let limit = std.simd.u8x32.splat(highest)
-    for i in 0..words.len() {
-        let pixels = load_word(row, i * 32)
-        words[i] = mask_word(pixels <= limit) & leading_ones(row.len() - i * 32)
+    let full = std.num.min(words.len(), row.len() / 32u64)
+    let i: u64 = 0
+    while i + 4u64 <= full {
+        let base = i * 32u64
+        let p0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base), rev)
+        let p1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 32u64), rev)
+        let p2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 64u64), rev)
+        let p3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 96u64), rev)
+        words[i] = std.simd.boolx32.bitmask(p0 <= limit).rotate_left(16u32)
+        words[i + 1u64] = std.simd.boolx32.bitmask(p1 <= limit).rotate_left(16u32)
+        words[i + 2u64] = std.simd.boolx32.bitmask(p2 <= limit).rotate_left(16u32)
+        words[i + 3u64] = std.simd.boolx32.bitmask(p3 <= limit).rotate_left(16u32)
+        i += 4u64
+    }
+    while i < full {
+        let p = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, i * 32u64), rev)
+        words[i] = std.simd.boolx32.bitmask(p <= limit).rotate_left(16u32)
+        i += 1u64
+    }
+    while i < words.len() {
+        let at = i * 32u64
+        let pixels = std.simd.u8x32.swizzle(load_word(row, at), rev)
+        let rem = if at < row.len() { row.len() - at } else { 0u64 }
+        words[i] = std.simd.boolx32.bitmask(pixels <= limit).rotate_left(16u32) & leading_ones(rem)
+        i += 1u64
+    }
+}
+
+/// Packs a row of gray pixels into bitmap words where each bit is set when pixel `> threshold`.
+/// Padding bits come out clear.
+priv fn pack_above(mut words: [u32], row: [u8], threshold: u8) {
+    let rev = pack_rev_indices()
+    let limit = std.simd.u8x32.splat(threshold)
+    let full = std.num.min(words.len(), row.len() / 32u64)
+    let i: u64 = 0
+    while i + 4u64 <= full {
+        let base = i * 32u64
+        let p0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base), rev)
+        let p1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 32u64), rev)
+        let p2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 64u64), rev)
+        let p3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 96u64), rev)
+        words[i] = std.simd.boolx32.bitmask(p0 > limit).rotate_left(16u32)
+        words[i + 1u64] = std.simd.boolx32.bitmask(p1 > limit).rotate_left(16u32)
+        words[i + 2u64] = std.simd.boolx32.bitmask(p2 > limit).rotate_left(16u32)
+        words[i + 3u64] = std.simd.boolx32.bitmask(p3 > limit).rotate_left(16u32)
+        i += 4u64
+    }
+    while i < full {
+        let p = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, i * 32u64), rev)
+        words[i] = std.simd.boolx32.bitmask(p > limit).rotate_left(16u32)
+        i += 1u64
+    }
+    while i < words.len() {
+        let at = i * 32u64
+        let pixels = std.simd.u8x32.swizzle(load_word(row, at), rev)
+        let rem = if at < row.len() { row.len() - at } else { 0u64 }
+        words[i] = std.simd.boolx32.bitmask(pixels > limit).rotate_left(16u32) & leading_ones(rem)
+        i += 1u64
     }
 }
 
 /// Like `pack_up_to` with a limit per pixel: a bit is set where the pixel is below its limit.
 priv fn pack_below(mut words: [u32], row: [u8], limits: [u8]) {
-    for i in 0..words.len() {
-        let mask = mask_word(load_word(row, i * 32) < load_word(limits, i * 32))
-        words[i] = mask & leading_ones(row.len() - i * 32)
+    let rev = pack_rev_indices()
+    let full = std.num.min(words.len(), std.num.min(row.len(), limits.len()) / 32u64)
+    let i: u64 = 0
+    while i + 2u64 <= full {
+        let base = i * 32u64
+        let p0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base), rev)
+        let l0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(limits, base), rev)
+        let p1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base + 32u64), rev)
+        let l1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(limits, base + 32u64), rev)
+        words[i] = std.simd.boolx32.bitmask(p0 < l0).rotate_left(16u32)
+        words[i + 1u64] = std.simd.boolx32.bitmask(p1 < l1).rotate_left(16u32)
+        i += 2u64
+    }
+    while i < full {
+        let base = i * 32u64
+        let p = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, base), rev)
+        let l = std.simd.u8x32.swizzle(std.simd.u8x32.load(limits, base), rev)
+        words[i] = std.simd.boolx32.bitmask(p < l).rotate_left(16u32)
+        i += 1u64
+    }
+    while i < words.len() {
+        let at = i * 32u64
+        let p = std.simd.u8x32.swizzle(load_word(row, at), rev)
+        let l = std.simd.u8x32.swizzle(load_word(limits, at), rev)
+        let rem = if at < row.len() { row.len() - at } else { 0u64 }
+        words[i] = std.simd.boolx32.bitmask(p < l).rotate_left(16u32) & leading_ones(rem)
+        i += 1u64
     }
 }
 
 /// The 32 pixels from `at` on, padded with 255 past the end of the row.
 @inline
 priv fn load_word(row: [u8], at: u64) -> simd<u8, 32> {
-    if at + 32 <= row.len() {
+    if at + 32u64 <= row.len() {
         std.simd.u8x32.load(row, at)
     } else {
-        std.simd.u8x32.load_tail(row, at, 255)
+        std.simd.u8x32.load_tail(row, at, 255u8)
     }
 }
 
 /// The leading `pixels` bits of a word.
 @inline
 priv fn leading_ones(pixels: u64) -> u32 {
-    if pixels >= 32 { std.u32.MAX } else { ~(std.u32.MAX >> pixels.to_u32()) }
-}
-
-/// Lane 0 in the most significant bit.
-@inline
-priv fn mask_word(mask: simd<bool, 32>) -> u32 {
-    std.simd.boolx32.bitmask(mask).reverse_bits()
+    if pixels >= 32u64 { std.u32.MAX } else { ~(std.u32.MAX >> pixels.to_u32()) }
 }

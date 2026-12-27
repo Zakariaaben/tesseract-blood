@@ -379,10 +379,38 @@ priv fn binary_below(gray: GrayImage, limit: u32) -> BinaryImage {
         return out
     }
     let highest = (limit - 1).to_u8()
+    let width = gray.width.to_u64()
+    if width % 32u64 == 0u64 {
+        pack_up_to(mut out.words.view_of_mut(), gray.pixels.view_of(), highest)
+        return out
+    }
     let wpl = out.wpl.to_u64()
-    for y in 0..gray.height {
-        let dst_row = y.to_u64() * wpl
-        pack_up_to(mut out.words.slice_mut(dst_row, dst_row + wpl), gray.row(y), highest)
+    let pixels = gray.pixels.view_of()
+    for y in 0..gray.height.to_u64() {
+        let dst_row = y * wpl
+        let src_row = y * width
+        pack_up_to(mut out.words.slice_mut(dst_row, dst_row + wpl), pixels[src_row..src_row + width], highest)
+    }
+    out
+}
+
+/// Packs `gray > threshold` into a binary image.
+priv fn binary_above(gray: GrayImage, threshold: u8) -> BinaryImage {
+    let out = blank_binary(gray.width, gray.height)
+    if threshold == 255u8 {
+        return out
+    }
+    let width = gray.width.to_u64()
+    if width % 32u64 == 0u64 {
+        pack_above(mut out.words.view_of_mut(), gray.pixels.view_of(), threshold)
+        return out
+    }
+    let wpl = out.wpl.to_u64()
+    let pixels = gray.pixels.view_of()
+    for y in 0..gray.height.to_u64() {
+        let dst_row = y * wpl
+        let src_row = y * width
+        pack_above(mut out.words.slice_mut(dst_row, dst_row + wpl), pixels[src_row..src_row + width], threshold)
     }
     out
 }
@@ -573,6 +601,21 @@ priv fn copy_area(bin: BinaryImage, area: Area) -> BinaryImage {
     let width = area.x1 - area.x0
     let height = area.y1 - area.y0
     let out = blank_binary(width.to_u32(), height.to_u32())
+    if area.x0 % 32u64 == 0u64 {
+        let src_wpl = bin.wpl.to_u64()
+        let dst_wpl = out.wpl.to_u64()
+        let word_x0 = area.x0 / 32u64
+        for r in 0..height {
+            out.words.items.copy_from_slice(
+                r * dst_wpl,
+                bin.words,
+                (area.y0 + r) * src_wpl + word_x0,
+                dst_wpl,
+            )
+        }
+        clear_padding(mut out)
+        return out
+    }
     out.rasterop(
         0,
         0,

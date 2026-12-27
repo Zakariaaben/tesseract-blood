@@ -1,3 +1,8 @@
+// Kernel: gen_halftone_mask short-circuits on empty seeds, seedfill_binary skips rows without
+// adjacent foreground, joined_columns skips zero rows with std.simd.u32x8, and joined_rows writes
+// van Herk blocks directly into the destination buffer with hoisted join branches.
+// Reference: pkg/tess/img/fast_kernels_tests.blood#morph_scalar_reference
+// Test: pkg/tess/img/fast_kernels_tests.blood#fast morphology and seedfill kernels match scalar references
 namespace tess.img
 
 /// Passes after which `seedfill_binary` gives up, Leptonica's `MaxIters`.
@@ -105,7 +110,10 @@ pub fn morph_sequence(bin: BinaryImage, seq: str) -> BinaryImage fails { Error }
 pub fn seedfill_binary(seed: BinaryImage, mask: BinaryImage, connectivity: u8) -> BinaryImage
     requires connectivity == 4 || connectivity == 8
 {
-    let fill = Fill.new(seed)
+    if seed.is_zero() {
+        return blank_binary(seed.width, seed.height)
+    }
+    let fill = Fill.new(seed, mask)
     for _ in 0..SEEDFILL_MAX_PASSES {
         let grew_down = fill.pass(mask, connectivity == 8, .Down)
         let grew_up = fill.pass(mask, connectivity == 8, .Up)
@@ -150,7 +158,11 @@ pub fn gen_halftone_mask(bin: BinaryImage) -> BinaryImage {
     }
     // Only solid areas survive two rank-4 reductions and an opening; they seed the mask.
     let solid = halved(halved(bin, 4), 4)
-    let seed = expanded(open_brick(solid, 5, 5), 4)
+    let opened = open_brick(solid, 5, 5)
+    if opened.is_zero() {
+        return blank_binary(opened.width * 4u32, opened.height * 4u32)
+    }
+    let seed = expanded(opened, 4)
     seedfill_binary(seed, close_safe_brick(bin, 4, 4), 4)
 }
 
@@ -175,6 +187,21 @@ priv enum MorphStep {
 
 priv fn bordered(bin: BinaryImage, border: u32) -> BinaryImage {
     let out = blank_binary(bin.width + 2 * border, bin.height + 2 * border)
+    if border % 32u32 == 0u32 {
+        let src_wpl = bin.wpl.to_u64()
+        let dst_wpl = out.wpl.to_u64()
+        let word_inset = (border / 32u32).to_u64()
+        let row_inset = border.to_u64()
+        for y in 0..bin.height.to_u64() {
+            out.words.items.copy_from_slice(
+                (y + row_inset) * dst_wpl + word_inset,
+                bin.words,
+                y * src_wpl,
+                src_wpl,
+            )
+        }
+        return out
+    }
     let inset = border.to_i32()
     out.rasterop(inset, inset, bin.width.to_i32(), bin.height.to_i32(), .Src, bin, 0, 0)
     out
@@ -223,11 +250,6 @@ priv fn gathered(bin: BinaryImage, across: Reach, down: Reach, join: Join) -> Bi
     if rows.span() == 1 { level } else { joined_rows(level, rows, join) }
 }
 
-@inline
-priv fn joined(join: Join, a: u32, b: u32) -> u32 {
-    if join == .Any { a | b } else { a & b }
-}
-
 /// Joins horizontal neighbors a row at a time.
 ///
 /// The row moves right by `reach.before` pixels first, so that pixel `x` needs the `span` pixels
@@ -245,6 +267,9 @@ priv fn joined_columns(bin: BinaryImage, reach: Reach, join: Join) -> BinaryImag
     let out = blank_binary(bin.width, bin.height)
     for y in 0..bin.height.to_u64() {
         let row = bin.words.view_of()[y * wpl..(y + 1) * wpl]
+        if words_all_zero(row) {
+            continue
+        }
         std.slice.fill(mut line.slice_mut(0, lead_words), 0u32)
         shift_right(mut line.slice_mut(lead_words, used), row, lead_bits)
         let covered: u64 = 1
@@ -257,6 +282,27 @@ priv fn joined_columns(bin: BinaryImage, reach: Reach, join: Join) -> BinaryImag
     }
     clear_padding(mut out)
     out
+}
+
+/// Returns `true` if every word in `words` is zero, checking 8 words at a time in SIMD.
+@inline
+priv fn words_all_zero(words: [u32]) -> bool {
+    let n = words.len()
+    let zero8 = std.simd.u32x8.splat(0u32)
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        if !std.simd.boolx8.all(std.simd.u32x8.load_slice(words, i) == zero8) {
+            return false
+        }
+        i += 8u64
+    }
+    while i < n {
+        if words[i] != 0u32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 /// Writes `row` moved right by `bits < 32` pixels, which takes one more word.
@@ -280,9 +326,16 @@ priv fn join_ahead(mut out: [u32], row: [u32], ahead: u64, join: Join) {
     let here = row[0..n]
     let near = row[skip..skip + n]
     let far = row[skip + 1..skip + 1 + n]
-    for i in 0..n {
-        let other = (near[i] << shift) | ((far[i] >> 1) >> (31 - shift))
-        out[i] = joined(join, here[i], other)
+    if join == .Any {
+        for i in 0..n {
+            let other = (near[i] << shift) | ((far[i] >> 1) >> (31 - shift))
+            out[i] = here[i] | other
+        }
+    } else {
+        for i in 0..n {
+            let other = (near[i] << shift) | ((far[i] >> 1) >> (31 - shift))
+            out[i] = here[i] & other
+        }
     }
 }
 
@@ -300,29 +353,93 @@ priv fn joined_rows(bin: BinaryImage, reach: Reach, join: Join) -> BinaryImage {
         return bin.clone()
     }
     let lead = reach.before.to_u64()
-    let identity = if join == .Any { 0u32 } else { std.u32.MAX }
+    let out = blank_binary(bin.width, bin.height)
     // `tails[k]` joins the first block's rows from `k` on.
     let tails: Vec<u32> = Vec.filled(span * wpl, 0u32)
-    let run: Vec<u32> = Vec.filled(wpl, identity)
-    let words: Vec<u32> = Vec.with_capacity(height * wpl)
-    let line: Vec<u32> = Vec.filled(wpl, 0u32)
+    let run: Vec<u32> = Vec.filled(wpl, 0u32)
     let first: u64 = 0
     while first < height {
-        std.slice.fill(mut run.view_of_mut(), identity)
-        for back in 0..span {
-            let k = span - 1 - back
-            join_row(mut run, bin, first + k, lead, join)
-            tails.items.copy_from_slice(k * wpl, run, 0, wpl)
+        let last_k = span - 1u64
+        copy_or_zero_row(mut tails.slice_mut(last_k * wpl, span * wpl), bin, first + last_k, lead)
+        for back in 1..span {
+            let k = span - 1u64 - back
+            join_from_prev(
+                mut tails,
+                k * wpl,
+                (k + 1u64) * wpl,
+                wpl,
+                bin,
+                first + k,
+                lead,
+                join,
+            )
         }
-        std.slice.fill(mut run.view_of_mut(), identity)
-        for k in 0..std.num.min(span, height - first) {
-            join_words(mut line.view_of_mut(), tails.view_of()[k * wpl..(k + 1) * wpl], run, join)
-            append_words(mut words, line)
-            join_row(mut run, bin, first + span + k, lead, join)
+        let block_rows = std.num.min(span, height - first)
+        out.words.items.copy_from_slice(first * wpl, tails, 0, wpl)
+        if block_rows > 1u64 {
+            copy_or_zero_row(mut run.view_of_mut(), bin, first + span, lead)
+            for k in 1..block_rows {
+                let row_off = (first + k) * wpl
+                join_words(
+                    mut out.words.slice_mut(row_off, row_off + wpl),
+                    tails.view_of()[k * wpl..(k + 1u64) * wpl],
+                    run.view_of(),
+                    join,
+                )
+                if k + 1u64 < block_rows {
+                    join_row(mut run, bin, first + span + k, lead, join)
+                }
+            }
         }
         first += span
     }
-    BinaryImage { width: bin.width, height: bin.height, wpl: bin.wpl, words: move words }
+    out
+}
+
+/// Copies row `y - lead` of `bin` into `dst`, or zeroes `dst` if outside the image.
+priv fn copy_or_zero_row(mut dst: [u32], bin: BinaryImage, y: u64, lead: u64) {
+    if y < lead || y - lead >= bin.height.to_u64() {
+        std.slice.fill(mut dst, 0u32)
+        return
+    }
+    let wpl = bin.wpl.to_u64()
+    let start = (y - lead) * wpl
+    let _ = std.slice.copy_from(mut dst, bin.words.view_of()[start..start + dst.len()])
+}
+
+/// Sets `tails[dst_off..dst_off + wpl]` to `tails[prev_off..prev_off + wpl]` joined with row
+/// `y - lead` of `bin` (background outside the image).
+priv fn join_from_prev(
+    mut tails: Vec<u32>,
+    dst_off: u64,
+    prev_off: u64,
+    wpl: u64,
+    bin: BinaryImage,
+    y: u64,
+    lead: u64,
+    join: Join,
+) {
+    if y < lead || y - lead >= bin.height.to_u64() {
+        if join == .All {
+            std.slice.fill(mut tails.slice_mut(dst_off, dst_off + wpl), 0u32)
+        } else {
+            for i in 0..wpl {
+                tails[dst_off + i] = tails[prev_off + i]
+            }
+        }
+        return
+    }
+    let src_start = (y - lead) * wpl
+    let src = bin.words.view_of()[src_start..src_start + wpl]
+    if join == .Any {
+        for i in 0..wpl {
+            tails[dst_off + i] = tails[prev_off + i] | src[i]
+        }
+    } else {
+        for i in 0..wpl {
+            tails[dst_off + i] = tails[prev_off + i] & src[i]
+        }
+    }
 }
 
 /// Joins `run` with row `y - lead` of the image, which is background outside of it.
@@ -335,8 +452,14 @@ priv fn join_row(mut run: Vec<u32>, bin: BinaryImage, y: u64, lead: u64, join: J
     }
     let start = (y - lead) * bin.wpl.to_u64()
     let row = bin.words.view_of()[start..start + run.len()]
-    for i in 0..row.len() {
-        run[i] = joined(join, run[i], row[i])
+    if join == .Any {
+        for i in 0..row.len() {
+            run[i] = run[i] | row[i]
+        }
+    } else {
+        for i in 0..row.len() {
+            run[i] = run[i] & row[i]
+        }
     }
 }
 
@@ -345,8 +468,14 @@ priv fn join_words(mut out: [u32], a: [u32], b: [u32], join: Join) {
     let n = out.len()
     let left = a[0..n]
     let right = b[0..n]
-    for i in 0..n {
-        out[i] = joined(join, left[i], right[i])
+    if join == .Any {
+        for i in 0..n {
+            out[i] = left[i] | right[i]
+        }
+    } else {
+        for i in 0..n {
+            out[i] = left[i] & right[i]
+        }
     }
 }
 
@@ -357,19 +486,30 @@ priv struct Fill {
     pub passes: u64
     /// For every row, the pass that last changed it, counting from 1.
     pub changed_in: Vec<u64>
+    /// Whether the active words `0..cols` of each row currently contain any set bit.
+    pub has_ink: Vec<bool>
     /// Copy of the row that was visited before the current one, with a zero word at both ends.
     pub near: Vec<u32>
     /// The current row before filling along it.
     pub entered: Vec<u32>
 }
 
-priv fn Fill.new(seed: BinaryImage) -> Fill {
+priv fn Fill.new(seed: BinaryImage, mask: BinaryImage) -> Fill {
+    let height = seed.height.to_u64()
+    let wpl = seed.wpl.to_u64()
+    let cols = std.num.min(seed.wpl, mask.wpl).to_u64()
+    let has_ink: Vec<bool> = Vec.filled(height, false)
+    let words = seed.words.view_of()
+    for y in 0..height {
+        has_ink[y] = !words_all_zero(words[y * wpl..y * wpl + cols])
+    }
     Fill {
         image: seed.clone(),
         passes: 0,
-        changed_in: Vec.filled(seed.height.to_u64(), 0u64),
-        near: Vec.filled(seed.wpl.to_u64() + 2, 0u32),
-        entered: Vec.filled(seed.wpl.to_u64(), 0u32),
+        changed_in: Vec.filled(height, 0u64),
+        has_ink: move has_ink,
+        near: Vec.filled(wpl + 2, 0u32),
+        entered: Vec.filled(wpl, 0u32),
     }
 }
 
@@ -379,32 +519,48 @@ priv fn Fill.new(seed: BinaryImage) -> Fill {
 /// an `.Up` pass the other way round. Within a word the fill always runs to completion.
 ///
 /// Filling a row again from the same neighbors changes nothing, so a row is skipped if neither it
-/// nor the row it takes pixels from has changed since the last pass in the same direction.
+/// nor the row it takes pixels from has changed since the last pass in the same direction, or if
+/// neither row has any active foreground pixels.
 priv fn Fill.pass(mut fill: Fill, mask: BinaryImage, diagonal: bool, direction: FillDirection) -> bool {
     let rows = std.num.min(fill.image.height, mask.height).to_u64()
     let cols = std.num.min(fill.image.wpl, mask.wpl).to_u64()
     let wpl = fill.image.wpl.to_u64()
+    let mask_wpl = mask.wpl.to_u64()
     let down = direction == .Down
+    // The row's visible words are those of the image; the last one may end in padding.
+    let visible = span_mask(cols - 1, 0, fill.image.width.to_u64())
     fill.passes += 1
     let changed = false
     for r in 0..rows {
         let y = if down { r } else { rows - 1 - r }
         let near_y = if r == 0 { y } else if down { y - 1 } else { y + 1 }
+        let near_has = r > 0 && fill.has_ink[near_y]
+        if !fill.has_ink[y] && !near_has {
+            continue
+        }
         let is_settled = fill.changed_in[y] + 2 <= fill.passes && fill.changed_in[near_y] + 2 <= fill.passes
         if fill.passes > 2 && is_settled { continue }
 
-        if r > 0 {
-            fill.near.items.copy_from_slice(1, fill.image.words, near_y * wpl, cols)
-        } else {
-            std.slice.fill(mut fill.near.view_of_mut(), 0u32)
-        }
-        let row = fill.image.words.slice_mut(y * wpl, y * wpl + cols)
-        let start = y * mask.wpl.to_u64()
+        let start = y * mask_wpl
         let allowed = mask.words.view_of()[start..start + cols]
-        enter_row(mut fill.entered.slice_mut(0, cols), row, fill.near.view_of()[0..cols + 2], allowed, diagonal)
-        // The row's visible words are those of the image; the last one may end in padding.
-        let visible = span_mask(cols - 1, 0, fill.image.width.to_u64())
-        match fill_row(mut row, fill.entered, allowed, direction, visible) {
+        let res = if !diagonal {
+            if down {
+                fill_row_4_down(mut fill.image.words, y * wpl, near_y * wpl, near_has, allowed, visible)
+            } else {
+                fill_row_4_up(mut fill.image.words, y * wpl, near_y * wpl, near_has, allowed, visible)
+            }
+        } else {
+            if near_has {
+                fill.near.items.copy_from_slice(1, fill.image.words, near_y * wpl, cols)
+            } else {
+                std.slice.fill(mut fill.near.slice_mut(1, cols + 1), 0u32)
+            }
+            let row = fill.image.words.slice_mut(y * wpl, y * wpl + cols)
+            enter_row(mut fill.entered.slice_mut(0, cols), row, fill.near.view_of()[0..cols + 2], allowed, true)
+            fill_row(mut row, fill.entered, allowed, direction, visible)
+        }
+        fill.has_ink[y] = res.1
+        match res.0 {
             .None => {}
             .Padding => fill.changed_in[y] = fill.passes,
             .Pixels => {
@@ -414,6 +570,148 @@ priv fn Fill.pass(mut fill: Fill, mask: BinaryImage, diagonal: bool, direction: 
         }
     }
     changed
+}
+
+/// Fused single-pass 4-connected `.Down` row fill (no `near` copy or `entered` buffer).
+priv fn fill_row_4_down(
+    mut words: Vec<u32>,
+    row_off: u64,
+    near_off: u64,
+    has_near: bool,
+    allowed: [u32],
+    visible: u32,
+) -> (RowChange, bool) {
+    let n = allowed.len()
+    let last = n - 1u64
+    let carry: u32 = 0
+    let changed: u32 = 0
+    let any_nz: u32 = 0
+    if has_near {
+        for i in 0..last {
+            let open = allowed[i]
+            let old = words[row_off + i]
+            let word = (old | words[near_off + i] | carry) & open
+            if word != 0u32 && word != open {
+                word = flood_word(word, open)
+            }
+            any_nz = any_nz | word
+            carry = word << 31u32
+            changed = changed | (word ^ old)
+            words[row_off + i] = word
+        }
+        let open = allowed[last]
+        let old = words[row_off + last]
+        let word = (old | words[near_off + last] | carry) & open
+        if word != 0u32 && word != open {
+            word = flood_word(word, open)
+        }
+        any_nz = any_nz | word
+        let changed_last = word ^ old
+        words[row_off + last] = word
+        return row_change_result(changed, changed_last, visible, any_nz)
+    }
+    for i in 0..last {
+        let open = allowed[i]
+        let old = words[row_off + i]
+        let word = (old | carry) & open
+        if word != 0u32 && word != open {
+            word = flood_word(word, open)
+        }
+        any_nz = any_nz | word
+        carry = word << 31u32
+        changed = changed | (word ^ old)
+        words[row_off + i] = word
+    }
+    let open = allowed[last]
+    let old = words[row_off + last]
+    let word = (old | carry) & open
+    if word != 0u32 && word != open {
+        word = flood_word(word, open)
+    }
+    any_nz = any_nz | word
+    let changed_last = word ^ old
+    words[row_off + last] = word
+    row_change_result(changed, changed_last, visible, any_nz)
+}
+
+/// Fused single-pass 4-connected `.Up` row fill (right-to-left, no `near` copy or `entered` buffer).
+priv fn fill_row_4_up(
+    mut words: Vec<u32>,
+    row_off: u64,
+    near_off: u64,
+    has_near: bool,
+    allowed: [u32],
+    visible: u32,
+) -> (RowChange, bool) {
+    let n = allowed.len()
+    let last = n - 1u64
+    let carry: u32 = 0
+    let changed: u32 = 0
+    let any_nz: u32 = 0
+    if has_near {
+        let open_last = allowed[last]
+        let old_last = words[row_off + last]
+        let word_last = (old_last | words[near_off + last]) & open_last
+        if word_last != 0u32 && word_last != open_last {
+            word_last = flood_word(word_last, open_last)
+        }
+        any_nz = any_nz | word_last
+        carry = word_last >> 31u32
+        let changed_last = word_last ^ old_last
+        words[row_off + last] = word_last
+        let i = last
+        while i > 0u64 {
+            i -= 1u64
+            let open = allowed[i]
+            let old = words[row_off + i]
+            let word = (old | words[near_off + i] | carry) & open
+            if word != 0u32 && word != open {
+                word = flood_word(word, open)
+            }
+            any_nz = any_nz | word
+            carry = word >> 31u32
+            changed = changed | (word ^ old)
+            words[row_off + i] = word
+        }
+        return row_change_result(changed, changed_last, visible, any_nz)
+    }
+    let open_last = allowed[last]
+    let old_last = words[row_off + last]
+    let word_last = old_last & open_last
+    if word_last != 0u32 && word_last != open_last {
+        word_last = flood_word(word_last, open_last)
+    }
+    any_nz = any_nz | word_last
+    carry = word_last >> 31u32
+    let changed_last = word_last ^ old_last
+    words[row_off + last] = word_last
+    let i = last
+    while i > 0u64 {
+        i -= 1u64
+        let open = allowed[i]
+        let old = words[row_off + i]
+        let word = (old | carry) & open
+        if word != 0u32 && word != open {
+            word = flood_word(word, open)
+        }
+        any_nz = any_nz | word
+        carry = word >> 31u32
+        changed = changed | (word ^ old)
+        words[row_off + i] = word
+    }
+    row_change_result(changed, changed_last, visible, any_nz)
+}
+
+@inline
+priv fn row_change_result(changed: u32, changed_last: u32, visible: u32, any_nz: u32) -> (RowChange, bool) {
+    let kind: RowChange = if changed != 0u32 || (changed_last & visible) != 0u32 {
+        .Pixels
+    } else if changed_last != 0u32 {
+        .Padding
+    } else {
+        .None
+    }
+    (kind, any_nz != 0u32)
 }
 
 /// What a fill changed in a row. Padding can fill when the mask is wider than the seed.
@@ -440,14 +738,15 @@ priv fn enter_row(mut entered: [u32], row: [u32], near: [u32], allowed: [u32], d
     }
 }
 
-/// Fills along a row, one word after the other, and stores the result in `row`.
+/// Fills along a row, one word after the other, stores the result in `row`, and returns the
+/// change kind plus whether any word in `row` is non-zero after the fill.
 priv fn fill_row(
     mut row: [u32],
     entered: [u32],
     allowed: [u32],
     direction: FillDirection,
     visible: u32,
-) -> RowChange {
+) -> (RowChange, bool) {
     let n = row.len()
     let open = allowed[0..n]
     let start = entered[0..n]
@@ -456,24 +755,27 @@ priv fn fill_row(
     let carry: u32 = 0
     let changed: u32 = 0
     let changed_last: u32 = 0
+    let any_nz: u32 = 0
     for c in 0..n {
         let i = if down { c } else { n - 1 - c }
         let word = start[i] | (carry & open[i])
         if word != 0 {
             word = flood_word(word, open[i])
         }
+        any_nz = any_nz | word
         carry = if down { word << 31 } else { word >> 31 }
         let diff = word ^ row[i]
         if i + 1 == n { changed_last = diff } else { changed = changed | diff }
         row[i] = word
     }
-    if changed != 0 || changed_last & visible != 0 {
+    let kind: RowChange = if changed != 0 || changed_last & visible != 0 {
         .Pixels
     } else if changed_last != 0 {
         .Padding
     } else {
         .None
     }
+    (kind, any_nz != 0u32)
 }
 
 /// Completes every run of `open` that contains a pixel of `word`, which lies within `open`.

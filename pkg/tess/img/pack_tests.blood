@@ -1,6 +1,6 @@
 namespace tess.img
 
-/// Scalar per-pixel reference for `pack_up_to` and `pack_below`.
+/// Scalar per-pixel reference for `pack_up_to`, `pack_above`, and `pack_below`.
 priv fn pack_by_pixel(row: [u8], limits: [u8], inclusive: bool) -> Vec<u32> {
     let wpl = (row.len() + 31) / 32
     let words: Vec<u32> = Vec.filled(wpl, 0u32)
@@ -13,8 +13,20 @@ priv fn pack_by_pixel(row: [u8], limits: [u8], inclusive: bool) -> Vec<u32> {
     words
 }
 
-test "SIMD pack_up_to and pack_below match the per-pixel reference" {
-    let widths: [u64; 12] = [0, 1, 2, 7, 15, 31, 32, 33, 63, 64, 65, 137]
+/// Scalar per-pixel reference for `pack_above` (`row[x] > threshold`).
+priv fn pack_above_by_pixel(row: [u8], threshold: u8) -> Vec<u32> {
+    let wpl = (row.len() + 31) / 32
+    let words: Vec<u32> = Vec.filled(wpl, 0u32)
+    for x in 0..row.len() {
+        if row[x] > threshold {
+            words[x / 32] = words[x / 32] | (0x8000_0000u32 >> (x & 31).to_u32())
+        }
+    }
+    words
+}
+
+test "SIMD pack_up_to, pack_above, and pack_below match the per-pixel reference" {
+    let widths: [u64; 14] = [0, 1, 2, 7, 15, 31, 32, 33, 63, 64, 65, 128, 137, 259]
     let thresholds: [u8; 6] = [0u8, 1u8, 127u8, 128u8, 254u8, 255u8]
     for width in widths {
         let row: Vec<u8> = Vec.with_capacity(width)
@@ -31,12 +43,31 @@ test "SIMD pack_up_to and pack_below match the per-pixel reference" {
             let flat = Vec.filled(width, highest)
             let expected = pack_by_pixel(row.view_of(), flat.view_of(), true)
             assert got == expected
+
+            let got_above: Vec<u32> = Vec.filled(wpl, 0xFFFF_FFFFu32)
+            pack_above(mut got_above.view_of_mut(), row.view_of(), highest)
+            let expected_above = pack_above_by_pixel(row.view_of(), highest)
+            assert got_above == expected_above
         }
 
         let got_below: Vec<u32> = Vec.filled(wpl, 0xFFFF_FFFFu32)
         pack_below(mut got_below.view_of_mut(), row.view_of(), limits.view_of())
         let expected_below = pack_by_pixel(row.view_of(), limits.view_of(), false)
         assert got_below == expected_below
+    }
+
+    // Verify `binary_above` matches `binary_below(threshold + 1).invert()` for aligned and unaligned widths.
+    for width in [31u32, 32u32, 64u32, 97u32] {
+        let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * 5u64)
+        for i in 0..width.to_u64() * 5u64 {
+            pixels.push(((i * 41 + 9) & 255).to_u8())
+        }
+        let gray = GrayImage { width, height: 5u32, pixels: move pixels }
+        for threshold in [0u8, 127u8, 254u8, 255u8] {
+            let got = binary_above(gray, threshold)
+            let expected = binary_below(gray, threshold.to_u32() + 1u32).invert()
+            assert got.words == expected.words
+        }
     }
 }
 
