@@ -1,3 +1,6 @@
+// Kernel: Reader bulk vector decoders (next_i8_array, next_i8_vec, next_i32_vec, next_f32_vec, next_f64_vec) use std.simd 256-bit loads and stores on little-endian streams.
+// Reference: pkg/tess/data/data_tests.blood#ref_decode_i8_slice
+// Test: pkg/tess/data/data_tests.blood#reader SIMD bulk decoders match scalar references across aligned, tail, and big-endian inputs
 namespace tess.data
 
 /// Maximum vector length accepted by Tesseract `TFile::DeSerialize(std::vector<T>)`.
@@ -12,141 +15,172 @@ pub const MAX_MATRIX_ELEMENTS: u64 = 100_000_000
 /// Endian-aware zero-allocation cursor over a borrowed byte slice, matching `tesseract::TFile`.
 @derive(Copy)
 pub struct Reader {
-    priv inner: std.bytes.Reader
+    priv bytes: [u8]
+    priv pos: u64
     priv big_endian: bool
 }
 
 /// Creates a little-endian `Reader` at byte 0 of `bytes`.
+@inline
 pub fn Reader.new(bytes: [u8]) -> Reader {
-    Reader { inner: std.bytes.Reader.new(bytes), big_endian: false }
+    Reader { bytes, pos: 0, big_endian: false }
 }
 
 /// Creates a `Reader` with an explicit byte order (`big_endian == true` matches `TFile::swap_`).
+@inline
 pub fn Reader.with_endian(bytes: [u8], big_endian: bool) -> Reader {
-    Reader { inner: std.bytes.Reader.new(bytes), big_endian }
+    Reader { bytes, pos: 0, big_endian }
 }
 
 /// Returns whether multi-byte scalars are decoded in big-endian order.
+@inline
 pub fn Reader.is_big_endian(r: Reader) -> bool {
     r.big_endian
 }
 
 /// Updates the byte order used for multi-byte scalar reads.
+@inline
 pub fn Reader.set_big_endian(mut r: Reader, big_endian: bool) {
     r.big_endian = big_endian
 }
 
 /// Current byte offset in the stream.
+@inline
 pub fn Reader.pos(r: Reader) -> u64 {
-    r.inner.pos()
+    r.pos
 }
 
 /// Number of unread bytes remaining.
+@inline
 pub fn Reader.remaining(r: Reader) -> u64 {
-    r.inner.remaining()
+    r.bytes.len() - r.pos
 }
 
 /// True when no unread bytes remain.
+@inline
 pub fn Reader.is_empty(r: Reader) -> bool {
-    r.inner.is_empty()
+    r.pos >= r.bytes.len()
 }
 
 /// Skips `count` bytes, failing `UnexpectedEof` without advancing if fewer bytes remain.
+@inline
 pub fn Reader.skip(mut r: Reader, count: u64) fails { Error } {
-    if count > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: count }
+    let pos = r.pos
+    if count > r.bytes.len() - pos {
+        fail .UnexpectedEof { at: pos, needed: count }
     }
-    let _ = r.inner.take(count)
+    r.pos = pos + count
 }
 
 /// Reads a single unsigned byte.
+@inline
 pub fn Reader.next_u8(mut r: Reader) -> u8 fails { Error } {
-    let .Some(v) = r.inner.u8() else {
-        fail .UnexpectedEof { at: r.pos(), needed: 1 }
+    let pos = r.pos
+    if pos >= r.bytes.len() {
+        fail .UnexpectedEof { at: pos, needed: 1 }
     }
+    let v = r.bytes[pos]
+    r.pos = pos + 1
     v
 }
 
 /// Reads a single signed byte.
+@inline
 pub fn Reader.next_i8(mut r: Reader) -> i8 fails { Error } {
     r.next_u8()?.to_i8()
 }
 
 /// Reads a `u16` in the stream's configured byte order.
+@inline
 pub fn Reader.next_u16(mut r: Reader) -> u16 fails { Error } {
-    let opt = if r.big_endian { r.inner.u16_be() } else { r.inner.u16_le() }
-    let .Some(v) = opt else {
-        fail .UnexpectedEof { at: r.pos(), needed: 2 }
+    let pos = r.pos
+    if r.bytes.len() - pos < 2 {
+        fail .UnexpectedEof { at: pos, needed: 2 }
     }
-    v
+    let raw = r.bytes[pos].to_u16() | (r.bytes[pos + 1].to_u16() << 8)
+    r.pos = pos + 2
+    if r.big_endian { raw.swap_bytes() } else { raw }
 }
 
 /// Reads an `i16` in the stream's configured byte order.
+@inline
 pub fn Reader.next_i16(mut r: Reader) -> i16 fails { Error } {
     r.next_u16()?.to_i16()
 }
 
 /// Reads a `u32` in the stream's configured byte order.
+@inline
 pub fn Reader.next_u32(mut r: Reader) -> u32 fails { Error } {
-    let opt = if r.big_endian { r.inner.u32_be() } else { r.inner.u32_le() }
-    let .Some(v) = opt else {
-        fail .UnexpectedEof { at: r.pos(), needed: 4 }
+    let pos = r.pos
+    if r.bytes.len() - pos < 4 {
+        fail .UnexpectedEof { at: pos, needed: 4 }
     }
-    v
+    let raw = std.bytes.load_u32_le(r.bytes, pos)
+    r.pos = pos + 4
+    if r.big_endian { raw.swap_bytes() } else { raw }
 }
 
 /// Reads an `i32` in the stream's configured byte order.
+@inline
 pub fn Reader.next_i32(mut r: Reader) -> i32 fails { Error } {
     r.next_u32()?.to_i32()
 }
 
 /// Reads a `u64` in the stream's configured byte order.
+@inline
 pub fn Reader.next_u64(mut r: Reader) -> u64 fails { Error } {
-    let opt = if r.big_endian { r.inner.u64_be() } else { r.inner.u64_le() }
-    let .Some(v) = opt else {
-        fail .UnexpectedEof { at: r.pos(), needed: 8 }
+    let pos = r.pos
+    if r.bytes.len() - pos < 8 {
+        fail .UnexpectedEof { at: pos, needed: 8 }
     }
-    v
+    let raw = std.bytes.load_u64_le(r.bytes, pos)
+    r.pos = pos + 8
+    if r.big_endian { raw.swap_bytes() } else { raw }
 }
 
 /// Reads an `i64` in the stream's configured byte order.
+@inline
 pub fn Reader.next_i64(mut r: Reader) -> i64 fails { Error } {
     r.next_u64()?.to_i64()
 }
 
 /// Reads an IEEE-754 `f32` in the stream's configured byte order.
+@inline
 pub fn Reader.next_f32(mut r: Reader) -> f32 fails { Error } {
     std.f32.from_bits(r.next_u32()?)
 }
 
 /// Reads an IEEE-754 `f64` in the stream's configured byte order.
+@inline
 pub fn Reader.next_f64(mut r: Reader) -> f64 fails { Error } {
     std.f64.from_bits(r.next_u64()?)
 }
 
 /// Borrows the next `count` raw bytes from the underlying slice.
+@inline
 pub fn Reader.next_bytes(mut r: Reader, count: u64) -> [u8] fails { Error } {
-    let .Some(slice) = r.inner.take(count) else {
-        fail .UnexpectedEof { at: r.pos(), needed: count }
+    let pos = r.pos
+    if count > r.bytes.len() - pos {
+        fail .UnexpectedEof { at: pos, needed: count }
     }
-    slice
+    let end = pos + count
+    r.pos = end
+    r.bytes[pos..end]
 }
 
 /// Reads a length-prefixed (`u32`) byte slice (matching `TFile::DeSerialize(std::string)`).
+@inline
 pub fn Reader.next_len_bytes(mut r: Reader) -> [u8] fails { Error } {
     let len = r.next_u32()?.to_u64()
-    if len > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: len }
-    }
     r.next_bytes(len)?
 }
 
 /// Reads a length-prefixed (`u32`) UTF-8 string.
 pub fn Reader.next_str(mut r: Reader) -> str fails { Error } {
-    let start = r.pos()
+    let start = r.pos
     let raw = r.next_len_bytes()?
     try {
-        std.text.from_utf8_slice(raw)?
+        std.bytes.to_str(raw)?
     } catch {
         std.Malformed { .. } => fail .InvalidUtf8 { at: start }
     }
@@ -158,12 +192,28 @@ pub fn Reader.next_f32_vec(mut r: Reader) -> Vec<f32> fails { Error } {
     if count > MAX_VECTOR_ELEMENTS {
         fail .SizeLimitExceeded { count, max: MAX_VECTOR_ELEMENTS }
     }
-    if count * 4 > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: count * 4 }
+    let raw = r.next_bytes(count * 4)?
+    if count == 0 {
+        return []
     }
-    let out: Vec<f32> = Vec.with_capacity(count)
-    for _ in 0..count {
-        out.push(r.next_f32()?)
+    let out: Vec<f32> = Vec.filled(count, 0.0f32)
+    {
+        let dst = out.view_of_mut()
+        if !r.big_endian {
+            let i: u64 = 0
+            while i + 8 <= count {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load(raw, i * 4), mut dst, i)
+                i += 8
+            }
+            while i < count {
+                dst[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+                i += 1
+            }
+        } else {
+            for i in 0..count {
+                dst[i] = std.f32.from_bits(std.bytes.load_u32_be(raw, i * 4))
+            }
+        }
     }
     out
 }
@@ -174,12 +224,28 @@ pub fn Reader.next_f64_vec(mut r: Reader) -> Vec<f64> fails { Error } {
     if count > MAX_VECTOR_ELEMENTS {
         fail .SizeLimitExceeded { count, max: MAX_VECTOR_ELEMENTS }
     }
-    if count * 8 > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: count * 8 }
+    let raw = r.next_bytes(count * 8)?
+    if count == 0 {
+        return []
     }
-    let out: Vec<f64> = Vec.with_capacity(count)
-    for _ in 0..count {
-        out.push(r.next_f64()?)
+    let out: Vec<f64> = Vec.filled(count, 0.0f64)
+    {
+        let dst = out.view_of_mut()
+        if !r.big_endian {
+            let i: u64 = 0
+            while i + 4 <= count {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load(raw, i * 8), mut dst, i)
+                i += 4
+            }
+            while i < count {
+                dst[i] = std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))
+                i += 1
+            }
+        } else {
+            for i in 0..count {
+                dst[i] = std.f64.from_bits(std.bytes.load_u64_be(raw, i * 8))
+            }
+        }
     }
     out
 }
@@ -190,12 +256,28 @@ pub fn Reader.next_i32_vec(mut r: Reader) -> Vec<i32> fails { Error } {
     if count > MAX_VECTOR_ELEMENTS {
         fail .SizeLimitExceeded { count, max: MAX_VECTOR_ELEMENTS }
     }
-    if count * 4 > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: count * 4 }
+    let raw = r.next_bytes(count * 4)?
+    if count == 0 {
+        return []
     }
-    let out: Vec<i32> = Vec.with_capacity(count)
-    for _ in 0..count {
-        out.push(r.next_i32()?)
+    let out: Vec<i32> = Vec.filled(count, 0i32)
+    {
+        let dst = out.view_of_mut()
+        if !r.big_endian {
+            let i: u64 = 0
+            while i + 8 <= count {
+                std.simd.i32x8.store_slice(std.simd.i32x8.load(raw, i * 4), mut dst, i)
+                i += 8
+            }
+            while i < count {
+                dst[i] = std.bytes.load_i32_le(raw, i * 4)
+                i += 1
+            }
+        } else {
+            for i in 0..count {
+                dst[i] = std.bytes.load_i32_be(raw, i * 4)
+            }
+        }
     }
     out
 }
@@ -206,53 +288,48 @@ pub fn Reader.next_i8_vec(mut r: Reader) -> Vec<i8> fails { Error } {
     if count > MAX_VECTOR_ELEMENTS {
         fail .SizeLimitExceeded { count, max: MAX_VECTOR_ELEMENTS }
     }
-    if count > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: count }
-    }
-    let bytes = r.next_bytes(count)?
-    let out: Vec<i8> = Vec.with_capacity(count)
-    for b in bytes {
-        out.push(b.to_i8())
-    }
-    out
+    decode_i8_slice(r.next_bytes(count)?)
 }
 
 /// Reads `count` raw `i8` values without a length prefix.
 pub fn Reader.next_i8_array(mut r: Reader, count: u64) -> Vec<i8> fails { Error } {
-    if count > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed: count }
+    decode_i8_slice(r.next_bytes(count)?)
+}
+
+priv fn decode_i8_slice(raw: [u8]) -> Vec<i8> {
+    let count = raw.len()
+    if count == 0 {
+        return []
     }
-    let bytes = r.next_bytes(count)?
-    let out: Vec<i8> = Vec.with_capacity(count)
-    for b in bytes {
-        out.push(b.to_i8())
+    let out: Vec<i8> = Vec.filled(count, 0i8)
+    {
+        let dst = out.view_of_mut()
+        let i: u64 = 0
+        while i + 32 <= count {
+            std.simd.i8x32.store_slice(std.simd.i8x32.load(raw, i), mut dst, i)
+            i += 32
+        }
+        while i < count {
+            dst[i] = raw[i].to_i8()
+            i += 1
+        }
     }
     out
 }
 
 /// Reads the next `\n`-terminated line (excluding trailing `\r`/`\n`), matching `TFile::FGets`.
 /// Returns `.None` at EOF.
+@inline
 pub fn Reader.next_line_bytes(mut r: Reader) -> Option<[u8]> {
-    if r.is_empty() {
+    let pos = r.pos
+    let n = r.bytes.len()
+    if pos >= n {
         return .None
     }
-    let start = r.pos()
-    let line_end = start
-    let advance: u64 = 0
-    {
-        let all = r.inner.view_of()
-        let n = all.len()
-        let i = start
-        while i < n && all[i] != '\n' {
-            i += 1
-        }
-        advance = if i < n { i - start + 1 } else { n - start }
-        line_end = if i > start && all[i - 1] == '\r' { i - 1 } else { i }
-    }
-    let .Some(taken) = r.inner.take(advance) else {
-        return .None
-    }
-    .Some(taken[0..line_end - start])
+    let nl = std.bytes.find_byte(r.bytes, pos, n, '\n')
+    r.pos = if nl < n { nl + 1 } else { n }
+    let line_end = if nl > pos && r.bytes[nl - 1] == '\r' { nl - 1 } else { nl }
+    .Some(r.bytes[pos..line_end])
 }
 
 /// Reads the dimensions (`dim1`, `dim2`) of a serialized `GENERIC_2D_ARRAY<T>`, verifying
@@ -272,7 +349,7 @@ pub fn Reader.next_matrix_dims(mut r: Reader, elem_size: u64) -> (u32, u32) fail
     }
     let needed = (elems + 1) * elem_size
     if needed > r.remaining() {
-        fail .UnexpectedEof { at: r.pos(), needed }
+        fail .UnexpectedEof { at: r.pos, needed }
     }
     (dim1, dim2)
 }

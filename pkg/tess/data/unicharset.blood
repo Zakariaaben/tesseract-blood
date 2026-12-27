@@ -15,6 +15,9 @@ pub const SPECIAL_UNICHAR_COUNT: u32 = 3
 /// Maximum number of classes allowed in a Tesseract `UNICHARSET` (`INT16_MAX`).
 pub const MAX_UNICHARSET_SIZE: u64 = 32_767
 
+/// Sentinel marking an absent entry in the direct ASCII lookup table.
+priv const NO_UNICHAR: u32 = std.u32.MAX
+
 /// Property flag bitmasks serialized as hex in unicharset files.
 pub const PROP_ALPHA: u32 = 0x01
 pub const PROP_LOWER: u32 = 0x02
@@ -51,6 +54,7 @@ pub enum Direction {
 }
 
 /// Converts an integer ICU/Tesseract direction code to `Direction`.
+@inline
 pub fn Direction.from_code(code: u32) -> Direction {
     match code {
         0 => .LeftToRight
@@ -81,6 +85,7 @@ pub fn Direction.from_code(code: u32) -> Direction {
 }
 
 /// True for strong RTL directions (`RightToLeft` or `RightToLeftArabic`).
+@inline
 pub fn Direction.is_rtl(d: Direction) -> bool {
     d is .RightToLeft | .RightToLeftArabic
 }
@@ -101,6 +106,7 @@ pub struct UnicharMetrics {
 }
 
 /// Default metric bounds matching `UNICHARSET::load_via_fgets`.
+@inline
 pub fn UnicharMetrics.default_bounds() -> UnicharMetrics {
     UnicharMetrics {
         min_bottom: 0
@@ -129,23 +135,52 @@ pub struct UnicharEntry {
     pub enabled: bool
 }
 
+@inline
 pub fn UnicharEntry.is_alpha(e: UnicharEntry) -> bool { (e.properties & PROP_ALPHA) != 0 }
+@inline
 pub fn UnicharEntry.is_lower(e: UnicharEntry) -> bool { (e.properties & PROP_LOWER) != 0 }
+@inline
 pub fn UnicharEntry.is_upper(e: UnicharEntry) -> bool { (e.properties & PROP_UPPER) != 0 }
+@inline
 pub fn UnicharEntry.is_digit(e: UnicharEntry) -> bool { (e.properties & PROP_DIGIT) != 0 }
+@inline
 pub fn UnicharEntry.is_punctuation(e: UnicharEntry) -> bool { (e.properties & PROP_PUNCTUATION) != 0 }
 
 /// Parsed Tesseract `UNICHARSET` table with script interning and fast text-to-ID lookup.
 pub struct Unicharset {
     priv entries: Vec<UnicharEntry>
+    priv ascii_ids: [u32; 128]
     priv by_text: Map<str, u32>
     priv scripts: Vec<str>
     priv script_by_name: Map<str, u32>
     priv has_special: bool
+    priv is_rtl: bool
 }
 
 /// Parses a `UNICHARSET` from UTF-8 text bytes (e.g. `lstm-unicharset` or `unicharset`).
 pub fn Unicharset.parse(bytes: [u8]) -> Unicharset fails { Error } {
+    if bytes.is_empty() {
+        fail .MalformedUnicharset { line: 1, reason: "empty unicharset" }
+    }
+    let decoded = try std.bytes.to_str(bytes)
+    if decoded is .Ok(whole) {
+        let all: [u8] = whole
+        let n = all.len()
+        let pos: u64 = 0
+        while pos < n && all[pos] != '\n' {
+            pos += 1
+        }
+        let first_end = if pos > 0 && all[pos - 1] == '\r' { pos - 1 } else { pos }
+        if pos < n {
+            pos += 1
+        }
+        let first_trimmed = std.bytes.trim_ascii(all[0..first_end])
+        let count_u64 = parse_u64_bytes(first_trimmed, 1, "unicharset size")?
+        if count_u64 == 0 || count_u64 > MAX_UNICHARSET_SIZE {
+            fail .MalformedUnicharset { line: 1, reason: "unicharset size out of range" }
+        }
+        return parse_unicharset_body(whole, pos, count_u64)?
+    }
     let r = Reader.new(bytes)
     Unicharset.parse_from_reader(mut r)?
 }
@@ -155,17 +190,488 @@ pub fn Unicharset.parse_from_reader(mut r: Reader) -> Unicharset fails { Error }
     let .Some(first_raw) = r.next_line_bytes() else {
         fail .MalformedUnicharset { line: 1, reason: "empty unicharset" }
     }
-    let first_str = decode_utf8_at(first_raw, 0)?
-    let count_u64 = parse_u64_token(first_str.trim(), 1, "unicharset size")?
+    validate_utf8_at(first_raw, 0)?
+    let first_trimmed = std.bytes.trim_ascii(first_raw)
+    let count_u64 = parse_u64_bytes(first_trimmed, 1, "unicharset size")?
     if count_u64 == 0 || count_u64 > MAX_UNICHARSET_SIZE {
         fail .MalformedUnicharset { line: 1, reason: "unicharset size out of range" }
     }
 
+    // Fast path: locate the exact byte span of `count_u64` lines and validate UTF-8 once.
+    let body_len: u64 = 0
+    let body_opt: Option<str> = .None
+    {
+        let probe = r
+        let start = probe.pos()
+        let scan_ok = for _ in 0..count_u64 {
+            if probe.next_line_bytes() is .None {
+                break false
+            }
+        } else {
+            true
+        }
+        if scan_ok {
+            body_len = probe.pos() - start
+            let span_reader = r
+            let body_raw = span_reader.next_bytes(body_len)?
+            let decoded = try std.bytes.to_str(body_raw)
+            if decoded is .Ok(body_str) {
+                body_opt = .Some(move body_str)
+            }
+        }
+    }
+    if body_opt is .Some(body_str) {
+        r.skip(body_len)?
+        return parse_unicharset_body(body_str, 0, count_u64)?
+    }
+
+    // Slow error-reporting path: preserves exact per-line EOF / UTF-8 / malformed error precedence.
+    parse_unicharset_from_reader_slow(mut r, count_u64)?
+}
+
+/// Number of unichars in the set.
+@inline
+pub fn Unicharset.len(u: Unicharset) -> u64 {
+    u.entries.len()
+}
+
+/// True if the unicharset has no entries.
+@inline
+pub fn Unicharset.is_empty(u: Unicharset) -> bool {
+    u.entries.is_empty()
+}
+
+/// True if IDs 0..3 hold the legacy special unichar codes (`" "`, `"Joined"`, `"|Broken|0|1"`).
+@inline
+pub fn Unicharset.has_special_codes(u: Unicharset) -> bool {
+    u.has_special
+}
+
+/// Borrows the entry for `id`, or `.None` if out of range.
+@inline
+pub fn Unicharset.entry(u: Unicharset, id: u32) -> Option<view UnicharEntry> {
+    u.entries.get_view(id.to_u64())
+}
+
+/// Returns the display text for `id` (`" "` for `UNICHAR_SPACE`), or `.None` if out of range.
+@inline
+pub fn Unicharset.text_of(u: Unicharset, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < u.entries.len() {
+        .Some(u.entries[idx].text.clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns the normalized text for `id` (returning `" "` for `UNICHAR_SPACE`).
+@inline
+pub fn Unicharset.normed_of(u: Unicharset, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= u.entries.len() {
+        return .None
+    }
+    if id == UNICHAR_SPACE {
+        return .Some(" ")
+    }
+    .Some(u.entries[idx].normed.clone())
+}
+
+/// Looks up the unichar ID for an exact unichar string.
+@inline
+pub fn Unicharset.id_of(u: Unicharset, text: str) -> Option<u32> {
+    let b: [u8] = text
+    if b.len() == 1 {
+        let c = b[0]
+        if c < 128 {
+            let id = u.ascii_ids[c.to_u64()]
+            return if id != NO_UNICHAR { .Some(id) } else { .None }
+        }
+    }
+    id_of_map(u, text)
+}
+
+@inline(never)
+priv fn id_of_map(u: Unicharset, text: str) -> Option<u32> {
+    if u.by_text.is_empty() {
+        return .None
+    }
+    u.by_text.lookup_str(text)
+}
+
+/// Returns the script name for `script_id`, or `"NULL"` if out of range.
+@inline
+pub fn Unicharset.script_name(u: Unicharset, script_id: u32) -> str {
+    let idx = script_id.to_u64()
+    if idx < u.scripts.len() {
+        u.scripts[idx].clone()
+    } else {
+        "NULL"
+    }
+}
+
+/// Looks up a script ID by name (e.g. `"Latin"`, `"Arabic"`, `"Common"`).
+@inline
+pub fn Unicharset.script_id(u: Unicharset, name: str) -> Option<u32> {
+    u.script_by_name.lookup_str(name)
+}
+
+/// Returns true if the majority of non-neutral letters in this unicharset are RTL.
+@inline
+pub fn Unicharset.is_rtl_script(u: Unicharset) -> bool {
+    u.is_rtl
+}
+
+/// Advances `pos` over token bytes (`> 32`, i.e. printable ASCII and UTF-8 multi-byte).
+/// Rare control bytes `< 32` other than `\t`, `\n`, `\r` (or non-EOL `\r`) are handled via slow path.
+@inline
+priv fn scan_tok(b: [u8], n: u64, mut pos: u64) -> u64 {
+    while pos < n && b[pos] > 32 {
+        pos += 1
+    }
+    if pos < n {
+        let c = b[pos]
+        if c != ' ' && c != '\t' && c != '\n' {
+            pos = scan_tok_ctrl(b, n, pos)
+        }
+    }
+    pos
+}
+
+@cold
+priv fn scan_tok_ctrl(b: [u8], n: u64, start: u64) -> u64 {
+    let pos = start
+    while pos < n {
+        let c = b[pos]
+        if c == ' ' || c == '\t' || c == '\n' {
+            break
+        }
+        if c == '\r' && (pos + 1 >= n || b[pos + 1] == '\n') {
+            break
+        }
+        pos += 1
+    }
+    pos
+}
+
+/// Advances past separator whitespace to the next optional token (index >= 2), returning
+/// `true` if a token begins at `pos`, or `false` at EOL / `\t#` debug comment.
+@inline
+priv fn next_opt_start(b: [u8], n: u64, mut pos: u64) -> bool {
+    if pos >= n {
+        return false
+    }
+    let c = b[pos]
+    if c == ' ' && pos + 1 < n && b[pos + 1] > 32 {
+        pos += 1
+        return true
+    }
+    if c == '\n' || (c == '\t' && pos + 1 < n && b[pos + 1] == '#') {
+        return false
+    }
+    next_opt_start_slow(b, n, mut pos)
+}
+
+@cold
+priv fn next_opt_start_slow(b: [u8], n: u64, mut pos: u64) -> bool {
+    let i = pos
+    let saw_tab = false
+    while i < n {
+        let c = b[i]
+        if c == ' ' {
+            i += 1
+        } else if c == '\t' {
+            saw_tab = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    pos = i
+    if i >= n {
+        return false
+    }
+    let first = b[i]
+    if first == '\n'
+        || (first == '\r' && (i + 1 >= n || b[i + 1] == '\n'))
+        || (saw_tab && first == '#')
+    {
+        return false
+    }
+    true
+}
+
+priv fn parse_unicharset_body(body: str, start_pos: u64, count_u64: u64) -> Unicharset fails { Error } {
+    let b: [u8] = body
+    let n = b.len()
+    let pos = start_pos
+
     let entries: Vec<UnicharEntry> = Vec.with_capacity(count_u64)
+    let ascii_ids: [u32; 128] = [NO_UNICHAR; 128]
+    let by_text: Map<str, u32> = if count_u64 > 256 { Map.with_capacity(count_u64) } else { Map.new() }
+    let script_cap: u64 = if count_u64 > 256 { 32 } else { 8 }
+    let scripts: Vec<str> = Vec.with_capacity(script_cap)
+    let script_by_name: Map<str, u32> = Map.with_capacity(script_cap)
+    scripts.push("NULL")
+    script_by_name.insert("NULL", 0u32)
+    let last_script_id: u32 = 0
+    let last_script_s: u64 = 0
+    let last_script_e: u64 = 0
+    let rtl_count: u64 = 0
+    let ltr_count: u64 = 0
+    let total_u32 = count_u64.to_u32()
+    let default_metrics = UnicharMetrics.default_bounds()
+
+    for i in 0..count_u64 {
+        let line_no = i + 2
+        if pos >= n {
+            fail .MalformedUnicharset { line: line_no, reason: "unexpected EOF before declared count" }
+        }
+        let id = i.to_u32()
+
+        // Token 0: unichar representation.
+        if b[pos] <= 32 {
+            while pos < n && (b[pos] == ' ' || b[pos] == '\t') {
+                pos += 1
+            }
+        }
+        let s0 = pos
+        let e0 = scan_tok(b, n, mut pos)
+        if e0 == s0 {
+            fail .MalformedUnicharset { line: line_no, reason: "expected at least unichar and properties" }
+        }
+
+        // Token 1: hex properties (fast path for single space + 1 hex digit).
+        if pos < n && b[pos] == ' ' && pos + 1 < n && b[pos + 1] > 32 {
+            pos += 1
+        } else {
+            while pos < n && (b[pos] == ' ' || b[pos] == '\t') {
+                pos += 1
+            }
+        }
+        let s1 = pos
+        let e1 = scan_tok(b, n, mut pos)
+        if e1 == s1 {
+            fail .MalformedUnicharset { line: line_no, reason: "expected at least unichar and properties" }
+        }
+        let properties: u32 = if e1 - s1 == 1 {
+            let hc = b[s1]
+            if hc >= '0' && hc <= '9' {
+                (hc - '0').to_u32()
+            } else if hc >= 'a' && hc <= 'f' {
+                (hc - 'a').to_u32() + 10
+            } else if hc >= 'A' && hc <= 'F' {
+                (hc - 'A').to_u32() + 10
+            } else {
+                parse_hex_u32_bytes(b[s1..e1], line_no)?
+            }
+        } else {
+            parse_hex_u32_bytes(b[s1..e1], line_no)?
+        }
+
+        let metrics = default_metrics
+        let script_id: u32 = 0
+        let other_case = id
+        let direction = Direction.LeftToRight
+        let mirror = id
+        let normed_s: u64 = 0
+        let normed_e: u64 = 0
+
+        if next_opt_start(b, n, mut pos) {
+            let cs = pos
+            let ce = scan_tok(b, n, mut pos)
+            let has_tok = true
+
+            // Optional metrics (comma-separated, 4 or 10 fields).
+            let c0 = b[cs]
+            if (c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' {
+                let mtok = b[cs..ce]
+                if ce - cs == 23 && bytes_eq_short(mtok, b"0,255,0,255,0,0,0,0,0,0") {
+                    has_tok = next_opt_start(b, n, mut pos)
+                    if has_tok {
+                        cs = pos
+                        ce = scan_tok(b, n, mut pos)
+                    }
+                } else if has_comma(mtok) {
+                    if try_parse_metrics_bytes(mtok) is .Some(parsed) {
+                        metrics = parsed
+                        has_tok = next_opt_start(b, n, mut pos)
+                        if has_tok {
+                            cs = pos
+                            ce = scan_tok(b, n, mut pos)
+                        }
+                    }
+                }
+            }
+
+            // Optional script name (fast-cached against previous line's script span in `b`).
+            if has_tok {
+                let slen = ce - cs
+                if slen == last_script_e - last_script_s
+                    && slen > 0
+                    && bytes_eq_short(b[cs..ce], b[last_script_s..last_script_e])
+                {
+                    script_id = last_script_id
+                } else {
+                    script_id = intern_script_miss(
+                        mut scripts,
+                        mut script_by_name,
+                        mut last_script_id,
+                        body,
+                        b[cs..ce],
+                        cs,
+                        ce,
+                    )
+                    last_script_s = cs
+                    last_script_e = ce
+                }
+                has_tok = next_opt_start(b, n, mut pos)
+                if has_tok {
+                    cs = pos
+                    ce = scan_tok(b, n, mut pos)
+                }
+            }
+
+            // Optional other_case, direction, mirror, normed.
+            if has_tok {
+                if try_parse_u32_bytes(b[cs..ce]) is .Some(oc) {
+                    other_case = if oc < total_u32 { oc } else { id }
+                    has_tok = next_opt_start(b, n, mut pos)
+                    if has_tok {
+                        cs = pos
+                        ce = scan_tok(b, n, mut pos)
+                    }
+                }
+                if has_tok {
+                    if try_parse_u32_bytes(b[cs..ce]) is .Some(dir_code) {
+                        direction = Direction.from_code(dir_code)
+                        has_tok = next_opt_start(b, n, mut pos)
+                        if has_tok {
+                            cs = pos
+                            ce = scan_tok(b, n, mut pos)
+                        }
+                    }
+                    if has_tok {
+                        if try_parse_u32_bytes(b[cs..ce]) is .Some(m) {
+                            mirror = if m < total_u32 { m } else { id }
+                            has_tok = next_opt_start(b, n, mut pos)
+                            if has_tok {
+                                cs = pos
+                                ce = scan_tok(b, n, mut pos)
+                            }
+                        }
+                        if has_tok {
+                            let cand = b[cs..ce]
+                            if !(cand.len() == 1 && cand[0] == '#') && !bytes_eq_short(cand, b[s0..e0]) {
+                                normed_s = cs
+                                normed_e = ce
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Skip remainder of line (debug comment / trailing whitespace) to past `\n`.
+        while pos < n && b[pos] != '\n' {
+            pos += 1
+        }
+        if pos < n {
+            pos += 1
+        }
+
+        let raw_len = e0 - s0
+        let is_null = raw_len == 4
+            && b[s0] == 'N'
+            && b[s0 + 1] == 'U'
+            && b[s0 + 2] == 'L'
+            && b[s0 + 3] == 'L'
+
+        let text = if is_null {
+            " "
+        } else {
+            let v: view str = body[s0..e0]
+            v.to_owned()
+        }
+        let normed = if normed_e > normed_s {
+            let nv: view str = body[normed_s..normed_e]
+            nv.to_owned()
+        } else if is_null {
+            "NULL"
+        } else {
+            text.clone()
+        }
+
+        if is_null {
+            if ascii_ids[32] != NO_UNICHAR {
+                fail .MalformedUnicharset { line: line_no, reason: "duplicate unichar representation" }
+            }
+            ascii_ids[32] = id
+        } else if raw_len == 1 && b[s0] < 128 {
+            let slot = b[s0].to_u64()
+            if ascii_ids[slot] != NO_UNICHAR {
+                fail .MalformedUnicharset { line: line_no, reason: "duplicate unichar representation" }
+            }
+            ascii_ids[slot] = id
+        } else {
+            if by_text.is_empty() && by_text.capacity() == 0 {
+                let rem = count_u64 - i
+                by_text.reserve(if rem > 64 { 64 } else { rem })
+            }
+            let prev_len = by_text.len()
+            by_text.insert(text.clone(), id)
+            if by_text.len() == prev_len {
+                fail .MalformedUnicharset { line: line_no, reason: "duplicate unichar representation" }
+            }
+        }
+
+        if direction.is_rtl() {
+            rtl_count += 1
+        } else if direction is .LeftToRight && (properties & PROP_ALPHA) != 0 {
+            ltr_count += 1
+        }
+
+        entries.push(UnicharEntry {
+            text
+            normed
+            properties
+            script_id
+            other_case
+            mirror
+            direction
+            metrics
+            enabled: true
+        })
+    }
+
+    let has_special = entries.len() > UNICHAR_BROKEN.to_u64()
+        && entries[UNICHAR_BROKEN.to_u64()].text == "|Broken|0|1"
+
+    Unicharset {
+        entries
+        ascii_ids
+        by_text
+        scripts
+        script_by_name
+        has_special
+        is_rtl: rtl_count > ltr_count
+    }
+}
+
+@cold
+priv fn parse_unicharset_from_reader_slow(mut r: Reader, count_u64: u64) -> Unicharset fails { Error } {
+    let entries: Vec<UnicharEntry> = Vec.with_capacity(count_u64)
+    let ascii_ids: [u32; 128] = [NO_UNICHAR; 128]
     let by_text: Map<str, u32> = Map.new()
-    let scripts: Vec<str> = []
-    let script_by_name: Map<str, u32> = Map.new()
-    let _ = intern_script(mut scripts, mut script_by_name, "NULL")
+    let script_cap: u64 = if count_u64 > 256 { 32 } else { 8 }
+    let scripts: Vec<str> = Vec.with_capacity(script_cap)
+    let script_by_name: Map<str, u32> = Map.with_capacity(script_cap)
+    scripts.push("NULL")
+    script_by_name.insert("NULL", 0u32)
+    let last_script_id: u32 = 0
+    let rtl_count: u64 = 0
+    let ltr_count: u64 = 0
+    let total_u32 = count_u64.to_u32()
 
     for i in 0..count_u64 {
         let line_no = i + 2
@@ -173,236 +679,262 @@ pub fn Unicharset.parse_from_reader(mut r: Reader) -> Unicharset fails { Error }
             fail .MalformedUnicharset { line: line_no, reason: "unexpected EOF before declared count" }
         }
         let line_str = decode_utf8_at(line_raw, r.pos())?
-        let entry = parse_unichar_line(
-            line_str,
-            i.to_u32(),
-            count_u64.to_u32(),
-            line_no,
-            mut scripts,
-            mut script_by_name,
-        )?
-        if by_text.contains(entry.text) {
-            fail .MalformedUnicharset { line: line_no, reason: "duplicate unichar representation" }
+        let b: [u8] = line_str
+        let n = b.len()
+        let pos: u64 = 0
+        let id = i.to_u32()
+
+        while pos < n && (b[pos] == ' ' || b[pos] == '\t') { pos += 1 }
+        let s0 = pos
+        while pos < n && b[pos] != ' ' && b[pos] != '\t' { pos += 1 }
+        let e0 = pos
+        if e0 == s0 {
+            fail .MalformedUnicharset { line: line_no, reason: "expected at least unichar and properties" }
         }
-        by_text.insert(entry.text.clone(), i.to_u32())
-        entries.push(move entry)
+        while pos < n && (b[pos] == ' ' || b[pos] == '\t') { pos += 1 }
+        let s1 = pos
+        while pos < n && b[pos] != ' ' && b[pos] != '\t' { pos += 1 }
+        let e1 = pos
+        if e1 == s1 {
+            fail .MalformedUnicharset { line: line_no, reason: "expected at least unichar and properties" }
+        }
+
+        let properties = parse_hex_u32_bytes(b[s1..e1], line_no)?
+        let metrics = UnicharMetrics.default_bounds()
+        let script_id: u32 = 0
+        let other_case = id
+        let direction = Direction.LeftToRight
+        let mirror = id
+        let normed_s: u64 = 0
+        let normed_e: u64 = 0
+
+        if next_opt_start_slow(b, n, mut pos) {
+            let cs = pos
+            let ce = scan_tok_ctrl(b, n, pos)
+            pos = ce
+            let has_tok = true
+            let mtok = b[cs..ce]
+            if has_comma(mtok) {
+                if try_parse_metrics_bytes(mtok) is .Some(parsed) {
+                    metrics = parsed
+                    has_tok = next_opt_start_slow(b, n, mut pos)
+                    if has_tok {
+                        cs = pos
+                        ce = scan_tok_ctrl(b, n, pos)
+                        pos = ce
+                    }
+                }
+            }
+            if has_tok {
+                script_id = intern_script_miss(mut scripts, mut script_by_name, mut last_script_id, line_str, b[cs..ce], cs, ce)
+                has_tok = next_opt_start_slow(b, n, mut pos)
+                if has_tok {
+                    cs = pos
+                    ce = scan_tok_ctrl(b, n, pos)
+                    pos = ce
+                }
+            }
+            if has_tok {
+                if try_parse_u32_bytes(b[cs..ce]) is .Some(oc) {
+                    other_case = if oc < total_u32 { oc } else { id }
+                    has_tok = next_opt_start_slow(b, n, mut pos)
+                    if has_tok {
+                        cs = pos
+                        ce = scan_tok_ctrl(b, n, pos)
+                        pos = ce
+                    }
+                }
+                if has_tok {
+                    if try_parse_u32_bytes(b[cs..ce]) is .Some(dir_code) {
+                        direction = Direction.from_code(dir_code)
+                        has_tok = next_opt_start_slow(b, n, mut pos)
+                        if has_tok {
+                            cs = pos
+                            ce = scan_tok_ctrl(b, n, pos)
+                            pos = ce
+                        }
+                    }
+                    if has_tok {
+                        if try_parse_u32_bytes(b[cs..ce]) is .Some(m) {
+                            mirror = if m < total_u32 { m } else { id }
+                            has_tok = next_opt_start_slow(b, n, mut pos)
+                            if has_tok {
+                                cs = pos
+                                ce = scan_tok_ctrl(b, n, pos)
+                                pos = ce
+                            }
+                        }
+                        if has_tok {
+                            let cand = b[cs..ce]
+                            if !(cand.len() == 1 && cand[0] == '#') && !bytes_eq_short(cand, b[s0..e0]) {
+                                normed_s = cs
+                                normed_e = ce
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw_tok = b[s0..e0]
+        let is_null = raw_tok.len() == 4
+            && raw_tok[0] == 'N'
+            && raw_tok[1] == 'U'
+            && raw_tok[2] == 'L'
+            && raw_tok[3] == 'L'
+        let text = if is_null { " " } else { let v: view str = line_str[s0..e0]; v.to_owned() }
+        let normed = if normed_e > normed_s {
+            let nv: view str = line_str[normed_s..normed_e]
+            nv.to_owned()
+        } else if is_null {
+            "NULL"
+        } else {
+            text.clone()
+        }
+
+        let tb: [u8] = text
+        if tb.len() == 1 && tb[0] < 128 {
+            let slot = tb[0].to_u64()
+            if ascii_ids[slot] != NO_UNICHAR {
+                fail .MalformedUnicharset { line: line_no, reason: "duplicate unichar representation" }
+            }
+            ascii_ids[slot] = id
+        } else {
+            let prev_len = by_text.len()
+            by_text.insert(text.clone(), id)
+            if by_text.len() == prev_len {
+                fail .MalformedUnicharset { line: line_no, reason: "duplicate unichar representation" }
+            }
+        }
+        if direction.is_rtl() {
+            rtl_count += 1
+        } else if direction is .LeftToRight && (properties & PROP_ALPHA) != 0 {
+            ltr_count += 1
+        }
+        entries.push(UnicharEntry {
+            text
+            normed
+            properties
+            script_id
+            other_case
+            mirror
+            direction
+            metrics
+            enabled: true
+        })
     }
 
     let has_special = entries.len() > UNICHAR_BROKEN.to_u64()
         && entries[UNICHAR_BROKEN.to_u64()].text == "|Broken|0|1"
 
-    Unicharset { entries, by_text, scripts, script_by_name, has_special }
-}
-
-/// Number of unichars in the set.
-pub fn Unicharset.len(u: Unicharset) -> u64 {
-    u.entries.len()
-}
-
-/// True if the unicharset has no entries.
-pub fn Unicharset.is_empty(u: Unicharset) -> bool {
-    u.entries.is_empty()
-}
-
-/// True if IDs 0..3 hold the legacy special unichar codes (`" "`, `"Joined"`, `"|Broken|0|1"`).
-pub fn Unicharset.has_special_codes(u: Unicharset) -> bool {
-    u.has_special
-}
-
-/// Borrows the entry for `id`, or `.None` if out of range.
-pub fn Unicharset.entry(u: Unicharset, id: u32) -> Option<view UnicharEntry> {
-    u.entries.get_view(id.to_u64())
-}
-
-/// Returns the display text for `id` (`" "` for `UNICHAR_SPACE`), or `.None` if out of range.
-pub fn Unicharset.text_of(u: Unicharset, id: u32) -> Option<str> {
-    match u.entries.get_view(id.to_u64()) {
-        .Some(e) => .Some(e.text.clone())
-        .None => .None
+    Unicharset {
+        entries
+        ascii_ids
+        by_text
+        scripts
+        script_by_name
+        has_special
+        is_rtl: rtl_count > ltr_count
     }
 }
 
-/// Returns the normalized text for `id` (returning `" "` for `UNICHAR_SPACE`).
-pub fn Unicharset.normed_of(u: Unicharset, id: u32) -> Option<str> {
-    if id == UNICHAR_SPACE && !u.entries.is_empty() {
-        return .Some(" ")
-    }
-    match u.entries.get_view(id.to_u64()) {
-        .Some(e) => .Some(e.normed.clone())
-        .None => .None
-    }
-}
-
-/// Looks up the unichar ID for an exact unichar string.
-pub fn Unicharset.id_of(u: Unicharset, text: str) -> Option<u32> {
-    u.by_text.lookup(text)
-}
-
-/// Returns the script name for `script_id`, or `"NULL"` if out of range.
-pub fn Unicharset.script_name(u: Unicharset, script_id: u32) -> str {
-    match u.scripts.get_view(script_id.to_u64()) {
-        .Some(s) => s.to_owned()
-        .None => "NULL"
-    }
-}
-
-/// Looks up a script ID by name (e.g. `"Latin"`, `"Arabic"`, `"Common"`).
-pub fn Unicharset.script_id(u: Unicharset, name: str) -> Option<u32> {
-    u.script_by_name.lookup(name)
-}
-
-/// Returns true if the majority of non-neutral letters in this unicharset are RTL.
-pub fn Unicharset.is_rtl_script(u: Unicharset) -> bool {
-    let rtl: u64 = 0
-    let ltr: u64 = 0
-    for e in u.entries {
-        if e.direction.is_rtl() {
-            rtl += 1
-        } else if e.direction is .LeftToRight && e.is_alpha() {
-            ltr += 1
-        }
-    }
-    rtl > ltr
-}
-
-priv fn decode_utf8_at(raw: [u8], at: u64) -> str fails { Error } {
+@inline
+priv fn validate_utf8_at(raw: [u8], at: u64) fails { Error } {
     try {
-        std.text.from_utf8_slice(raw)?
+        std.bytes.validate_utf8(raw)?
     } catch {
         std.Malformed { .. } => fail .InvalidUtf8 { at }
     }
 }
 
-priv fn intern_script(mut scripts: Vec<str>, mut by_name: Map<str, u32>, name: str) -> u32 {
-    if by_name.lookup(name) is .Some(id) {
+@inline
+priv fn decode_utf8_at(raw: [u8], at: u64) -> str fails { Error } {
+    try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at }
+    }
+}
+
+/// Scalar short byte-slice comparison (avoids AVX2 `vzeroupper` transitions on short tokens).
+@inline
+priv fn bytes_eq_short(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+priv fn intern_script_miss(
+    mut scripts: Vec<str>,
+    mut by_name: Map<str, u32>,
+    mut last_script_id: u32,
+    whole: str,
+    raw: [u8],
+    abs_start: u64,
+    abs_end: u64,
+) -> u32 {
+    if by_name.lookup_bytes(raw) is .Some(id) {
+        last_script_id = id
         return id
     }
+    let name_view: view str = whole[abs_start..abs_end]
+    let name = name_view.to_owned()
     let id = scripts.len().to_u32()
     scripts.push(name.clone())
-    by_name.insert(name.clone(), id)
+    by_name.insert(move name, id)
+    last_script_id = id
     id
 }
 
-/// Splits an ASCII whitespace-delimited line into tokens, stopping before `#` comments
-/// that follow a tab (as emitted by `UNICHARSET::save_to_string`).
-priv fn split_unichar_tokens(line: str) -> Vec<str> {
-    let b: [u8] = line
-    let n = b.len()
-    let tokens: Vec<str> = []
-    let i: u64 = 0
-    while i < n {
-        // Skip spaces and tabs. Note: `\t# ...` starts a trailing debug comment once we have
-        // at least 2 tokens (the first token itself could literally be `#`!).
-        let saw_tab = false
-        while i < n && (b[i] == ' ' || b[i] == '\t') {
-            if b[i] == '\t' {
-                saw_tab = true
-            }
-            i += 1
+@inline
+priv fn has_comma(b: [u8]) -> bool {
+    for c in b {
+        if c == ',' {
+            return true
         }
-        if i >= n {
-            break
-        }
-        if saw_tab && tokens.len() >= 2 && b[i] == '#' {
-            break
-        }
-        let start = i
-        while i < n && b[i] != ' ' && b[i] != '\t' {
-            i += 1
-        }
-        let tok: view str = line[start..i]
-        tokens.push(tok.to_owned())
     }
-    tokens
+    false
 }
 
-priv fn parse_unichar_line(
-    line: str,
-    id: u32,
-    total: u32,
-    line_no: u64,
-    mut scripts: Vec<str>,
-    mut script_by_name: Map<str, u32>,
-) -> UnicharEntry fails { Error } {
-    let tokens = split_unichar_tokens(line)
-    if tokens.len() < 2 {
-        fail .MalformedUnicharset { line: line_no, reason: "expected at least unichar and properties" }
+@inline
+priv fn next_comma_part(tok: [u8], mut pos: u64) -> (u64, u64, bool) {
+    let n = tok.len()
+    let start = pos
+    let i = start
+    while i < n && tok[i] != ',' {
+        i += 1
     }
-
-    let raw_repr = tokens[0].clone()
-    let text = if raw_repr == "NULL" { " " } else { raw_repr.clone() }
-    let properties = parse_hex_u32(tokens[1], line_no)?
-
-    let metrics = UnicharMetrics.default_bounds()
-    let script_name = "NULL"
-    let other_case = id
-    let direction = Direction.LeftToRight
-    let mirror = id
-    let normed = raw_repr.clone()
-
-    // Determine whether token[2] holds comma-separated metrics (4 or 10 fields) or the script name.
-    let idx: u64 = 2
-    if idx < tokens.len() && tokens[idx].contains(",") {
-        if try_parse_metrics(tokens[idx]) is .Some(parsed) {
-            metrics = parsed
-            idx += 1
-        }
-    }
-
-    if idx < tokens.len() {
-        script_name = tokens[idx].clone()
-        idx += 1
-    }
-    if idx < tokens.len() {
-        if try_parse_u32(tokens[idx]) is .Some(oc) {
-            other_case = if oc < total { oc } else { id }
-            idx += 1
-        }
-    }
-    if idx < tokens.len() {
-        if try_parse_u32(tokens[idx]) is .Some(dir_code) {
-            direction = Direction.from_code(dir_code)
-            idx += 1
-        }
-    }
-    if idx < tokens.len() {
-        if try_parse_u32(tokens[idx]) is .Some(m) {
-            mirror = if m < total { m } else { id }
-            idx += 1
-        }
-    }
-    if idx < tokens.len() {
-        let candidate = tokens[idx].clone()
-        if !candidate.is_empty() && candidate != "#" {
-            normed = candidate
-        }
-    }
-
-    let script_id = intern_script(mut scripts, mut script_by_name, script_name)
-
-    UnicharEntry {
-        text
-        normed
-        properties
-        script_id
-        other_case
-        mirror
-        direction
-        metrics
-        enabled: true
-    }
+    let has_more = i < n
+    pos = if has_more { i + 1 } else { n }
+    (start, i, has_more)
 }
 
-priv fn try_parse_metrics(tok: str) -> Option<UnicharMetrics> {
-    let parts = tok.split(",")
-    if parts.len() != 4 && parts.len() != 10 {
-        return .None
-    }
-    let .Some(min_bottom) = try_parse_i32(parts[0]) else { return .None }
-    let .Some(max_bottom) = try_parse_i32(parts[1]) else { return .None }
-    let .Some(min_top) = try_parse_i32(parts[2]) else { return .None }
-    let .Some(max_top) = try_parse_i32(parts[3]) else { return .None }
-    if parts.len() == 4 {
+@inline(never)
+priv fn try_parse_metrics_bytes(tok: [u8]) -> Option<UnicharMetrics> {
+    let pos: u64 = 0
+    let (s0, e0, m0) = next_comma_part(tok, mut pos)
+    if !m0 { return .None }
+    let .Some(min_bottom) = try_parse_i32_bytes(tok[s0..e0]) else { return .None }
+
+    let (s1, e1, m1) = next_comma_part(tok, mut pos)
+    if !m1 { return .None }
+    let .Some(max_bottom) = try_parse_i32_bytes(tok[s1..e1]) else { return .None }
+
+    let (s2, e2, m2) = next_comma_part(tok, mut pos)
+    if !m2 { return .None }
+    let .Some(min_top) = try_parse_i32_bytes(tok[s2..e2]) else { return .None }
+
+    let (s3, e3, m3) = next_comma_part(tok, mut pos)
+    let .Some(max_top) = try_parse_i32_bytes(tok[s3..e3]) else { return .None }
+    if !m3 {
         return .Some(UnicharMetrics {
             min_bottom
             max_bottom
@@ -416,12 +948,31 @@ priv fn try_parse_metrics(tok: str) -> Option<UnicharMetrics> {
             advance_sd: 0.0
         })
     }
-    let .Some(width) = try_parse_f32(parts[4]) else { return .None }
-    let .Some(width_sd) = try_parse_f32(parts[5]) else { return .None }
-    let .Some(bearing) = try_parse_f32(parts[6]) else { return .None }
-    let .Some(bearing_sd) = try_parse_f32(parts[7]) else { return .None }
-    let .Some(advance) = try_parse_f32(parts[8]) else { return .None }
-    let .Some(advance_sd) = try_parse_f32(parts[9]) else { return .None }
+
+    let (s4, e4, m4) = next_comma_part(tok, mut pos)
+    if !m4 { return .None }
+    let .Some(width) = try_parse_f32_bytes(tok[s4..e4]) else { return .None }
+
+    let (s5, e5, m5) = next_comma_part(tok, mut pos)
+    if !m5 { return .None }
+    let .Some(width_sd) = try_parse_f32_bytes(tok[s5..e5]) else { return .None }
+
+    let (s6, e6, m6) = next_comma_part(tok, mut pos)
+    if !m6 { return .None }
+    let .Some(bearing) = try_parse_f32_bytes(tok[s6..e6]) else { return .None }
+
+    let (s7, e7, m7) = next_comma_part(tok, mut pos)
+    if !m7 { return .None }
+    let .Some(bearing_sd) = try_parse_f32_bytes(tok[s7..e7]) else { return .None }
+
+    let (s8, e8, m8) = next_comma_part(tok, mut pos)
+    if !m8 { return .None }
+    let .Some(advance) = try_parse_f32_bytes(tok[s8..e8]) else { return .None }
+
+    let (s9, e9, m9) = next_comma_part(tok, mut pos)
+    if m9 { return .None }
+    let .Some(advance_sd) = try_parse_f32_bytes(tok[s9..e9]) else { return .None }
+
     .Some(UnicharMetrics {
         min_bottom
         max_bottom
@@ -436,7 +987,8 @@ priv fn try_parse_metrics(tok: str) -> Option<UnicharMetrics> {
     })
 }
 
-priv fn parse_u64_token(s: str, line_no: u64, what: str) -> u64 fails { Error } {
+priv fn parse_u64_bytes(b: [u8], line_no: u64, what: str) -> u64 fails { Error } {
+    let s = decode_utf8_at(b, 0)?
     try {
         std.num.parse_u64(s)?
     } catch {
@@ -445,9 +997,9 @@ priv fn parse_u64_token(s: str, line_no: u64, what: str) -> u64 fails { Error } 
     }
 }
 
-priv fn parse_hex_u32(s: str, line_no: u64) -> u32 fails { Error } {
-    let b: [u8] = s
-    if b.is_empty() || b.len() > 8 {
+priv fn parse_hex_u32_bytes(b: [u8], line_no: u64) -> u32 fails { Error } {
+    let n = b.len()
+    if n == 0 || n > 8 {
         fail .MalformedUnicharset { line: line_no, reason: "invalid hex properties" }
     }
     let acc: u32 = 0
@@ -466,33 +1018,80 @@ priv fn parse_hex_u32(s: str, line_no: u64) -> u32 fails { Error } {
     acc
 }
 
-priv fn try_parse_u32(s: str) -> Option<u32> {
-    try {
-        let v = std.num.parse_u64(s)?
-        if v <= std.u32.MAX.to_u64() { .Some(v.to_u32()) } else { .None }
-    } catch {
-        std.Malformed { .. } => .None
-        std.Overflow { .. } => .None
+@inline
+priv fn try_parse_u32_bytes(b: [u8]) -> Option<u32> {
+    let n = b.len()
+    if n == 0 {
+        return .None
     }
-}
-
-priv fn try_parse_i32(s: str) -> Option<i32> {
-    try {
-        let v = std.num.parse_i64(s)?
-        if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() {
-            .Some(v.to_i32())
-        } else {
-            .None
+    let i: u64 = if b[0] == '+' { 1 } else { 0 }
+    if i >= n {
+        return .None
+    }
+    let acc: u64 = 0
+    let max_u32 = std.u32.MAX.to_u64()
+    while i < n {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
         }
-    } catch {
-        std.Malformed { .. } => .None
-        std.Overflow { .. } => .None
+        acc = acc * 10 + (c - '0').to_u64()
+        if acc > max_u32 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn try_parse_i32_bytes(b: [u8]) -> Option<i32> {
+    let n = b.len()
+    if n == 0 {
+        return .None
+    }
+    let neg = b[0] == '-'
+    let i: u64 = if neg || b[0] == '+' { 1 } else { 0 }
+    if i >= n {
+        return .None
+    }
+    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
+    let acc: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10 + (c - '0').to_u64()
+        if acc > limit {
+            return .None
+        }
+        i += 1
+    }
+    if neg {
+        .Some((0i64 - acc.to_i64()).to_i32())
+    } else {
+        .Some(acc.to_i32())
     }
 }
 
-priv fn try_parse_f32(s: str) -> Option<f32> {
+priv fn try_parse_f32_bytes(b: [u8]) -> Option<f32> {
+    let n = b.len()
+    if n > 0 && n <= 9 {
+        let all_digits = true
+        let acc: u64 = 0
+        for c in b {
+            if c < '0' || c > '9' {
+                all_digits = false
+                break
+            }
+            acc = acc * 10 + (c - '0').to_u64()
+        }
+        if all_digits {
+            return .Some(acc.to_f64().to_f32())
+        }
+    }
     try {
-        .Some(std.num.parse_f64(s)?.to_f32())
+        .Some(std.num.parse_f64_bytes(b)?.to_f32())
     } catch {
         std.Malformed { .. } => .None
     }

@@ -33,6 +33,7 @@ pub enum ComponentKind {
 pub const COMPONENT_COUNT: u64 = 24
 
 /// Converts a 0..24 slot index to a `ComponentKind`.
+@inline
 pub fn ComponentKind.from_index(index: u64) -> Option<ComponentKind> {
     match index {
         0 => .Some(.LangConfig)
@@ -64,6 +65,7 @@ pub fn ComponentKind.from_index(index: u64) -> Option<ComponentKind> {
 }
 
 /// Returns the 0..24 slot index for a `ComponentKind`.
+@inline
 pub fn ComponentKind.index(kind: ComponentKind) -> u64 {
     match kind {
         .LangConfig => 0

@@ -6,54 +6,80 @@ pub struct LangConfig {
 }
 
 /// Empty configuration.
+@inline
 pub fn LangConfig.new() -> LangConfig {
     LangConfig { params: Map.new() }
 }
 
 /// Parses Tesseract config lines (`key value` separated by spaces/tabs, `#` starts comments).
 pub fn LangConfig.parse(bytes: [u8]) -> LangConfig fails { Error } {
-    let text = try {
-        std.text.from_utf8_slice(bytes)?
+    try {
+        std.bytes.validate_utf8(bytes)?
     } catch {
         std.Malformed { .. } => fail .InvalidUtf8 { at: 0 }
     }
+    let n = bytes.len()
+    if n == 0 {
+        return LangConfig { params: Map.new() }
+    }
     let params: Map<str, str> = Map.new()
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("#") {
+    let pos: u64 = 0
+    while pos < n {
+        let line_start = pos
+        let line_end = std.bytes.next_line(bytes, mut pos)
+        let trimmed = std.bytes.trim_ascii(bytes[line_start..line_end])
+        let tlen = trimmed.len()
+        if tlen == 0 || trimmed[0] == '#' {
             continue
         }
-        let b: [u8] = trimmed
-        let n = b.len()
         let key_end: u64 = 0
-        while key_end < n && b[key_end] != ' ' && b[key_end] != '\t' {
+        while key_end < tlen && trimmed[key_end] != ' ' && trimmed[key_end] != '\t' {
             key_end += 1
         }
         let val_start = key_end
-        while val_start < n && (b[val_start] == ' ' || b[val_start] == '\t') {
+        while val_start < tlen && (trimmed[val_start] == ' ' || trimmed[val_start] == '\t') {
             val_start += 1
         }
-        if key_end == 0 || val_start >= n {
+        if key_end == 0 || val_start >= tlen {
             continue
         }
-        let key: view str = trimmed[0..key_end]
-        let val_rest: view str = trimmed[val_start..n]
-        params.insert(key.to_owned(), val_rest.trim())
+        let key_bytes = trimmed[0..key_end]
+        let val_bytes = std.bytes.trim_ascii(trimmed[val_start..tlen])
+        if params.is_empty() && params.capacity() == 0 {
+            let nl = std.bytes.count_byte(bytes[line_start..n], '\n')
+            let est = if bytes[n - 1] == '\n' { nl } else { nl + 1 }
+            params.reserve(if est > 64 { est / 2 } else { est })
+        }
+        let key = decode_config_utf8(key_bytes)?
+        let val = decode_config_utf8(val_bytes)?
+        params.insert(move key, move val)
     }
     LangConfig { params }
 }
 
+@inline
+priv fn decode_config_utf8(raw: [u8]) -> str fails { Error } {
+    try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: 0 }
+    }
+}
+
 /// Number of configured parameters.
+@inline
 pub fn LangConfig.len(config: LangConfig) -> u64 {
     config.params.len()
 }
 
 /// Borrows the string value for `key`, if present.
+@inline
 pub fn LangConfig.get_view(config: LangConfig, key: str) -> Option<view str> {
-    config.params.get_view(key)
+    config.params.get_view_str(key)
 }
 
 /// Borrows the names of all parameters, in the order in which the file first sets them.
+@inline
 pub fn LangConfig.keys(config: LangConfig) -> [str] {
     config.params.keys_view()
 }

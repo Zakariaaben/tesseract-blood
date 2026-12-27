@@ -1,5 +1,52 @@
 namespace tess.data
 
+priv fn ref_decode_i8_slice(raw: [u8]) -> Vec<i8> {
+    let out: Vec<i8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(b.to_i8())
+    }
+    out
+}
+
+priv fn ref_decode_i32_vec(raw: [u8], count: u64, big_endian: bool) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let v = if big_endian {
+            std.bytes.load_i32_be(raw, i * 4)
+        } else {
+            std.bytes.load_i32_le(raw, i * 4)
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn ref_decode_f32_vec(raw: [u8], count: u64, big_endian: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let bits = if big_endian {
+            std.bytes.load_u32_be(raw, i * 4)
+        } else {
+            std.bytes.load_u32_le(raw, i * 4)
+        }
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+priv fn ref_decode_f64_vec(raw: [u8], count: u64, big_endian: bool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let bits = if big_endian {
+            std.bytes.load_u64_be(raw, i * 8)
+        } else {
+            std.bytes.load_u64_le(raw, i * 8)
+        }
+        out.push(std.f64.from_bits(bits))
+    }
+    out
+}
+
 test "reader handles little-endian, big-endian, strings, vectors, and bounds" {
     let w = std.bytes.Bytes.new()
     w.push_u32_le(0x1234_5678u32)
@@ -23,11 +70,13 @@ test "reader handles little-endian, big-endian, strings, vectors, and bounds" {
 
     // Big-endian check.
     let be = std.bytes.Bytes.new()
+    be.push_u16_be(0x1234u16)
     be.push_u32_be(0x0102_0304u32)
     be.push_u64_be(0x0102_0304_0506_0708u64)
     let be_buf = std.bytes.Bytes.into_vec(move be)
     let rb = Reader.with_endian(be_buf, true)
     assert rb.is_big_endian()
+    assert rb.next_u16()? == 0x1234u16
     assert rb.next_u32()? == 0x0102_0304u32
     assert rb.next_u64()? == 0x0102_0304_0506_0708u64
 
@@ -38,6 +87,126 @@ test "reader handles little-endian, big-endian, strings, vectors, and bounds" {
     let rbad = Reader.new(bad_buf)
     let bad_res = try rbad.next_f64_vec()
     assert bad_res is .Err(.UnexpectedEof { .. })
+
+    // Invalid UTF-8 in next_str reports exact starting position.
+    let bad_str = std.bytes.Bytes.new()
+    bad_str.push_u32_le(2u32)
+    bad_str.push_byte(0xFFu8)
+    bad_str.push_byte(0xFEu8)
+    let bad_str_buf = std.bytes.Bytes.into_vec(move bad_str)
+    let rstr = Reader.new(bad_str_buf)
+    let str_res = try rstr.next_str()
+    assert str_res is .Err(.InvalidUtf8 { at: 0 })
+}
+
+test "reader SIMD bulk decoders match scalar references across aligned, tail, and big-endian inputs" {
+    let counts: [u64; 12] = [0, 1, 3, 4, 7, 8, 9, 15, 31, 32, 33, 131]
+    for count in counts {
+        // i8 array and length-prefixed i8 vec (including -128 and 127).
+        let raw_i8: Vec<u8> = Vec.with_capacity(count)
+        for i in 0..count {
+            raw_i8.push(((i * 37 + 128) & 0xFF).to_u8())
+        }
+        let expected_i8 = ref_decode_i8_slice(raw_i8)
+        let ri8 = Reader.new(raw_i8)
+        assert ri8.next_i8_array(count)? == expected_i8
+        assert ri8.is_empty()
+
+        let w_i8 = std.bytes.Bytes.with_capacity(4 + count)
+        w_i8.push_u32_le(count.to_u32())
+        w_i8.push_bytes(raw_i8)
+        let b_i8 = std.bytes.Bytes.into_vec(move w_i8)
+        let r_i8v = Reader.new(b_i8)
+        assert r_i8v.next_i8_vec()? == expected_i8
+
+        // i32 vec (LE and BE).
+        let w_i32_le = std.bytes.Bytes.with_capacity(4 + count * 4)
+        let w_i32_be = std.bytes.Bytes.with_capacity(4 + count * 4)
+        w_i32_le.push_u32_le(count.to_u32())
+        w_i32_be.push_u32_be(count.to_u32())
+        for i in 0..count {
+            let v = ((i * 2654435761) & 0xFFFF_FFFF).to_u32()
+            w_i32_le.push_u32_le(v)
+            w_i32_be.push_u32_be(v)
+        }
+        let b_i32_le = std.bytes.Bytes.into_vec(move w_i32_le)
+        let b_i32_be = std.bytes.Bytes.into_vec(move w_i32_be)
+        let r32l = Reader.new(b_i32_le)
+        let r32b = Reader.with_endian(b_i32_be, true)
+        assert r32l.next_i32_vec()? == ref_decode_i32_vec(b_i32_le[4..b_i32_le.len()], count, false)
+        assert r32b.next_i32_vec()? == ref_decode_i32_vec(b_i32_be[4..b_i32_be.len()], count, true)
+
+        // f32 vec (LE and BE, including -0.0 and subnormal bit patterns).
+        let w_f32_le = std.bytes.Bytes.with_capacity(4 + count * 4)
+        let w_f32_be = std.bytes.Bytes.with_capacity(4 + count * 4)
+        w_f32_le.push_u32_le(count.to_u32())
+        w_f32_be.push_u32_be(count.to_u32())
+        for i in 0..count {
+            let bits = if i == 0 {
+                0x8000_0000u32
+            } else if i == 1 {
+                0x0000_0001u32
+            } else {
+                std.f32.to_bits((i.to_f32() - 50.5f32) * 0.125f32)
+            }
+            w_f32_le.push_u32_le(bits)
+            w_f32_be.push_u32_be(bits)
+        }
+        let b_f32_le = std.bytes.Bytes.into_vec(move w_f32_le)
+        let b_f32_be = std.bytes.Bytes.into_vec(move w_f32_be)
+        let rf32l = Reader.new(b_f32_le)
+        let rf32b = Reader.with_endian(b_f32_be, true)
+        let got_f32_le = rf32l.next_f32_vec()?
+        let exp_f32_le = ref_decode_f32_vec(b_f32_le[4..b_f32_le.len()], count, false)
+        let got_f32_be = rf32b.next_f32_vec()?
+        let exp_f32_be = ref_decode_f32_vec(b_f32_be[4..b_f32_be.len()], count, true)
+        assert got_f32_le.len() == count && got_f32_be.len() == count
+        for i in 0..count {
+            assert std.f32.to_bits(got_f32_le[i]) == std.f32.to_bits(exp_f32_le[i])
+            assert std.f32.to_bits(got_f32_be[i]) == std.f32.to_bits(exp_f32_be[i])
+        }
+
+        // f64 vec (LE and BE, including -0.0 and subnormal bit patterns).
+        let w_f64_le = std.bytes.Bytes.with_capacity(4 + count * 8)
+        let w_f64_be = std.bytes.Bytes.with_capacity(4 + count * 8)
+        w_f64_le.push_u32_le(count.to_u32())
+        w_f64_be.push_u32_be(count.to_u32())
+        for i in 0..count {
+            let bits = if i == 0 {
+                0x8000_0000_0000_0000u64
+            } else if i == 1 {
+                0x0000_0000_0000_0001u64
+            } else {
+                std.f64.to_bits((i.to_f64() - 33.25f64) * 0.0625f64)
+            }
+            w_f64_le.push_u64_le(bits)
+            w_f64_be.push_u64_be(bits)
+        }
+        let b_f64_le = std.bytes.Bytes.into_vec(move w_f64_le)
+        let b_f64_be = std.bytes.Bytes.into_vec(move w_f64_be)
+        let rf64l = Reader.new(b_f64_le)
+        let rf64b = Reader.with_endian(b_f64_be, true)
+        let got_f64_le = rf64l.next_f64_vec()?
+        let exp_f64_le = ref_decode_f64_vec(b_f64_le[4..b_f64_le.len()], count, false)
+        let got_f64_be = rf64b.next_f64_vec()?
+        let exp_f64_be = ref_decode_f64_vec(b_f64_be[4..b_f64_be.len()], count, true)
+        assert got_f64_le.len() == count && got_f64_be.len() == count
+        for i in 0..count {
+            assert std.f64.to_bits(got_f64_le[i]) == std.f64.to_bits(exp_f64_le[i])
+            assert std.f64.to_bits(got_f64_be[i]) == std.f64.to_bits(exp_f64_be[i])
+        }
+    }
+}
+
+test "reader next_line_bytes handles LF, CRLF, empty lines, and long lines" {
+    let input = b"alpha\r\nbeta\n\n0123456789abcdef0123456789abcdef0123456789abcdef\r\ntail\r"
+    let r = Reader.new(input)
+    assert r.next_line_bytes() is .Some(l0) && std.bytes.eq(l0, b"alpha")
+    assert r.next_line_bytes() is .Some(l1) && std.bytes.eq(l1, b"beta")
+    assert r.next_line_bytes() is .Some(l2) && l2.is_empty()
+    assert r.next_line_bytes() is .Some(l3) && l3.len() == 48
+    assert r.next_line_bytes() is .Some(l4) && std.bytes.eq(l4, b"tail")
+    assert r.next_line_bytes().is_none()
 }
 
 test "tessdata round-trips components and detects big-endian archives" {
@@ -56,6 +225,10 @@ test "tessdata round-trips components and detects big-endian archives" {
     assert !td.has_base()
     assert td.version()? == "4.00.00alpha:test"
     assert td.component(.Lstm) is .Some(p) && p.len() == 12
+    assert td.entry_span(.Lstm) is .Some(sp) && sp.len == 12
+    assert td.entry_span(.Ambigs).is_none()
+    let miss_res = try td.reader(.Ambigs)
+    assert miss_res is .Err(.MissingComponent { kind: .Ambigs })
 
     let cfg = LangConfig.parse(td.component(.LangConfig) ?? b"")?
     assert cfg.len() == 1
@@ -75,10 +248,29 @@ test "tessdata round-trips components and detects big-endian archives" {
 }
 
 test "tessdata rejects corrupt headers and non-monotonic offsets" {
+    // Truncated < 4 bytes.
+    let short_hdr: Vec<u8> = [0x01u8, 0x02]
+    let short_res = try Tessdata.from_bytes(move short_hdr)
+    assert short_res is .Err(.UnexpectedEof { at: 0, needed: 4 })
+
     // Entry count > 1000 in both LE and BE.
     let bad_hdr: Vec<u8> = [0xFFu8, 0xFF, 0xFF, 0xFF]
     let hdr_res = try Tessdata.from_bytes(move bad_hdr)
     assert hdr_res is .Err(.InvalidHeader { .. })
+
+    // Truncated offset table.
+    let trunc_off = std.bytes.Bytes.new()
+    trunc_off.push_u32_le(4u32)
+    trunc_off.push_u64_le(36u64)
+    let trunc_res = try Tessdata.from_bytes(std.bytes.Bytes.into_vec(move trunc_off))
+    assert trunc_res is .Err(.UnexpectedEof { at: 4, needed: 32 })
+
+    // Negative offset other than -1.
+    let neg_off = std.bytes.Bytes.new()
+    neg_off.push_u32_le(1u32)
+    neg_off.push_u64_le(0xFFFF_FFFF_FFFF_FFFEu64)
+    let neg_res = try Tessdata.from_bytes(std.bytes.Bytes.into_vec(move neg_off))
+    assert neg_res is .Err(.InvalidEntry { index: 0, .. })
 
     // Non-monotonic offsets: entry 0 at 28, entry 1 at 20.
     let bad_off = std.bytes.Bytes.new()
@@ -108,6 +300,7 @@ test "unicharset parses full, short, and Arabic RTL lines" {
     if u.entry(3) is .Some(ea) {
         assert ea.is_alpha() && ea.is_upper() && !ea.is_lower()
         assert ea.metrics.width == 10.0f32
+        assert ea.metrics.bearing_sd == 0.5f32
         assert u.script_name(ea.script_id) == "Latin"
     } else {
         assert false
@@ -119,6 +312,87 @@ test "unicharset parses full, short, and Arabic RTL lines" {
     } else {
         assert false
     }
+}
+
+test "unicharset handles edge cases, embedded binary trailing bytes, and malformed inputs" {
+    // CRLF, `#` as token 0, extra spaces/tabs, non-metric comma script, fall-through normed,
+    // out-of-range other_case/mirror clamped to id, negative metrics, and space-# ignored.
+    let edge_b = std.bytes.Bytes.new()
+    edge_b.push_str("5\r\n")
+    edge_b.push_str("# 10 Common 99 10 88 # trailing\r\n")
+    edge_b.push_str("  a   3\t0,255,0,255,-1.5,0.25,0,0,10,2   foo,bar  0  0  0  a \t # comment\r\n")
+    edge_b.push_str("b 3 123,bad 2\r\n")
+    edge_b.push_str("c 3 Latin nonnum\r\n")
+    edge_b.push_str("é 3 Latin 4 0 4 e\r\n")
+    let u = Unicharset.parse(edge_b.view_of())?
+    assert u.len() == 5
+    assert !u.is_rtl_script()
+    assert u.id_of("#") is .Some(h_id) && h_id == 0
+    assert u.id_of("a") is .Some(a_id) && a_id == 1
+    assert u.id_of("é") is .Some(e_id) && e_id == 4
+    assert u.id_of("missing").is_none()
+    if u.entry(0) is .Some(e0) {
+        assert e0.properties == 0x10 && e0.other_case == 0 && e0.mirror == 0 && e0.normed == "#"
+    } else {
+        assert false
+    }
+    if u.entry(1) is .Some(e1) {
+        assert u.script_name(e1.script_id) == "foo,bar"
+        assert e1.metrics.width == -1.5f32 && e1.metrics.width_sd == 0.25f32
+        assert e1.normed == "a"
+    } else {
+        assert false
+    }
+    if u.entry(2) is .Some(e2) {
+        assert u.script_name(e2.script_id) == "123,bad"
+    } else {
+        assert false
+    }
+    if u.entry(3) is .Some(e3) {
+        assert e3.normed == "nonnum"
+    } else {
+        assert false
+    }
+    if u.entry(4) is .Some(e4) {
+        assert e4.normed == "e"
+    } else {
+        assert false
+    }
+
+    // Embedded unicharset followed immediately by non-UTF-8 binary LSTM bytes.
+    let stream = std.bytes.Bytes.new()
+    stream.push_str("2\nNULL 0 Common 0\nA 5 Latin 1 0 1 A\n")
+    stream.push_byte(0xFFu8)
+    stream.push_byte(0xFEu8)
+    stream.push_u32_le(0xDEAD_BEEFu32)
+    let stream_bytes = std.bytes.Bytes.into_vec(move stream)
+    let r = Reader.new(stream_bytes)
+    let emb = Unicharset.parse_from_reader(mut r)?
+    assert emb.len() == 2 && emb.id_of(" ") is .Some(s0) && s0 == 0
+    assert emb.id_of("A") is .Some(a1) && a1 == 1
+    assert r.next_u8()? == 0xFFu8
+    assert r.next_u8()? == 0xFEu8
+    assert r.next_u32()? == 0xDEAD_BEEFu32
+
+    // Also verify Unicharset.parse succeeds when non-UTF-8 garbage trails after declared lines.
+    let emb2 = Unicharset.parse(stream_bytes)?
+    assert emb2.len() == 2
+
+    // Duplicate ASCII, duplicate multi-byte, empty, EOF, invalid UTF-8, bad hex.
+    assert (try Unicharset.parse(b"")) is .Err(.MalformedUnicharset { line: 1, .. })
+    assert (try Unicharset.parse(b"0\n")) is .Err(.MalformedUnicharset { line: 1, .. })
+    assert (try Unicharset.parse(b"2\nA 5 Latin\n")) is .Err(.MalformedUnicharset { line: 3, .. })
+    assert (try Unicharset.parse(b"2\nA 5 Latin\nA 3 Latin\n")) is .Err(.MalformedUnicharset { line: 3, .. })
+    assert (try Unicharset.parse(b"2\nNULL 0 Common\nNULL 0 Common\n")) is .Err(.MalformedUnicharset { line: 3, .. })
+    assert (try Unicharset.parse("2\né 3 Latin\né 3 Latin\n")) is .Err(.MalformedUnicharset { line: 3, .. })
+    assert (try Unicharset.parse(b"1\nA ZZZ Latin\n")) is .Err(.MalformedUnicharset { line: 2, .. })
+
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("1\n")
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_str(" 1 Latin\n")
+    let bad_utf8_buf = std.bytes.Bytes.into_vec(move bad_utf8)
+    assert (try Unicharset.parse(bad_utf8_buf)) is .Err(.InvalidUtf8 { .. })
 }
 
 test "recoder parses multi-step sequences and builds prefix/final lookup maps" {
@@ -155,12 +429,56 @@ test "recoder parses multi-step sequences and builds prefix/final lookup maps" {
     let k2 = RecodedKey.single(2).with_pushed(4) ?? RecodedKey.empty()
     let k2f = k2.with_pushed(5) ?? RecodedKey.empty()
     assert rec.decode(k2f) is .Some(d2) && d2 == 2
+    assert rec.decode(RecodedKey.empty()).is_none()
+    assert rec.decode(RecodedKey.single(0)) is .Some(d0) && d0 == 0
+    assert rec.decode(RecodedKey.single(2)).is_none()
 
     assert rec.final_codes(RecodedKey.empty()) is .Some(f0) && f0.contains(0)
     assert rec.next_codes(RecodedKey.empty()) is .Some(n0) && n0.contains(2)
     assert rec.final_codes(RecodedKey.single(2)) is .Some(f1) && f1.contains(3)
     assert rec.next_codes(RecodedKey.single(2)) is .Some(n1) && n1.contains(4)
     assert rec.final_codes(k2) is .Some(f2) && f2.contains(5)
+    assert rec.next_codes(k2).is_none()
+
+    // Duplicate single-step sub-code: last ID wins in decode, unique in final_codes(empty).
+    let dw = std.bytes.Bytes.new()
+    dw.push_u32_le(2u32)
+    dw.push_byte(1u8)
+    dw.push_u32_le(1u32)
+    dw.push_u32_le(7u32)
+    dw.push_byte(0u8)
+    dw.push_u32_le(1u32)
+    dw.push_u32_le(7u32)
+    let dbuf = std.bytes.Bytes.into_vec(move dw)
+    let dr = Reader.new(dbuf)
+    let drec = Recoder.parse(mut dr)?
+    assert drec.decode(RecodedKey.single(7)) is .Some(did) && did == 1
+    assert drec.final_codes(RecodedKey.empty()) is .Some(df) && df.len() == 1 && df[0] == 7
+    assert drec.next_codes(RecodedKey.empty()).is_none()
+
+    // Pass-through recoder (both special-codes modes and empty).
+    let pt = Recoder.pass_through(5, true)?
+    assert pt.len() == 5 && pt.code_range() == 5
+    for u in 0..5u32 {
+        assert pt.encode(u) is .Some(rc) && rc.self_normalized && rc.key == RecodedKey.single(u.to_i32())
+        assert pt.decode(RecodedKey.single(u.to_i32())) is .Some(got) && got == u
+        assert pt.is_valid_first_code(u.to_i32())
+    }
+    assert pt.final_codes(RecodedKey.empty()) is .Some(ptf) && ptf.len() == 5
+    assert pt.next_codes(RecodedKey.empty()).is_none()
+    let pt_no_special = Recoder.pass_through(5, false)?
+    assert pt_no_special.len() == 6 && pt_no_special.code_range() == 6
+    let pt_empty = Recoder.pass_through(0, true)?
+    assert pt_empty.len() == 0 && pt_empty.code_range() == 0 && pt_empty.final_codes(RecodedKey.empty()).is_none()
+
+    // Corrupt recoder length > 9 and out-of-range code.
+    let bad_len = std.bytes.Bytes.new()
+    bad_len.push_u32_le(1u32)
+    bad_len.push_byte(1u8)
+    bad_len.push_u32_le(10u32)
+    let bad_len_buf = std.bytes.Bytes.into_vec(move bad_len)
+    let rbl = Reader.new(bad_len_buf)
+    assert (try Recoder.parse(mut rbl)) is .Err(.MalformedRecoder { .. })
 }
 
 test "loads real system eng.traineddata unicharset and recoder" {
@@ -176,13 +494,35 @@ test "loads real system eng.traineddata unicharset and recoder" {
         let unicharset = Unicharset.parse(u_bytes)?
         assert unicharset.len() == 112
         assert unicharset.has_special_codes()
+        assert !unicharset.is_rtl_script()
         assert unicharset.id_of("A").is_some()
         assert unicharset.id_of("e").is_some()
+        for id in 0..unicharset.len() {
+            if unicharset.entry(id.to_u32()) is .Some(e) {
+                assert unicharset.id_of(e.text) is .Some(got) && got == id.to_u32()
+            } else {
+                assert false
+            }
+        }
 
         let rr = td.reader(.LstmRecoder)?
         let rec = Recoder.parse(mut rr)?
         assert rec.code_range() > 0
         assert rec.encode(UNICHAR_SPACE) is .Some(sp) && sp.key.code_at(0) == 0
+
+        // Validate system osd.traineddata unicharset (1767 entries) when present.
+        if std.sys.Fs.exists("/usr/share/tessdata/osd.traineddata")? {
+            let osd_td = Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
+            let osd_u = Unicharset.parse(osd_td.component(.Unicharset) ?? b"")?
+            assert osd_u.len() == 1767
+            for id in 0..osd_u.len() {
+                if osd_u.entry(id.to_u32()) is .Some(e) {
+                    assert osd_u.id_of(e.text) is .Some(got) && got == id.to_u32()
+                } else {
+                    assert false
+                }
+            }
+        }
 
         // Also validate downloaded fra and ara traineddata when present locally.
         if std.sys.Fs.exists("testdata/tessdata/fra.traineddata")? {
@@ -212,4 +552,14 @@ test "config parameters keep the order of the file" {
     let config = LangConfig.parse(b"tessedit_create_tsv 1\n# note\nuser_defined_dpi\t150\ntessedit_create_tsv 0\n")?
     assert config.keys() == ["tessedit_create_tsv", "user_defined_dpi"]
     assert config.get_view("tessedit_create_tsv") is .Some(value) && value == "0"
+
+    let empty = LangConfig.parse(b"")?
+    assert empty.len() == 0
+    let comments = LangConfig.parse(b"# only comments\r\n   # indented\r\nkey_without_val\r\n")?
+    assert comments.len() == 0
+    let crlf = LangConfig.parse(b"  k1 \t v1  \r\nk2   val with spaces  \r\n")?
+    assert crlf.len() == 2
+    assert crlf.get_view("k1") is .Some(v1) && v1 == "v1"
+    assert crlf.get_view("k2") is .Some(v2) && v2 == "val with spaces"
+    assert (try LangConfig.parse([0xFFu8, 0xFE])) is .Err(.InvalidUtf8 { at: 0 })
 }
