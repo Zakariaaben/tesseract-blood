@@ -26,7 +26,7 @@ Every library package keeps `caps: []` (pure, deterministic, cacheable tests) un
 | `pkg/tess/layout` | `tess.layout` (`caps: []`) | Contour/blob extraction, non-text/image & rule-line removal, tab/column/table finder, textline & baseline fitting, word/paragraph segmentation, OSD (`osd.traineddata` static integer matcher), PSM 0–13 |
 | `pkg/tess/render` | `tess.render` (`caps: []`) | Output renderers: plain text, TSV, hOCR, ALTO XML, searchable PDF (invisible glyphless text layer + Flate), box formats |
 | `pkg/tess` | `tess` (`caps: []`) | Public library API (`Engine`, `Config`, `PageResult`, `Block`, `Paragraph`, `Line`, `Word`, `Symbol`, `Psm`, `Oem`) |
-| `apps/tesseract` | `tesseract-cli` (`caps: [.Fs, .Env, .Stdio]`) | CLI matching `tesseract` flags plus diagnostic hooks for activation comparison |
+| `apps/tesseract` | `tesseract-cli` (`caps: [.Fs, .Env, .Stdio, .Scheduler]`) | CLI matching `tesseract` flags plus diagnostic hooks for activation comparison |
 | `tools/compare` | (harness scripts + standalone C++ probe) | Reference oracle and benchmark suite comparing C++ Tesseract 5.5.5 vs Blood Tesseract (never linked by Blood) |
 
 ### Key Design Decisions for Blood

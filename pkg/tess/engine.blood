@@ -153,6 +153,26 @@ pub fn Engine.detect_osd(
     }
 }
 
+/// Detects the orientation and script like `detect_osd`, sharing sampled components across
+/// threads from `std.tasks.Tasks` (up to `Config.max_threads`) with bit-identical results.
+pub fn Engine.detect_osd_parallel(
+    engine: Engine,
+    gray: tess.img.GrayImage,
+    dpi: u32,
+) -> tess.osd.Detection needs { std.tasks.Tasks } fails { Error } {
+    let .Some(model) = engine.osd else { fail .MissingOsdModel }
+    let cleaned = tess.layout.prepare_for_osd(gray, dpi)
+    let threads = engine.config.max_threads
+    try {
+        model.detect_binary_parallel(cleaned.text_binary, threads)?
+    } catch {
+        tess.osd.Error.TooFewCharacters { .. } => {
+            try { model.detect_gray_parallel(gray, threads)? } catch { e => fail .Osd(e) }
+        }
+        e => fail .Osd(e)
+    }
+}
+
 /// Clockwise quarter turns that make a page upright. Like Tesseract, this mistrusts weak evidence
 /// for upside-down text, but not for text on its side.
 priv fn upright_turns(found: tess.osd.Detection) -> u32 {

@@ -73,7 +73,8 @@ pub fn Engine.recognize_page(
     found
 }
 
-/// Reads a page with the same result as `recognize_page`, but shares its lines among threads.
+/// Reads a page with the same result as `recognize_page`, sharing OSD and line recognition across
+/// threads.
 ///
 /// The threads come from the layer that provides `std.tasks.Tasks`, such as `std.tasks.PoolTasks`,
 /// and `Config.max_threads` limits them. Pages with few lines are read without any. So are pages in
@@ -85,7 +86,14 @@ pub fn Engine.recognize_page_parallel(
     image_name: str,
     stated_dpi: Dpi,
 ) -> RecognizedPage needs { std.tasks.Tasks } fails { Error } {
-    let AnalyzedPage { found, unread } = analyzed_page(engine, move gray, page_num, image_name, stated_dpi)?
+    check_config(engine.config)?
+    let dpi = working_dpi(engine.config, stated_dpi)
+    let osd: Option<tess.osd.Detection> = if engine.config.psm.is_osd_enabled() {
+        engine.find_orientation_parallel(gray, dpi.y)?
+    } else {
+        .None
+    }
+    let AnalyzedPage { found, unread } = analyzed_page_with_osd(engine, move gray, page_num, image_name, dpi, move osd)?
     let .Some(layout) = unread else { return found }
     let reader = line_reader(engine.config, layout, found.page.y_dpi)
     let stretches = stretches_on(reader)
@@ -115,11 +123,26 @@ priv fn analyzed_page(
     stated_dpi: Dpi,
 ) -> AnalyzedPage fails { Error } {
     check_config(engine.config)?
-    let psm = engine.config.psm
     let dpi = working_dpi(engine.config, stated_dpi)
-    let osd: Option<tess.osd.Detection> = .None
+    let osd: Option<tess.osd.Detection> = if engine.config.psm.is_osd_enabled() {
+        engine.find_orientation(gray, dpi.y)?
+    } else {
+        .None
+    }
+    analyzed_page_with_osd(engine, move gray, page_num, image_name, dpi, move osd)?
+}
+
+priv fn analyzed_page_with_osd(
+    engine: Engine,
+    move gray: tess.img.GrayImage,
+    page_num: u32,
+    image_name: str,
+    stated_dpi: Dpi,
+    move osd: Option<tess.osd.Detection>,
+) -> AnalyzedPage fails { Error } {
+    let psm = engine.config.psm
+    let dpi = stated_dpi
     if psm.is_osd_enabled() {
-        osd = engine.find_orientation(gray, dpi.y)?
         let turns = if osd is .Some(found) && psm != .OsdOnly { upright_turns(found) } else { 0 }
         if turns != 0 {
             gray = gray.rotated_orth(turns)
@@ -176,6 +199,20 @@ priv fn Engine.find_orientation(
 ) -> Option<tess.osd.Detection> fails { Error } {
     try {
         .Some(engine.detect_osd(gray, dpi)?)
+    } catch {
+        Error.Osd(.TooFewCharacters { .. }) if engine.config.psm != .OsdOnly => .None
+        e => fail e
+    }
+}
+
+/// Parallel version of `find_orientation`.
+priv fn Engine.find_orientation_parallel(
+    engine: Engine,
+    gray: tess.img.GrayImage,
+    dpi: u32,
+) -> Option<tess.osd.Detection> needs { std.tasks.Tasks } fails { Error } {
+    try {
+        .Some(engine.detect_osd_parallel(gray, dpi)?)
     } catch {
         Error.Osd(.TooFewCharacters { .. }) if engine.config.psm != .OsdOnly => .None
         e => fail e
