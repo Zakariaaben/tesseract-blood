@@ -77,17 +77,20 @@ pub fn DictOptions.none() -> DictOptions {
 
 /// Top-level single-line LSTM recognizer matching `tesseract::LSTMRecognizer`.
 ///
-/// Keeps its buffers, so reuse one recognizer for all lines.
+/// Keeps its buffers, so reuse one recognizer for all lines. Several threads can share it if each
+/// brings a `LineScratch`.
 pub struct Recognizer {
-    priv network: Network
+    priv model: Model
+    priv scratch: LineScratch
+}
+
+/// The part of a recognizer that stays the same while it reads lines.
+priv struct Model {
     priv unicharset: tess.data.Unicharset
     priv recoder: tess.data.Recoder
     /// Empty if the model has no word graphs or none were wanted.
     priv dict: tess.dict.Dict
-    priv search: BeamSearch
     priv lut: LutTables
-    /// Tensors of earlier lines, to use their buffers again.
-    priv spare: Vec<NetworkIo>
     priv network_str: str
     priv training_flags: i32
     priv training_iteration: i32
@@ -96,6 +99,21 @@ pub struct Recognizer {
     priv learning_rate: f32
     priv momentum: f32
     priv adam_beta: f32
+}
+
+/// Everything that changes while a recognizer reads a line. Reuse one for many lines.
+///
+/// `Recognizer.new_scratch` makes one, and it works with that recognizer only.
+pub struct LineScratch {
+    /// Its layers keep their buffers next to their weights, so every scratch has the weights too.
+    priv network: Network
+    priv search: BeamSearch
+    /// Tensors of earlier lines, to use their buffers again.
+    priv spare: Vec<NetworkIo>
+}
+
+priv fn LineScratch.new(move network: Network) -> LineScratch {
+    LineScratch { network, search: BeamSearch.new(), spare: [] }
 }
 
 /// Loads a `Recognizer` with whatever word graphs the model contains.
@@ -171,14 +189,11 @@ pub fn Recognizer.from_tessdata_with_dict(
         tess.dict.Dict.new(unicharset)
     }
 
-    Recognizer {
-        network
+    let model = Model {
         unicharset
         recoder
         dict
-        search: BeamSearch.new()
         lut: LutTables.new()
-        spare: []
         network_str
         training_flags
         training_iteration
@@ -188,30 +203,37 @@ pub fn Recognizer.from_tessdata_with_dict(
         momentum
         adam_beta
     }
+    Recognizer { model, scratch: LineScratch.new(move network) }
+}
+
+/// Makes the buffers for reading lines with `rec` on another thread.
+pub fn Recognizer.new_scratch(rec: Recognizer) -> LineScratch {
+    let network = rec.scratch.network
+    LineScratch.new(new_network(network.nodes.clone(), network.root))
 }
 
 /// Borrows the underlying LSTM `Network`.
 @inline
 pub fn Recognizer.network(rec: Recognizer) -> view Network {
-    rec.network
+    rec.scratch.network
 }
 
 /// Borrows the recognizer's `Unicharset`.
 @inline
 pub fn Recognizer.unicharset(rec: Recognizer) -> view tess.data.Unicharset {
-    rec.unicharset
+    rec.model.unicharset
 }
 
 /// Borrows the recognizer's `Recoder`.
 @inline
 pub fn Recognizer.recoder(rec: Recognizer) -> view tess.data.Recoder {
-    rec.recoder
+    rec.model.recoder
 }
 
 /// Borrows the dictionary, which is empty if none is loaded.
 @inline
 pub fn Recognizer.dict(rec: Recognizer) -> view tess.dict.Dict {
-    rec.dict
+    rec.model.dict
 }
 
 /// Replaces the dictionary with the chosen word graphs of `td`, dropping user words and patterns.
@@ -221,100 +243,100 @@ pub fn Recognizer.reload_dict(
     td: tess.data.Tessdata,
     options: DictOptions,
 ) fails { Error } {
-    rec.dict = load_dict_graphs(td, rec.unicharset, options)?
+    rec.model.dict = load_dict_graphs(td, rec.model.unicharset, options)?
 }
 
 /// Adds the lines of `text` as user words.
 pub fn Recognizer.add_user_words(mut rec: Recognizer, text: str) -> tess.dict.ListSummary {
-    rec.dict.add_user_words(text, rec.unicharset)
+    rec.model.dict.add_user_words(text, rec.model.unicharset)
 }
 
 /// Adds the lines of `text` as user patterns.
 pub fn Recognizer.add_user_patterns(mut rec: Recognizer, text: str) -> tess.dict.ListSummary {
-    rec.dict.add_user_patterns(text, rec.unicharset)
+    rec.model.dict.add_user_patterns(text, rec.model.unicharset)
 }
 
 /// Returns the VGSL network specification string serialized in the model.
 @inline
 pub fn Recognizer.network_str(rec: Recognizer) -> str {
-    rec.network_str.clone()
+    rec.model.network_str.clone()
 }
 
 /// Returns `true` if the model uses quantized int8 weights (`TF_INT_MODE`).
 @inline
 pub fn Recognizer.is_int_mode(rec: Recognizer) -> bool {
-    (rec.training_flags & TF_INT_MODE) != 0
+    (rec.model.training_flags & TF_INT_MODE) != 0
 }
 
 /// Returns `true` if input pixels must be quantized to `i8` before entering the network,
 /// matching `LSTMRecognizer::IntInput`.
 pub fn Recognizer.int_input(rec: Recognizer) -> bool {
-    rec.is_int_mode() && rec.network.first_weights_are_fully_connected() != 1
+    takes_int_input(rec.model, rec.scratch.network)
 }
 
 /// Returns `true` if the unicharset recoder is active (`TF_COMPRESS_UNICHARSET`).
 @inline
 pub fn Recognizer.is_recoding(rec: Recognizer) -> bool {
-    (rec.training_flags & TF_COMPRESS_UNICHARSET) != 0
+    (rec.model.training_flags & TF_COMPRESS_UNICHARSET) != 0
 }
 
 /// Returns the expected input height / depth (`network.num_inputs()`).
 @inline
 pub fn Recognizer.num_inputs(rec: Recognizer) -> i32 {
-    rec.network.num_inputs()
+    rec.scratch.network.num_inputs()
 }
 
 /// Returns the output softmax class count (`network.num_outputs()`).
 @inline
 pub fn Recognizer.num_outputs(rec: Recognizer) -> i32 {
-    rec.network.num_outputs()
+    rec.scratch.network.num_outputs()
 }
 
 /// Returns the CTC blank (`null_char`) class index.
 @inline
 pub fn Recognizer.null_char(rec: Recognizer) -> i32 {
-    rec.null_char
+    rec.model.null_char
 }
 
 /// Returns the serialized training flags bitmask.
 @inline
 pub fn Recognizer.training_flags(rec: Recognizer) -> i32 {
-    rec.training_flags
+    rec.model.training_flags
 }
 
 /// Returns the recorded training iteration count.
 @inline
 pub fn Recognizer.training_iteration(rec: Recognizer) -> i32 {
-    rec.training_iteration
+    rec.model.training_iteration
 }
 
 /// Returns the recorded sample iteration index (used to seed `TessRand`).
 @inline
 pub fn Recognizer.sample_iteration(rec: Recognizer) -> i32 {
-    rec.sample_iteration
+    rec.model.sample_iteration
 }
 
 /// Returns the recorded learning rate.
 @inline
 pub fn Recognizer.learning_rate(rec: Recognizer) -> f32 {
-    rec.learning_rate
+    rec.model.learning_rate
 }
 
 /// Returns the recorded momentum.
 @inline
 pub fn Recognizer.momentum(rec: Recognizer) -> f32 {
-    rec.momentum
+    rec.model.momentum
 }
 
 /// Returns the recorded Adam beta parameter.
 @inline
 pub fn Recognizer.adam_beta(rec: Recognizer) -> f32 {
-    rec.adam_beta
+    rec.model.adam_beta
 }
 
 /// Returns the output `LossType` reported by the network graph.
 pub fn Recognizer.output_loss_type(rec: Recognizer) -> LossType {
-    rec.network.output_shape(StaticShape.new()).loss_type
+    loss_type_of(rec.scratch.network)
 }
 
 /// Returns `true` for non-CTC simple softmax models (`LossType.Softmax`).
@@ -328,10 +350,17 @@ pub fn Recognizer.prepare_prescaled(
     rec: Recognizer,
     gray: tess.img.GrayImage,
 ) -> (tess.img.GrayImage, f32) fails { Error } {
+    prescale_line(rec.scratch.network, gray)?
+}
+
+priv fn prescale_line(
+    network: Network,
+    gray: tess.img.GrayImage,
+) -> (tess.img.GrayImage, f32) fails { Error } {
     if gray.width == 0 || gray.height == 0 {
         fail .EmptyImage
     }
-    let net_inputs = rec.network.num_inputs()
+    let net_inputs = network.num_inputs()
     let target_h = if net_inputs == 0 {
         std.num.min(gray.height.to_i32(), MAX_INPUT_HEIGHT)
     } else {
@@ -339,7 +368,7 @@ pub fn Recognizer.prepare_prescaled(
     }
     let im_factor = target_h.to_f32() / gray.height.to_f32()
     let scaled = scale_gray_checked(gray, im_factor, im_factor)?
-    let min_width_i = rec.network.x_scale_factor()
+    let min_width_i = network.x_scale_factor()
     let min_width = if min_width_i > 0 { min_width_i.to_u32() } else { 1u32 }
     if scaled.width < min_width || scaled.height < min_width {
         fail .ImageTooSmall { width: scaled.width, height: scaled.height, min_width }
@@ -357,19 +386,19 @@ pub fn Recognizer.recognize_line(
     dump_layers: bool,
 ) -> LineRecognition fails { Error } {
     let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
-    let scale_factor = rec.network.x_scale_factor().to_f32() / im_factor
+    let scale_factor = rec.scratch.network.x_scale_factor().to_f32() / im_factor
     let LineOutputs { inputs, outputs, inverted } =
-        run_network(mut rec, prescaled, invert_threshold, true)?
+        run_network(rec.model, mut rec.scratch, prescaled, invert_threshold, true)?
 
     let layers: Vec<(str, str, NetworkIo)> = if dump_layers {
-        let dump_rand = rec.seeded_rand()
+        let dump_rand = rec.model.seeded_rand()
         let dump_out = NetworkIo.new()
-        rec.network.forward_dump_top_layers(inputs, rec.lut, mut dump_rand, mut dump_out)?
+        rec.scratch.network.forward_dump_top_layers(inputs, rec.model.lut, mut dump_rand, mut dump_out)?
     } else {
         []
     }
 
-    let labels = greedy_ctc_labels(outputs, rec.null_char)
+    let labels = greedy_ctc_labels(outputs, rec.model.null_char)
     let text = rec.decode_labels(labels.view_of())
 
     LineRecognition {
@@ -398,6 +427,30 @@ pub fn Recognizer.recognize_line_decoded(
     read_line(recognize_words(mut rec, gray, line_box, options)?)
 }
 
+/// Recognizes a line like `recognize_line_decoded`, but changes nothing except `scratch`, so that
+/// several threads can read lines with one recognizer.
+pub fn Recognizer.recognize_line_decoded_with_scratch(
+    rec: Recognizer,
+    mut scratch: LineScratch,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> DecodedLine fails { Error } {
+    read_line(words_in(rec.model, mut scratch, gray, line_box, options)?)
+}
+
+/// Recognizes a line like `recognize_line_decoded_with_scratch`, but leaves its words as they lie
+/// on the page, for callers that take the reading direction from the whole paragraph.
+pub fn Recognizer.recognize_line_unordered_with_scratch(
+    rec: Recognizer,
+    mut scratch: LineScratch,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> LineReading fails { Error } {
+    LineReading { words: words_in(rec.model, mut scratch, gray, line_box, options)? }
+}
+
 /// Searches network outputs, such as those in `LineRecognition`, for the best text. See
 /// `Recognizer.recognize_line_decoded`.
 pub fn Recognizer.decode_outputs(
@@ -407,55 +460,67 @@ pub fn Recognizer.decode_outputs(
     line_box: CharBox,
     options: RecognizeOptions,
 ) -> DecodedLine fails { Error } {
-    read_line(decode_words(mut rec, outputs, scale_factor, line_box, options)?)
+    read_line(decode_words(rec.model, mut rec.scratch, outputs, scale_factor, line_box, options)?)
 }
 
-/// Recognizes the words of a line, from left to right.
+/// Recognizes the words of a line, from left to right, with the recognizer's own buffers.
 priv fn recognize_words(
     mut rec: Recognizer,
     gray: tess.img.GrayImage,
     line_box: CharBox,
     options: RecognizeOptions,
 ) -> Vec<LineWord> fails { Error } {
-    let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
-    let scale_factor = rec.network.x_scale_factor().to_f32() / im_factor
-    let line = run_network(mut rec, prescaled, options.invert_threshold, false)?
-    let words = decode_words(mut rec, line.outputs, scale_factor, line_box, options)?
+    words_in(rec.model, mut rec.scratch, gray, line_box, options)?
+}
+
+/// Recognizes the words of a line, from left to right.
+priv fn words_in(
+    model: Model,
+    mut scratch: LineScratch,
+    gray: tess.img.GrayImage,
+    line_box: CharBox,
+    options: RecognizeOptions,
+) -> Vec<LineWord> fails { Error } {
+    let (prescaled, im_factor) = prescale_line(scratch.network, gray)?
+    let scale_factor = scratch.network.x_scale_factor().to_f32() / im_factor
+    let line = run_network(model, mut scratch, prescaled, options.invert_threshold, false)?
+    let words = decode_words(model, mut scratch, line.outputs, scale_factor, line_box, options)?
     let LineOutputs { inputs, outputs, .. } = move line
-    rec.spare.push(move inputs)
-    rec.spare.push(move outputs)
+    scratch.spare.push(move inputs)
+    scratch.spare.push(move outputs)
     words
 }
 
 /// Searches network outputs for words, from left to right.
 priv fn decode_words(
-    mut rec: Recognizer,
+    model: Model,
+    mut scratch: LineScratch,
     outputs: NetworkIo,
     scale_factor: f32,
     line_box: CharBox,
     options: RecognizeOptions,
 ) -> Vec<LineWord> fails { Error } {
     let has_lists = !options.whitelist.is_empty() || !options.blacklist.is_empty()
-    let enabled = enabled_unichars(rec.unicharset, options.whitelist, options.blacklist)
+    let enabled = enabled_unichars(model.unicharset, options.whitelist, options.blacklist)
     let context = BeamContext {
-        recoder: rec.recoder
-        dict: rec.dict
-        use_dict: options.use_dict && !rec.dict.is_empty()
+        recoder: model.recoder
+        dict: model.dict
+        use_dict: options.use_dict && !model.dict.is_empty()
         enabled: if has_lists { .Some(enabled.view_of()) } else { .None }
-        null_char: rec.null_char.to_u32()
-        is_simple_text: rec.simple_text_output()
+        null_char: model.null_char.to_u32()
+        is_simple_text: loss_type_of(scratch.network) is .Softmax
         dict_ratio: options.dict_ratio
         cert_offset: options.cert_offset
         worst_dict_cert: options.worst_dict_cert
     }
-    rec.search.decode(outputs, context)?
-    let symbols = extract_path_as_unichar_ids(rec.search.extract_best_paths(context).best)
+    scratch.search.decode(outputs, context)?
+    let symbols = extract_path_as_unichar_ids(scratch.search.extract_best_paths(context).best)
     let choices: Vec<Vec<BeamChoice>> = if options.lstm_choice_mode != 0 {
-        rec.search.symbol_choices(outputs, context, symbols, options.lstm_choice_iterations)
+        scratch.search.symbol_choices(outputs, context, symbols, options.lstm_choice_iterations)
     } else {
         []
     }
-    line_words(rec.unicharset, context, symbols, choices, scale_factor, line_box)
+    line_words(model.unicharset, context, symbols, choices, scale_factor, line_box)
 }
 
 /// Tells by unichar id which characters may be read (`UNICHARSET::set_black_and_whitelist`).
@@ -505,20 +570,21 @@ priv struct LineOutputs {
 /// Edge noise makes a second pass over the same inputs differ slightly from the first. The
 /// reference makes one with `re_invert` if inverting did not help.
 priv fn run_network(
-    mut rec: Recognizer,
+    model: Model,
+    mut scratch: LineScratch,
     prescaled: tess.img.GrayImage,
     invert_threshold: f32,
     re_invert: bool,
 ) -> LineOutputs fails { Error } {
-    let input_shape = rec.network.input_shape()
-    let use_int_input = rec.int_input()
-    let null_char = rec.null_char.to_u32()
+    let input_shape = scratch.network.input_shape()
+    let use_int_input = takes_int_input(model, scratch.network)
+    let null_char = model.null_char.to_u32()
 
-    let inputs = take_tensor(mut rec.spare)
-    let outputs = take_tensor(mut rec.spare)
-    let rand = rec.seeded_rand()
+    let inputs = take_tensor(mut scratch.spare)
+    let outputs = take_tensor(mut scratch.spare)
+    let rand = model.seeded_rand()
     prepare_pix_input(input_shape, prescaled, use_int_input, mut rand, mut inputs)?
-    rec.network.forward(inputs, rec.lut, mut rand, mut outputs)?
+    scratch.network.forward(inputs, model.lut, mut rand, mut outputs)?
     if invert_threshold <= 0.0f32 {
         return LineOutputs { inputs, outputs, inverted: false }
     }
@@ -527,22 +593,22 @@ priv fn run_network(
         return LineOutputs { inputs, outputs, inverted: false }
     }
 
-    let inv_inputs = take_tensor(mut rec.spare)
-    let inv_outputs = take_tensor(mut rec.spare)
-    let inv_rand = rec.seeded_rand()
+    let inv_inputs = take_tensor(mut scratch.spare)
+    let inv_outputs = take_tensor(mut scratch.spare)
+    let inv_rand = model.seeded_rand()
     prepare_pix_input(input_shape, prescaled.inverted(), use_int_input, mut inv_rand, mut inv_inputs)?
-    rec.network.forward(inv_inputs, rec.lut, mut inv_rand, mut inv_outputs)?
+    scratch.network.forward(inv_inputs, model.lut, mut inv_rand, mut inv_outputs)?
     let (_, inv_mean, _) = inv_outputs.output_stats(null_char)
     if inv_mean > pos_mean {
-        rec.spare.push(move inputs)
-        rec.spare.push(move outputs)
+        scratch.spare.push(move inputs)
+        scratch.spare.push(move outputs)
         return LineOutputs { inputs: inv_inputs, outputs: inv_outputs, inverted: true }
     }
-    rec.spare.push(move inv_inputs)
-    rec.spare.push(move inv_outputs)
+    scratch.spare.push(move inv_inputs)
+    scratch.spare.push(move inv_outputs)
     if re_invert {
-        let re_rand = rec.seeded_rand()
-        rec.network.forward(inputs, rec.lut, mut re_rand, mut outputs)?
+        let re_rand = model.seeded_rand()
+        scratch.network.forward(inputs, model.lut, mut re_rand, mut outputs)?
     }
     LineOutputs { inputs, outputs, inverted: false }
 }
@@ -552,10 +618,19 @@ priv fn take_tensor(mut spare: Vec<NetworkIo>) -> NetworkIo {
     spare.pop() catch { std.NotFound { .. } => NetworkIo.new() }
 }
 
+/// Whether a network with these weights takes pixels as `i8` (`LSTMRecognizer::IntInput`).
+priv fn takes_int_input(model: Model, network: Network) -> bool {
+    (model.training_flags & TF_INT_MODE) != 0 && network.first_weights_are_fully_connected() != 1
+}
+
+priv fn loss_type_of(network: Network) -> LossType {
+    network.output_shape(StaticShape.new()).loss_type
+}
+
 /// Random source for one pass over the network, always starting from the model's own seed.
-priv fn Recognizer.seeded_rand(rec: Recognizer) -> TessRand {
+priv fn Model.seeded_rand(model: Model) -> TessRand {
     let rand = TessRand.new()
-    rand.set_sample_seed(rec.sample_iteration)
+    rand.set_sample_seed(model.sample_iteration)
     rand
 }
 
@@ -584,7 +659,7 @@ pub fn Recognizer.decode_labels(rec: Recognizer, labels: [i32]) -> str {
     let start: u64 = 0
     let n = labels.len()
     while start < n {
-        if labels[start] == rec.null_char {
+        if labels[start] == rec.model.null_char {
             start += 1
         } else {
             let (piece, next_start) = decode_label_at(rec, labels, start)
@@ -599,7 +674,7 @@ priv fn decode_label_at(rec: Recognizer, labels: [i32], start: u64) -> (str, u64
     let default_end = start + 1
     let n = labels.len()
     if rec.is_recoding() {
-        if labels[start] == rec.null_char {
+        if labels[start] == rec.model.null_char {
             return ("<null>", default_end)
         }
         let key = tess.data.RecodedKey.empty()
@@ -610,18 +685,18 @@ priv fn decode_label_at(rec: Recognizer, labels: [i32], start: u64) -> (str, u64
             }
             key = next_key
             index += 1
-            while index < n && labels[index] == rec.null_char {
+            while index < n && labels[index] == rec.model.null_char {
                 index += 1
             }
-            if rec.recoder.decode(key) is .Some(uni_id) {
+            if rec.model.recoder.decode(key) is .Some(uni_id) {
                 if index == n
                     || key.len() == tess.data.MAX_RECODED_LEN
-                    || rec.recoder.is_valid_first_code(labels[index])
+                    || rec.model.recoder.is_valid_first_code(labels[index])
                 {
                     if uni_id == tess.data.UNICHAR_SPACE {
                         return (" ", index)
                     }
-                    let text = rec.unicharset.normed_of(uni_id) ?? ""
+                    let text = rec.model.unicharset.normed_of(uni_id) ?? ""
                     return (move text, index)
                 }
             }
@@ -630,7 +705,7 @@ priv fn decode_label_at(rec: Recognizer, labels: [i32], start: u64) -> (str, u64
     }
 
     let lbl = labels[start]
-    if lbl == rec.null_char {
+    if lbl == rec.model.null_char {
         return ("<null>", default_end)
     }
     if lbl == tess.data.UNICHAR_SPACE.to_i32() {
@@ -639,7 +714,7 @@ priv fn decode_label_at(rec: Recognizer, labels: [i32], start: u64) -> (str, u64
     if lbl < 0 {
         return ("", default_end)
     }
-    let text = rec.unicharset.normed_of(lbl.to_u32()) ?? ""
+    let text = rec.model.unicharset.normed_of(lbl.to_u32()) ?? ""
     (move text, default_end)
 }
 

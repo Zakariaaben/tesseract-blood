@@ -31,6 +31,12 @@ pub fn MultiRecognizer.len(multi: MultiRecognizer) -> u64 {
     multi.recognizers.len()
 }
 
+/// The recognizer of the only language, or `.None` if there are several. Without a choice of
+/// language, no line depends on the lines before it, so they can be read in any order.
+pub fn MultiRecognizer.single(multi: MultiRecognizer) -> Option<view Recognizer> {
+    if multi.recognizers.len() == 1 { .Some(multi.recognizers[0]) } else { .None }
+}
+
 /// Position of the language to try first on the next line.
 pub fn MultiRecognizer.preferred(multi: MultiRecognizer) -> u64 {
     multi.preferred

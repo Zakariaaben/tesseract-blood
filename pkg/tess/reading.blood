@@ -1,0 +1,111 @@
+namespace tess
+
+/// Pages with fewer stretches are read without any threads.
+priv const MIN_PARALLEL_STRETCHES: u64 = 4
+
+/// More threads than this hardly make a page faster, but each one takes memory.
+priv const MAX_WORKERS: u64 = 8
+
+/// How many threads should share the reading of a page. Below 2, `read_in_order` does it best.
+///
+/// `max_threads` is the user's limit, or 0 without one.
+priv fn workers_for(stretch_count: u64, max_threads: u32) -> u64 needs { std.tasks.Tasks } {
+    if stretch_count < MIN_PARALLEL_STRETCHES || max_threads == 1 {
+        return 1
+    }
+    let limit = if max_threads == 0 { MAX_WORKERS } else { std.num.min(max_threads.to_u64(), MAX_WORKERS) }
+    std.num.min(std.num.min(std.tasks.Tasks.width(), stretch_count / 2), limit)
+}
+
+/// Reads one stretch after the other. With several languages, each line starts with the language
+/// that did best on the line before.
+priv fn read_in_order(
+    reader: LineReader,
+    mut languages: Option<tess.lstm.MultiRecognizer>,
+    stretches: [Stretch],
+) -> Vec<Option<tess.lstm.LineReading>> fails { Error } {
+    let .Some(recognizer) = std.mem.take(mut languages) else { fail .NoLanguages }
+    defer languages = .Some(move recognizer)
+    recognizer.reset()
+    let page = reader.layout.deskewed_gray
+    let parts: Vec<Option<tess.lstm.LineReading>> = Vec.with_capacity(stretches.len())
+    for stretch in stretches {
+        let place = char_box_of(stretch.area)
+        if reader.reads_whole_image {
+            parts.push(part_of(try recognizer.recognize_line_unordered(page, place, reader.recognize))?)
+        } else if (try page.clipped(rect_of(stretch.area))) is .Ok(crop) {
+            parts.push(part_of(try recognizer.recognize_line_unordered(crop, place, reader.recognize))?)
+        } else {
+            parts.push(.None)
+        }
+    }
+    parts
+}
+
+/// Reads the stretches with `workers` threads and gives the same as `read_in_order`, even the same
+/// error if several stretches fail.
+///
+/// Each thread takes the next stretch as soon as it is done with one, because some take much longer
+/// than others.
+priv fn read_in_parallel(
+    reader: LineReader,
+    recognizer: tess.lstm.Recognizer,
+    stretches: [Stretch],
+    workers: u64,
+) -> Vec<Option<tess.lstm.LineReading>> needs { std.tasks.Tasks } fails { Error } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let shares = std.tasks.run_workers(workers) { _ =>
+        let share: Vec<(u64, std.Result<Option<tess.lstm.LineReading>, Error>)> = []
+        let at = next.fetch_add(1, .Relaxed)
+        // A thread that comes too late need not prepare anything.
+        if at < stretches.len() {
+            let scratch = recognizer.new_scratch()
+            while at < stretches.len() {
+                share.push((at, try read_stretch(reader, recognizer, mut scratch, stretches[at])))
+                at = next.fetch_add(1, .Relaxed)
+            }
+        }
+        share
+    }
+    let results: Vec<std.Result<Option<tess.lstm.LineReading>, Error>> = [.Ok(.None) for _ in stretches]
+    for share in move shares {
+        for (at, result) in move share {
+            results[at] = move result
+        }
+    }
+    let parts: Vec<Option<tess.lstm.LineReading>> = Vec.with_capacity(results.len())
+    for result in move results {
+        parts.push(result?)
+    }
+    parts
+}
+
+/// Reads a stretch that is only a part of the page.
+priv fn read_stretch(
+    reader: LineReader,
+    recognizer: tess.lstm.Recognizer,
+    mut scratch: tess.lstm.LineScratch,
+    stretch: Stretch,
+) -> Option<tess.lstm.LineReading> fails { Error } {
+    let .Ok(crop) = (try reader.layout.deskewed_gray.clipped(rect_of(stretch.area))) else { return .None }
+    let place = char_box_of(stretch.area)
+    part_of(try recognizer.recognize_line_unordered_with_scratch(mut scratch, crop, place, reader.recognize))?
+}
+
+/// What the network made of a stretch. If it found nothing, or the image is too small for it, that
+/// is `.None`.
+priv fn part_of(
+    move result: std.Result<tess.lstm.LineReading, tess.lstm.Error>,
+) -> Option<tess.lstm.LineReading> fails { Error } {
+    let reading = try {
+        result?
+    } catch {
+        tess.lstm.Error.EmptyImage | tess.lstm.Error.ImageTooSmall { .. } => return .None
+        e => fail .Lstm(e)
+    }
+    if reading.is_empty() { .None } else { .Some(move reading) }
+}
+
+priv fn char_box_of(area: tess.render.BBox) -> tess.lstm.CharBox {
+    tess.lstm.CharBox { left: area.left, top: area.top, right: area.right, bottom: area.bottom }
+}

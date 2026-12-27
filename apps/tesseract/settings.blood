@@ -61,6 +61,13 @@ priv fn settings_for(command: CommandLine, tessdata_dir: str) -> Settings needs 
     settings
 }
 
+/// Reads OpenMP's variable for the number of threads, which also limits those of Tesseract. As in
+/// OpenMP, anything but a positive number sets no limit, for which this gives 0.
+priv fn max_threads_of(limit: str) -> u32 {
+    let threads = std.num.parse_u64(limit.trim()) ?? 0
+    std.num.min(threads, std.u32.MAX.to_u64()).to_u32()
+}
+
 /// Prints a warning unless the user asked for silence.
 priv fn warn(settings: Settings, warning: str) needs { std.sys.Stdio } {
     if !settings.is_quiet {

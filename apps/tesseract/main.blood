@@ -16,7 +16,8 @@ priv const FORMAT_ORDER: [tess.OutputFormat; 8] = [
 ]
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    // The pool starts no thread until a page has enough lines to share.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         try {
             run_cli(args)?
@@ -30,7 +31,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     if !args.is_empty() && args[0] == "--probe" {
         return run_probe(args[1..])?
     }
@@ -46,12 +47,15 @@ priv fn run_cli(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fa
 }
 
 /// Reads all pages of the input and writes every requested format.
-priv fn run_recognition(command: CommandLine) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error } {
+priv fn run_recognition(
+    command: CommandLine,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let tessdata_dir = tessdata_dir_of(command)
     let settings = settings_for(command, tessdata_dir)?
     for warning in settings.warnings {
         warn(settings, warning)
     }
+    settings.config.max_threads = max_threads_of(std.sys.Env.var_non_empty("OMP_THREAD_LIMIT") ?? "")
     let bytes = read_input(command.input)?
     let name = if is_standard_stream(command.input, "stdin") { "stdin" } else { command.input.clone() }
     let document = try {
@@ -110,20 +114,20 @@ priv fn warn_skipped(settings: Settings, path: str, count: u64) needs { std.sys.
     }
 }
 
-/// Decodes page `index` of the input and has the engine read it.
+/// Decodes page `index` of the input and has the engine read it, with threads if it has many lines.
 priv fn recognize_page(
     mut engine: tess.Engine,
     document: tess.Document,
     name: str,
     index: u64,
-) -> tess.RecognizedPage fails { Error } {
+) -> tess.RecognizedPage needs { std.tasks.Tasks } fails { Error } {
     let image = try {
         document.decode_page(index)?
     } catch {
         e => fail .Image { path: name.clone(), cause: e }
     }
     try {
-        engine.recognize_page(move image.gray, index.to_u32() + 1, name, image.dpi)?
+        engine.recognize_page_parallel(move image.gray, index.to_u32() + 1, name, image.dpi)?
     } catch {
         e => fail .Recognition(e)
     }
@@ -135,7 +139,7 @@ priv fn write_text(
     name: str,
     settings: Settings,
     output_base: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let formats = [format for format in FORMAT_ORDER if settings.formats.contains(format)]
     if formats.is_empty() {
         formats.push(.Text)
@@ -164,7 +168,7 @@ priv fn report_orientation(
     document: tess.Document,
     name: str,
     output_base: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let report = ""
     let too_few: Option<u64> = .None
     for index in 0..document.len() {
@@ -193,7 +197,7 @@ priv fn report_layout(
     mut engine: tess.Engine,
     document: tess.Document,
     name: str,
-) needs { std.sys.Stdio } fails { Error } {
+) needs { std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     for index in 0..document.len() {
         let found = recognize_page(mut engine, document, name, index)?
         // Tesseract measures the angle anticlockwise in radians.

@@ -4,7 +4,7 @@ Package {
     name: "tesseract-cli"
     src: "."
     entry: "tesseract_cli.main"
-    caps: [.Fs, .Env, .Stdio]
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
     deps: [
         Dep { name: "tess" }
         Dep { name: "tess.data" }

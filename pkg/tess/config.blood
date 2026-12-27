@@ -77,6 +77,8 @@ pub struct Config {
     pub remove_images: bool
     /// Lets plain text repeat spaces to match wide gaps on the page.
     pub preserve_interword_spaces: bool
+    /// Most threads that `Engine.recognize_page_parallel` may use. 0 leaves it to the engine.
+    pub max_threads: u32
     pub recognize: tess.lstm.RecognizeOptions
     pub render: tess.render.Options
     /// What `Engine.render` puts between the pages of plain text.
@@ -94,6 +96,7 @@ pub fn Config.default() -> Config {
         remove_lines: true
         remove_images: true
         preserve_interword_spaces: false
+        max_threads: 0
         recognize: tess.lstm.RecognizeOptions.default()
         render: tess.render.Options.default()
         page_separator: "\x0c"

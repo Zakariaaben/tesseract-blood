@@ -102,6 +102,12 @@ test "config names choose formats or files next to the models" {
     }
 }
 
+test "OpenMP's variable limits the threads" {
+    for (limit, expected) in [("1", 1u32), (" 4 ", 4), ("4294967296", std.u32.MAX), ("", 0), ("0", 0), ("-2", 0), ("many", 0), ("99999999999999999999", 0)] {
+        assert max_threads_of(limit) == expected
+    }
+}
+
 test "models are listed by path below the directory" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/models/script")?

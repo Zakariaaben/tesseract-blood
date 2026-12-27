@@ -703,6 +703,43 @@ test "a line reads the same after other lines, even ones that are tried inverted
     }
 }
 
+test "scratches of their own read lines like the recognizer itself and leave it alone" {
+    provide { std.sys.Host } {
+        let rec = load_model("/usr/share/tessdata/eng.traineddata")?
+        let gray = load_line("pkg/tess/lstm/testdata/en_line.png")?
+        // The second one is tried inverted, and the third one is not for this model.
+        let images = [gray.clone(), gray.inverted(), load_line("pkg/tess/lstm/testdata/ar_line.png")?]
+        let options = RecognizeOptions { lstm_choice_mode: 2, ..RecognizeOptions.default() }
+        // One scratch comes from a recognizer that has not read anything yet.
+        let scratches: Vec<LineScratch> = [rec.new_scratch()]
+        let expected = [rec.recognize_line_decoded(image, full_box(image), options)? for image in images]
+        scratches.push(rec.new_scratch())
+        for _ in 0..2 {
+            for i in 0..images.len() {
+                let image = images[i]
+                for k in 0..scratches.len() {
+                    let line = rec.recognize_line_decoded_with_scratch(mut scratches[k], image, full_box(image), options)?
+                    assert line.text == expected[i].text && line.is_ltr == expected[i].is_ltr
+                    assert certainties_of(line) == certainties_of(expected[i])
+                    assert [word.box for word in line.words] == [word.box for word in expected[i].words]
+                    let unordered =
+                        rec.recognize_line_unordered_with_scratch(mut scratches[k], image, full_box(image), options)?
+                    assert unordered.into_line(line.is_ltr).text == line.text
+                }
+            }
+        }
+        let empty = tess.img.GrayImage { width: 0, height: 0, pixels: [] }
+        let nothing = try rec.recognize_line_decoded_with_scratch(mut scratches[0], empty, full_box(empty), options)
+        assert nothing is .Err(.EmptyImage)
+        // An error does the scratch no harm.
+        let again = rec.recognize_line_decoded_with_scratch(mut scratches[0], gray, full_box(gray), options)?
+        assert certainties_of(again) == certainties_of(expected[0])
+
+        let only = MultiRecognizer.new([move rec])?
+        assert only.single() is .Some(same) && same.num_outputs() == 111
+    }
+}
+
 test "a digit whitelist leaves nothing but digits" {
     provide { std.sys.Host } {
         let rec = load_model("/usr/share/tessdata/eng.traineddata")?

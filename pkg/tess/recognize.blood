@@ -64,6 +64,56 @@ pub fn Engine.recognize_page(
     image_name: str,
     stated_dpi: Dpi,
 ) -> RecognizedPage fails { Error } {
+    let AnalyzedPage { found, unread } = analyzed_page(engine, move gray, page_num, image_name, stated_dpi)?
+    let .Some(layout) = unread else { return found }
+    let reader = line_reader(engine.config, layout, found.page.y_dpi)
+    let stretches = stretches_on(reader)
+    let parts = read_in_order(reader, mut engine.recognizer, stretches)?
+    found.page.blocks = assembled_blocks(reader, stretches, move parts)
+    found
+}
+
+/// Reads a page with the same result as `recognize_page`, but shares its lines among threads.
+///
+/// The threads come from the layer that provides `std.tasks.Tasks`, such as `std.tasks.PoolTasks`,
+/// and `Config.max_threads` limits them. Pages with few lines are read without any. So are pages in
+/// several languages, where the result of each line depends on the line before.
+pub fn Engine.recognize_page_parallel(
+    mut engine: Engine,
+    move gray: tess.img.GrayImage,
+    page_num: u32,
+    image_name: str,
+    stated_dpi: Dpi,
+) -> RecognizedPage needs { std.tasks.Tasks } fails { Error } {
+    let AnalyzedPage { found, unread } = analyzed_page(engine, move gray, page_num, image_name, stated_dpi)?
+    let .Some(layout) = unread else { return found }
+    let reader = line_reader(engine.config, layout, found.page.y_dpi)
+    let stretches = stretches_on(reader)
+    let workers = workers_for(stretches.len(), engine.config.max_threads)
+    let parts = if workers > 1 && engine.recognizer is .Some(languages) && languages.single() is .Some(recognizer) {
+        read_in_parallel(reader, recognizer, stretches, workers)?
+    } else {
+        read_in_order(reader, mut engine.recognizer, stretches)?
+    }
+    found.page.blocks = assembled_blocks(reader, stretches, move parts)
+    found
+}
+
+/// A page with everything but its text.
+priv struct AnalyzedPage {
+    priv found: RecognizedPage
+    /// The lines to read, or `.None` if `Config.psm` asks for no text.
+    priv unread: Option<tess.layout.Page>
+}
+
+/// Does what comes before reading: turns the page upright and finds its lines.
+priv fn analyzed_page(
+    engine: Engine,
+    move gray: tess.img.GrayImage,
+    page_num: u32,
+    image_name: str,
+    stated_dpi: Dpi,
+) -> AnalyzedPage fails { Error } {
     check_config(engine.config)?
     let psm = engine.config.psm
     let dpi = working_dpi(engine.config, stated_dpi)
@@ -90,7 +140,7 @@ pub fn Engine.recognize_page(
         blocks: []
     }
     if psm == .OsdOnly {
-        return RecognizedPage { page, image: gray, osd, skew_angle_deg: 0.0f32 }
+        return AnalyzedPage { found: RecognizedPage { page, image: gray, osd, skew_angle_deg: 0.0f32 }, unread: .None }
     }
 
     let layout = engine.find_layout(gray, dpi.y)?
@@ -98,23 +148,23 @@ pub fn Engine.recognize_page(
         page.x_dpi = layout.dpi
         page.y_dpi = layout.dpi
     }
-    let reader = LineReader {
+    let found = RecognizedPage { page, image: gray, osd, skew_angle_deg: layout.skew_angle_deg }
+    if psm == .AutoOnly {
+        let reader = line_reader(engine.config, layout, found.page.y_dpi)
+        found.page.blocks = [unread_block(reader, block) for block in reader.layout.blocks]
+        return AnalyzedPage { found, unread: .None }
+    }
+    AnalyzedPage { found, unread: .Some(move layout) }
+}
+
+priv fn line_reader(config: Config, layout: tess.layout.Page, dpi: u32) -> LineReader {
+    LineReader {
         layout
-        recognize: engine.config.recognize
-        reads_whole_image: psm.is_full_image()
-        keeps_gaps: engine.config.preserve_interword_spaces
-        dpi: page.y_dpi
+        recognize: config.recognize
+        reads_whole_image: config.psm.is_full_image()
+        keeps_gaps: config.preserve_interword_spaces
+        dpi
     }
-    page.blocks = if psm == .AutoOnly {
-        [unread_block(reader, block) for block in reader.layout.blocks]
-    } else {
-        // The recognizer changes while the configuration is in use, so take it out for a moment.
-        let .Some(recognizer) = std.mem.take(mut engine.recognizer) else { fail .NoLanguages }
-        let blocks = try read_blocks(reader, mut recognizer)
-        engine.recognizer = .Some(move recognizer)
-        blocks?
-    }
-    RecognizedPage { page, image: gray, osd, skew_angle_deg: layout.skew_angle_deg }
 }
 
 /// Orientation and script. Pages with too little text to tell give `.None`, unless nothing else

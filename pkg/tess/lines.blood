@@ -13,8 +13,8 @@ priv const RATING_COST: f32 = 5.0
 priv const MIN_SPACE: f32 = 0.5
 priv const MAX_SPACE: f32 = 1.0
 
-/// Reads the lines that page layout found and puts the results into the form that `tess.render`
-/// takes, with boxes on the input image.
+/// Finds what to read in the lines of the page layout, and puts what was read into the form that
+/// `tess.render` takes, with boxes on the input image.
 @derive(Copy)
 priv struct LineReader {
     priv layout: view tess.layout.Page
@@ -26,14 +26,48 @@ priv struct LineReader {
     priv dpi: u32
 }
 
-/// Recognizes all text blocks. Those without any text are left out, like their empty lines and
-/// paragraphs.
-priv fn read_blocks(
+/// A part of a line that the network reads in one go.
+@derive(Copy, Eq, Show)
+priv struct Stretch {
+    /// Position of its line among all lines of the text blocks.
+    priv line: u64
+    priv area: tess.render.BBox
+}
+
+/// Everything there is to read, in the order of the page.
+priv fn stretches_on(reader: LineReader) -> Vec<Stretch> {
+    let stretches: Vec<Stretch> = []
+    let line: u64 = 0
+    for block in reader.layout.blocks {
+        if !kind_of(block.kind).is_text() {
+            continue
+        }
+        for paragraph in block.paragraphs {
+            for source in paragraph.lines {
+                if reader.reads_whole_image {
+                    stretches.push(Stretch { line, area: box_of(source.crop_box) })
+                } else {
+                    for area in stretches_of(source) {
+                        stretches.push(Stretch { line, area })
+                    }
+                }
+                line += 1
+            }
+        }
+    }
+    stretches
+}
+
+/// Puts recognized lines into the blocks and paragraphs that page layout found. `parts` holds what
+/// was read in each of `stretches`. Blocks, paragraphs, and lines without any text are left out.
+priv fn assembled_blocks(
     reader: LineReader,
-    mut recognizer: tess.lstm.MultiRecognizer,
-) -> Vec<tess.render.Block> fails { Error } {
-    recognizer.reset()
+    stretches: [Stretch],
+    move parts: Vec<Option<tess.lstm.LineReading>>,
+) -> Vec<tess.render.Block> {
+    let readings = joined_parts(stretches, move parts)
     let blocks: Vec<tess.render.Block> = Vec.with_capacity(reader.layout.blocks.len())
+    let first: u64 = 0
     for block in reader.layout.blocks {
         if !kind_of(block.kind).is_text() {
             blocks.push(unread_block(reader, block))
@@ -41,9 +75,11 @@ priv fn read_blocks(
         }
         let paragraphs: Vec<tess.render.Paragraph> = Vec.with_capacity(block.paragraphs.len())
         for paragraph in block.paragraphs {
-            if reader.read_paragraph(mut recognizer, paragraph)? is .Some(read) {
+            let end = first + paragraph.lines.len()
+            if reader.assembled_paragraph(paragraph, mut readings[first..end]) is .Some(read) {
                 paragraphs.push(move read)
             }
+            first = end
         }
         if !paragraphs.is_empty() {
             let box = paragraphs[0].box
@@ -54,6 +90,30 @@ priv fn read_blocks(
         }
     }
     blocks
+}
+
+/// Joins the parts of each line, which follow each other from left to right.
+priv fn joined_parts(
+    stretches: [Stretch],
+    move parts: Vec<Option<tess.lstm.LineReading>>,
+) -> Vec<Option<tess.lstm.LineReading>> {
+    let readings: Vec<Option<tess.lstm.LineReading>> = Vec.with_capacity(parts.len())
+    let i: u64 = 0
+    for part in move parts {
+        if stretches[i].line == readings.len() {
+            readings.push(move part)
+        } else if part is .Some(next) {
+            let last = readings.len() - 1
+            if std.mem.take(mut readings[last]) is .Some(before) {
+                before.append(move next)
+                readings[last] = .Some(move before)
+            } else {
+                readings[last] = .Some(move next)
+            }
+        }
+        i += 1
+    }
+    readings
 }
 
 /// The block as page layout found it, with lines but no words.
@@ -75,35 +135,29 @@ priv fn unread_block(reader: LineReader, block: tess.layout.Block) -> tess.rende
     }
 }
 
-/// Recognizes a paragraph. Its direction follows from the words of all its lines, and their reading
-/// order from that.
-priv fn LineReader.read_paragraph(
+/// Takes the lines of a paragraph out of `readings`. Its direction follows from the words of all its
+/// lines, and their reading order from that.
+priv fn LineReader.assembled_paragraph(
     reader: LineReader,
-    mut recognizer: tess.lstm.MultiRecognizer,
     paragraph: tess.layout.Paragraph,
-) -> Option<tess.render.Paragraph> fails { Error } {
-    let readings: Vec<tess.lstm.LineReading> = []
-    let sources: Vec<u64> = []
+    mut readings: [Option<tess.lstm.LineReading>],
+) -> Option<tess.render.Paragraph> {
     let first: Vec<tess.dict.WordDirection> = []
     let others: Vec<tess.dict.WordDirection> = []
-    for i in 0..paragraph.lines.len() {
-        let .Some(reading) = reader.read_line(mut recognizer, paragraph.lines[i])? else { continue }
-        if readings.is_empty() {
-            first = reading.directions()
-        } else {
-            others.append_copy(reading.directions())
+    for i in 0..readings.len() {
+        if readings[i] is .Some(reading) {
+            if first.is_empty() {
+                first = reading.directions()
+            } else {
+                others.append_copy(reading.directions())
+            }
         }
-        readings.push(move reading)
-        sources.push(i)
     }
-    if readings.is_empty() {
-        return .None
-    }
-
     let is_ltr = tess.dict.is_paragraph_ltr(first, others)
     let lines: Vec<tess.render.Line> = Vec.with_capacity(readings.len())
-    for reading in move readings {
-        let source = paragraph.lines[sources[lines.len()]]
+    for i in 0..readings.len() {
+        let .Some(reading) = std.mem.take(mut readings[i]) else { continue }
+        let source = paragraph.lines[i]
         let direction: tess.render.TextDirection = if source.direction == .Vertical {
             .Vertical
         } else if reading.is_ltr() {
@@ -113,54 +167,14 @@ priv fn LineReader.read_paragraph(
         }
         lines.push(reader.fitted_line(source, reading.into_line(is_ltr), direction))
     }
+    if lines.is_empty() {
+        return .None
+    }
     let box = lines[0].box
     for line in lines {
         box = joined(box, line.box)
     }
     .Some(tess.render.Paragraph { box, lines: move lines, is_ltr })
-}
-
-/// Runs the recognizer on a line. Lines without text, or too small for the network, give `.None`.
-///
-/// Networks tend to see characters in wide blank areas, so the cells of a table row, for instance,
-/// are read one by one.
-priv fn LineReader.read_line(
-    reader: LineReader,
-    mut recognizer: tess.lstm.MultiRecognizer,
-    line: tess.layout.TextLine,
-) -> Option<tess.lstm.LineReading> fails { Error } {
-    if reader.reads_whole_image {
-        return read_area(mut recognizer, reader.layout.deskewed_gray, box_of(line.crop_box), reader.recognize)?
-    }
-    let whole: Option<tess.lstm.LineReading> = .None
-    for area in stretches_of(line) {
-        let .Ok(crop) = (try reader.layout.deskewed_gray.clipped(rect_of(area))) else { continue }
-        let .Some(part) = read_area(mut recognizer, crop, area, reader.recognize)? else { continue }
-        if std.mem.take(mut whole) is .Some(before) {
-            before.append(move part)
-            whole = .Some(move before)
-        } else {
-            whole = .Some(move part)
-        }
-    }
-    whole
-}
-
-/// Recognizes the text in `image`, which shows `area` of the page.
-priv fn read_area(
-    mut recognizer: tess.lstm.MultiRecognizer,
-    image: tess.img.GrayImage,
-    area: tess.render.BBox,
-    options: tess.lstm.RecognizeOptions,
-) -> Option<tess.lstm.LineReading> fails { Error } {
-    let place = tess.lstm.CharBox { left: area.left, top: area.top, right: area.right, bottom: area.bottom }
-    let reading = try {
-        recognizer.recognize_line_unordered(image, place, options)?
-    } catch {
-        tess.lstm.Error.EmptyImage | tess.lstm.Error.ImageTooSmall { .. } => return .None
-        e => fail .Lstm(e)
-    }
-    if reading.is_empty() { .None } else { .Some(move reading) }
 }
 
 /// Parts of a line's crop, from left to right, between gaps that are too wide to read across.
