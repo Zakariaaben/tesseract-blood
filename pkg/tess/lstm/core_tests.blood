@@ -112,6 +112,15 @@ priv fn assert_same_floats(actual: [f32], expected: [f32]) {
     }
 }
 
+test "the tables are the same as if the functions were called for each entry" {
+    let lut = LutTables.new()
+    let tanh = [std.f64.tanh(i.to_f64() / 256.0).to_f32() for i in 0..LUT_SIZE]
+    assert lut.tanh_table == with_steps(tanh)
+    let logistic = [(1.0 / (1.0 + std.f64.exp(-(i.to_f64() / 256.0)))).to_f32() for i in 0..LUT_SIZE]
+    assert lut.logistic_table == with_steps(logistic)
+    assert lut.tanh(1.0) == std.f64.tanh(1.0).to_f32() && lut.logistic(0.0) == 0.5
+}
+
 test "vector activations, quantization, and cell updates match scalar references bit for bit" {
     let lut = LutTables.new()
     let values = tricky_values()

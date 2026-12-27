@@ -23,12 +23,20 @@ pub struct LutTables {
 }
 
 /// Builds the 4096-entry `tanh` and `logistic` tables in `f64`, narrowed to `f32`.
+///
+/// Both functions follow from `exp`, and all powers that they take are products of a few. This gives
+/// the same tables as calling the functions for each entry, in a fraction of the time.
 pub fn LutTables.new() -> LutTables {
+    // exp(i / 256) is the product of an entry in each.
+    let fine = [std.f64.exp(i.to_f64() / 256.0) for i in 0u64..64]
+    let coarse = [std.f64.exp(i.to_f64() / 4.0) for i in 0u64..128]
+    let powers: Vec<f64> = Vec.filled(2 * LUT_SIZE, 0.0)
+    for i in 0..powers.len() {
+        powers[i] = coarse[i / 64] * fine[i % 64]
+    }
     LutTables {
-        tanh_table: with_steps([std.f64.tanh(i.to_f64() / 256.0f64).to_f32() for i in 0..LUT_SIZE])
-        logistic_table: with_steps(
-            [(1.0f64 / (1.0f64 + std.f64.exp(-(i.to_f64() / 256.0f64)))).to_f32() for i in 0..LUT_SIZE],
-        )
+        tanh_table: with_steps([((powers[2 * i] - 1.0) / (powers[2 * i] + 1.0)).to_f32() for i in 0..LUT_SIZE])
+        logistic_table: with_steps([(powers[i] / (powers[i] + 1.0)).to_f32() for i in 0..LUT_SIZE])
     }
 }
 

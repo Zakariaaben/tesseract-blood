@@ -25,9 +25,6 @@ priv const CHUNK: u64 = 16
 /// Input of `i8` weights: 127, which stands for 1.0, applied to the bias column.
 priv const BIAS_INPUT: i8 = 127
 
-/// `LOW_OFFSET` for four lanes at once. On single bytes, exclusive or does the same as adding.
-priv const LOW_OFFSETS: u64 = 0x0080_0080_0080_0080
-
 /// Added to the weights in low bytes, see `PackedShape`.
 priv const LOW_OFFSET: i32 = 128
 
@@ -235,117 +232,130 @@ priv fn new_packed_i8(shape: PackedShape) -> Vec<WeightLine> {
     Vec.filled(padded_to_blocks(shape.rows) / LINE_ROWS * shape.cols, WeightLine { first: zeros, second: zeros })
 }
 
-/// Packs `i8` weights, given row by row as bytes, from row `first` of the matrix on.
+/// Packs `i8` weights, given row by row as bytes, from row `first` of the matrix on. These rows must
+/// hold zeros so far.
 priv fn pack_i8_rows(shape: PackedShape, first: u64, bytes: [u8], mut packed: [WeightLine]) {
     let end = first + bytes.len() / shape.cols
     let row = first
     while row < end {
-        if row % VECTOR_ROWS == 0 && row + VECTOR_ROWS <= end {
-            let source = bytes[(row - first) * shape.cols..(row - first + VECTOR_ROWS) * shape.cols]
-            pack_vectors(shape, row, source, mut packed)
-            row += VECTOR_ROWS
+        // Rows are packed by vectors, whose other rows may come from another call or not at all.
+        let vector = row / VECTOR_ROWS * VECTOR_ROWS
+        let next = std.num.min(vector + VECTOR_ROWS, end)
+        let source = bytes[(row - first) * shape.cols..(next - first) * shape.cols]
+        if next - row == VECTOR_ROWS && shape.cols >= 8 {
+            pack_vectors(shape, vector, source, shape.cols, mut packed)
         } else {
-            let source = bytes[(row - first) * shape.cols..(row - first + 1) * shape.cols]
-            pack_row(shape, row, 0, source, mut packed)
-            row += 1
+            let width = std.num.max(shape.cols, 8)
+            let filled: Vec<u8> = Vec.filled(VECTOR_ROWS * width, 0)
+            for i in 0..next - row {
+                let to = (row - vector + i) * width
+                let line = source[i * shape.cols..(i + 1) * shape.cols]
+                let _ = std.slice.copy_from(mut filled[to..to + shape.cols], line)
+            }
+            pack_vectors(shape, vector, filled, width, mut packed)
         }
+        row = next
     }
 }
 
-/// Packs the weights of `row` from column `from` on.
-priv fn pack_row(shape: PackedShape, row: u64, from: u64, source: [u8], mut packed: [WeightLine]) {
-    for col in from..shape.cols {
-        let place = place_i8(shape, row, col)
-        let line = packed[place.line]
-        let lanes = (if place.is_second { line.second } else { line.first }).to_array()
-        lanes[place.lane] = if place.is_high {
-            (lanes[place.lane] & 255) | (source[col].to_i16() << 8)
-        } else {
-            (lanes[place.lane] & -256) | (source[col] ^ 0x80).to_i16()
-        }
-        put_vector(mut packed, place, std.simd.i16x16.from_array(lanes))
-    }
-}
-
-@inline
-priv fn put_vector(mut packed: [WeightLine], place: WeightPlace, vector: simd<i16, 16>) {
-    if place.is_second {
-        packed[place.line].second = vector
-    } else {
-        packed[place.line].first = vector
-    }
-}
-
-/// Packs 32 rows, which share their vectors. Eight rows and columns at a time are swapped as numbers
-/// of 64 bits, which takes a fraction of the time that moving single bytes does.
-priv fn pack_vectors(shape: PackedShape, first: u64, source: [u8], mut packed: [WeightLine]) {
-    let cols = shape.cols
+/// Packs 32 rows, which share their vectors, from `first` on. In `source`, rows are `width` bytes
+/// apart, at least eight. This does eight columns at a time, which takes a fraction of the time that
+/// moving single bytes does.
+priv fn pack_vectors(shape: PackedShape, first: u64, source: [u8], width: u64, mut packed: [WeightLine]) {
     let start = place_i8(shape, first, 0)
     let step = shape.block_lines(first)
-    let col: u64 = 0
-    while col + 8 <= cols {
-        let a = packed_eights(source, cols, 0, col)
-        let b = packed_eights(source, cols, 2, col)
-        let c = packed_eights(source, cols, 4, col)
-        let d = packed_eights(source, cols, 6, col)
-        for i in 0u64..8 {
+    let done: u64 = 0
+    while done < shape.cols {
+        // The last eight columns may include some that are done.
+        let col = std.num.min(done, width - 8)
+        let vectors = pack_eight_columns(source, width, col)
+        for i in done - col..std.num.min(shape.cols - col, 8) {
             let bytes: [u8; 32] = [0; 32]
-            std.bytes.store_u64_le_slice(mut bytes[0..32], 0, a[i] ^ LOW_OFFSETS)
-            std.bytes.store_u64_le_slice(mut bytes[0..32], 8, b[i] ^ LOW_OFFSETS)
-            std.bytes.store_u64_le_slice(mut bytes[0..32], 16, c[i] ^ LOW_OFFSETS)
-            std.bytes.store_u64_le_slice(mut bytes[0..32], 24, d[i] ^ LOW_OFFSETS)
-            let place = WeightPlace { line: start.line + (col + i) * step, ..start }
-            put_vector(mut packed, place, std.simd.i16x16.load(bytes, 0))
+            std.simd.u32x8.store(vectors[i], mut bytes[0..32], 0)
+            add_weights(mut packed[start.line + (col + i) * step], start.is_second, bytes)
         }
-        col += 8
-    }
-    for row in 0..VECTOR_ROWS {
-        pack_row(shape, first + row, col, source[row * cols..(row + 1) * cols], mut packed)
+        done = col + 8
     }
 }
 
-/// For eight columns from `col` on, a quarter of their vectors: those rows that follow `row` in the
-/// order of `PackedShape`.
+/// Adds the bytes of a vector to the weights in a line, of which one or the other is zero.
 @inline
-priv fn packed_eights(source: [u8], cols: u64, row: u64, col: u64) -> [u64; 8] {
-    transpose_bytes([
-        load_eight(source, row * cols + col),
-        load_eight(source, (row + 16) * cols + col),
-        load_eight(source, (row + 8) * cols + col),
-        load_eight(source, (row + 24) * cols + col),
-        load_eight(source, (row + 1) * cols + col),
-        load_eight(source, (row + 17) * cols + col),
-        load_eight(source, (row + 9) * cols + col),
-        load_eight(source, (row + 25) * cols + col),
+@overflow(wrap)
+priv fn add_weights(mut line: WeightLine, is_second: bool, bytes: [u8; 32]) {
+    let offsets = std.simd.i16x16.splat(LOW_OFFSET.to_i16())
+    // On the low byte, exclusive or adds the offset, as `PackedShape` tells. The line has it already.
+    let lanes = (std.simd.i16x16.load(bytes, 0) ^ offsets) - offsets
+    if is_second {
+        line.second = line.second + lanes
+    } else {
+        line.first = line.first + lanes
+    }
+}
+
+/// The vectors of eight columns from `col` on, each with a byte of every row in the order that
+/// `PackedShape` tells.
+///
+/// A vector has four parts of eight bytes. So this swaps rows and columns of four squares with eight
+/// rows and eight bytes in a row, all at once.
+@inline
+priv fn pack_eight_columns(source: [u8], cols: u64, col: u64) -> [simd<u32, 8>; 8] {
+    let a = load_squares_row(source, cols, 0, col)
+    let b = load_squares_row(source, cols, 16, col)
+    let c = load_squares_row(source, cols, 8, col)
+    let d = load_squares_row(source, cols, 24, col)
+    let e = load_squares_row(source, cols, 1, col)
+    let f = load_squares_row(source, cols, 17, col)
+    let g = load_squares_row(source, cols, 9, col)
+    let h = load_squares_row(source, cols, 25, col)
+    // First swap halves of rows, then quarters, then single bytes.
+    let (a, e) = swap_halves(a, e)
+    let (b, f) = swap_halves(b, f)
+    let (c, g) = swap_halves(c, g)
+    let (d, h) = swap_halves(d, h)
+    let (a, c) = swap_bits(a, c, 16, 0x0000_FFFF)
+    let (b, d) = swap_bits(b, d, 16, 0x0000_FFFF)
+    let (e, g) = swap_bits(e, g, 16, 0x0000_FFFF)
+    let (f, h) = swap_bits(f, h, 16, 0x0000_FFFF)
+    let (a, b) = swap_bits(a, b, 8, 0x00FF_00FF)
+    let (c, d) = swap_bits(c, d, 8, 0x00FF_00FF)
+    let (e, f) = swap_bits(e, f, 8, 0x00FF_00FF)
+    let (g, h) = swap_bits(g, h, 8, 0x00FF_00FF)
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Loads the same row of each square, eight bytes from `col` on. The squares are two rows apart.
+@inline
+priv fn load_squares_row(source: [u8], cols: u64, row: u64, col: u64) -> simd<u32, 8> {
+    let at = row * cols + col
+    let step = 2 * cols
+    std.simd.u32x8.from_array([
+        std.bytes.load_u32_le(source, at),
+        std.bytes.load_u32_le(source, at + 4),
+        std.bytes.load_u32_le(source, at + step),
+        std.bytes.load_u32_le(source, at + step + 4),
+        std.bytes.load_u32_le(source, at + 2 * step),
+        std.bytes.load_u32_le(source, at + 2 * step + 4),
+        std.bytes.load_u32_le(source, at + 3 * step),
+        std.bytes.load_u32_le(source, at + 3 * step + 4),
     ])
 }
 
-/// Eight weights in a row.
+/// Swaps the second half of each row in `a` with the first half of that in `b`.
 @inline
-priv fn load_eight(bytes: [u8], at: u64) -> u64 {
-    std.bytes.load_u64_le(bytes, at)
+priv fn swap_halves(a: simd<u32, 8>, b: simd<u32, 8>) -> (simd<u32, 8>, simd<u32, 8>) {
+    let x = a.to_array()
+    let y = b.to_array()
+    (
+        std.simd.u32x8.from_array([x[0], y[0], x[2], y[2], x[4], y[4], x[6], y[6]]),
+        std.simd.u32x8.from_array([x[1], y[1], x[3], y[3], x[5], y[5], x[7], y[7]]),
+    )
 }
 
-/// Swaps rows and columns of a square of bytes. Each number is a row, starting at its lowest byte.
+/// Swaps the bits of `a` that `mask` marks after a shift with those of `b` that it marks.
 @inline
-priv fn transpose_bytes(rows: [u64; 8]) -> [u64; 8] {
-    let m = rows
-    for i in 0u64..4 {
-        let swap = ((m[i] >> 32) ^ m[i + 4]) & 0x0000_0000_FFFF_FFFF
-        m[i] = m[i] ^ (swap << 32)
-        m[i + 4] = m[i + 4] ^ swap
-    }
-    for i in [0u64, 1, 4, 5] {
-        let swap = ((m[i] >> 16) ^ m[i + 2]) & 0x0000_FFFF_0000_FFFF
-        m[i] = m[i] ^ (swap << 16)
-        m[i + 2] = m[i + 2] ^ swap
-    }
-    for i in [0u64, 2, 4, 6] {
-        let swap = ((m[i] >> 8) ^ m[i + 1]) & 0x00FF_00FF_00FF_00FF
-        m[i] = m[i] ^ (swap << 8)
-        m[i + 1] = m[i + 1] ^ swap
-    }
-    m
+priv fn swap_bits(a: simd<u32, 8>, b: simd<u32, 8>, shift: u32, mask: u32) -> (simd<u32, 8>, simd<u32, 8>) {
+    let swapped = ((a >> shift) ^ b) & std.simd.u32x8.splat(mask)
+    (a ^ (swapped << shift), b ^ swapped)
 }
 
 /// Computes `out = W * u` for `i8` weights: the integer products including the bias, multiplied by
