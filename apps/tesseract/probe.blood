@@ -105,7 +105,7 @@ priv fn beam_text_of(
 }
 
 priv fn load_recognizer(path: str) -> tess.lstm.Recognizer needs { std.sys.Fs } fails { Error } {
-    let language = load_language(path, "")?
+    let language = load_language(path, "", tess.lstm.DictOptions.all())?
     try {
         tess.lstm.Recognizer.from_tessdata(language.tessdata)?
     } catch {

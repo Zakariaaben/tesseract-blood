@@ -10,6 +10,15 @@ pub struct EntrySpan {
     pub len: u64
 }
 
+/// Parsed component directory of a `.traineddata` archive, before reading component payloads.
+@derive(Eq, Show)
+pub struct ArchiveHeader {
+    pub big_endian: bool
+    pub num_entries: u64
+    pub header_end: u64
+    pub entries: [EntrySpan; 24]
+}
+
 /// Parsed `.traineddata` container owning a single backing byte buffer with zero-copy
 /// slices into each present component.
 pub struct Tessdata {
@@ -24,69 +33,108 @@ priv fn read_entry_offset(buf: [u8], index: u64, big_endian: bool) -> i64 {
     (if big_endian { v.swap_bytes() } else { v }).to_i64()
 }
 
-/// Parses a `.traineddata` binary buffer, taking ownership to avoid copying component data.
-pub fn Tessdata.from_bytes(move raw: Vec<u8>) -> Tessdata fails { Error } {
-    let total_len = raw.len()
+/// Returns the byte length (`4 + num_entries * 8`) of the `.traineddata` directory header from
+/// at least its first 4 bytes.
+pub fn header_size_needed(prefix: [u8]) -> u64 fails { Error } {
+    if prefix.len() < 4 {
+        fail .UnexpectedEof { at: 0, needed: 4 }
+    }
+    let raw_count = std.bytes.load_u32_le(prefix, 0)
+    let num_entries: u64 = if raw_count.to_u64() > MAX_TESSDATA_ENTRIES {
+        let swapped = raw_count.swap_bytes().to_u64()
+        if swapped > MAX_TESSDATA_ENTRIES {
+            fail .InvalidHeader { reason: "entry count exceeds limit in both byte orders" }
+        }
+        swapped
+    } else {
+        raw_count.to_u64()
+    }
+    4 + num_entries * 8
+}
+
+/// Parses the `.traineddata` directory header from `header_bytes` against an archive of length
+/// `total_len`, allowing callers to read only selected components from disk.
+pub fn parse_archive_header(header_bytes: [u8], total_len: u64) -> ArchiveHeader fails { Error } {
     let entries: [EntrySpan; 24] = [EntrySpan { offset: 0, len: 0 }; 24]
+    if header_bytes.len() < 4 || total_len < 4 {
+        fail .UnexpectedEof { at: 0, needed: 4 }
+    }
     let big_endian = false
-    {
-        let buf = raw.view_of()
-        if total_len < 4 {
-            fail .UnexpectedEof { at: 0, needed: 4 }
+    let raw_count = std.bytes.load_u32_le(header_bytes, 0)
+    let num_entries: u64 = if raw_count.to_u64() > MAX_TESSDATA_ENTRIES {
+        let swapped = raw_count.swap_bytes().to_u64()
+        if swapped > MAX_TESSDATA_ENTRIES {
+            fail .InvalidHeader { reason: "entry count exceeds limit in both byte orders" }
         }
-        let raw_count = std.bytes.load_u32_le(buf, 0)
-        let num_entries: u64 = if raw_count.to_u64() > MAX_TESSDATA_ENTRIES {
-            let swapped = raw_count.swap_bytes().to_u64()
-            if swapped > MAX_TESSDATA_ENTRIES {
-                fail .InvalidHeader { reason: "entry count exceeds limit in both byte orders" }
-            }
-            big_endian = true
-            swapped
-        } else {
-            raw_count.to_u64()
-        }
+        big_endian = true
+        swapped
+    } else {
+        raw_count.to_u64()
+    }
 
-        let header_end = 4 + num_entries * 8
-        if header_end > total_len {
-            fail .UnexpectedEof { at: 4, needed: num_entries * 8 }
-        }
+    let header_end = 4 + num_entries * 8
+    if header_end > total_len || header_end > header_bytes.len() {
+        fail .UnexpectedEof { at: 4, needed: num_entries * 8 }
+    }
 
-        let limit = if num_entries < COMPONENT_COUNT { num_entries } else { COMPONENT_COUNT }
-        for i in 0..limit {
-            let off = read_entry_offset(buf, i, big_endian)
-            if off == -1 {
-                continue
-            }
-            if off < 0 {
-                fail .InvalidEntry { index: i, reason: "negative offset other than -1" }
-            }
-            let start = off.to_u64()
-            if start < header_end || start > total_len {
-                fail .InvalidEntry { index: i, reason: "offset outside archive bounds" }
-            }
-            let next_off = total_len
-            let j = i + 1
-            while j < num_entries {
-                let jo = read_entry_offset(buf, j, big_endian)
-                if jo != -1 {
-                    if jo < 0 || jo.to_u64() > total_len {
-                        fail .InvalidEntry { index: j, reason: "next entry offset out of bounds" }
-                    }
-                    next_off = jo.to_u64()
-                    break
+    let limit = if num_entries < COMPONENT_COUNT { num_entries } else { COMPONENT_COUNT }
+    for i in 0..limit {
+        let off = read_entry_offset(header_bytes, i, big_endian)
+        if off == -1 {
+            continue
+        }
+        if off < 0 {
+            fail .InvalidEntry { index: i, reason: "negative offset other than -1" }
+        }
+        let start = off.to_u64()
+        if start < header_end || start > total_len {
+            fail .InvalidEntry { index: i, reason: "offset outside archive bounds" }
+        }
+        let next_off = total_len
+        let j = i + 1
+        while j < num_entries {
+            let jo = read_entry_offset(header_bytes, j, big_endian)
+            if jo != -1 {
+                if jo < 0 || jo.to_u64() > total_len {
+                    fail .InvalidEntry { index: j, reason: "next entry offset out of bounds" }
                 }
-                j += 1
+                next_off = jo.to_u64()
+                break
             }
-            if next_off < start {
-                fail .InvalidEntry { index: i, reason: "non-monotonic entry offsets" }
-            }
-            let span_len = next_off - start
-            if span_len > 0 {
-                entries[i] = EntrySpan { offset: start, len: span_len }
-            }
+            j += 1
+        }
+        if next_off < start {
+            fail .InvalidEntry { index: i, reason: "non-monotonic entry offsets" }
+        }
+        let span_len = next_off - start
+        if span_len > 0 {
+            entries[i] = EntrySpan { offset: start, len: span_len }
+        }
+    }
+    ArchiveHeader { big_endian, num_entries, header_end, entries }
+}
+
+/// Builds a `Tessdata` container directly from selectively loaded component payloads and their
+/// spans inside `raw`.
+pub fn Tessdata.from_parts(
+    move raw: Vec<u8>,
+    big_endian: bool,
+    entries: [EntrySpan; 24],
+) -> Tessdata fails { Error } {
+    let total_len = raw.len()
+    for i in 0..COMPONENT_COUNT {
+        let span = entries[i]
+        if span.len != 0 && (span.offset > total_len || span.len > total_len - span.offset) {
+            fail .InvalidEntry { index: i, reason: "component span outside buffer bounds" }
         }
     }
     Tessdata { raw, big_endian, entries }
+}
+
+/// Parses a `.traineddata` binary buffer, taking ownership to avoid copying component data.
+pub fn Tessdata.from_bytes(move raw: Vec<u8>) -> Tessdata fails { Error } {
+    let header = parse_archive_header(raw.view_of(), raw.len())?
+    Tessdata { raw, big_endian: header.big_endian, entries: header.entries }
 }
 
 /// Returns whether the archive header was big-endian (`TFile::swap_` on little-endian hosts).

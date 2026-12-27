@@ -510,6 +510,24 @@ test "loads real system eng.traineddata unicharset and recoder" {
         assert rec.code_range() > 0
         assert rec.encode(UNICHAR_SPACE) is .Some(sp) && sp.key.code_at(0) == 0
 
+        // Validate selective header parsing & Tessdata.from_parts against full load.
+        let full_raw = std.sys.Fs.read("/usr/share/tessdata/eng.traineddata")?
+        let hdr_len = header_size_needed(full_raw.view_of()[0..4])?
+        assert hdr_len == 4 + 24 * 8
+        let hdr = parse_archive_header(full_raw.view_of()[0..hdr_len], full_raw.len())?
+        assert !hdr.big_endian && hdr.num_entries == 24 && hdr.header_end == hdr_len
+        let lstm_span = hdr.entries[ComponentKind.Lstm.index()]
+        assert lstm_span.len > 0
+        let subset_raw: Vec<u8> = full_raw.view_of()[lstm_span.offset..lstm_span.offset + lstm_span.len].to_vec()
+        let sub_entries: [EntrySpan; 24] = [EntrySpan { offset: 0, len: 0 }; 24]
+        sub_entries[ComponentKind.Lstm.index()] = EntrySpan { offset: 0, len: lstm_span.len }
+        let sub_td = Tessdata.from_parts(move subset_raw, hdr.big_endian, sub_entries)?
+        assert sub_td.has_lstm() && !sub_td.has_base()
+        assert sub_td.component(.Lstm) == td.component(.Lstm)
+        let bad_entries: [EntrySpan; 24] = [EntrySpan { offset: 0, len: 0 }; 24]
+        bad_entries[ComponentKind.Lstm.index()] = EntrySpan { offset: 1, len: 5 }
+        assert (try Tessdata.from_parts([0u8, 1u8, 2u8], false, bad_entries)) is .Err(.InvalidEntry { .. })
+
         // Validate system osd.traineddata unicharset (1767 entries) when present.
         if std.sys.Fs.exists("/usr/share/tessdata/osd.traineddata")? {
             let osd_td = Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?

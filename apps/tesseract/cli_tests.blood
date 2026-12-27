@@ -118,7 +118,7 @@ test "models are listed by path below the directory" {
         collect_languages("/models", "", 0, mut names)?
         names.sort()
         assert names == ["eng", "script/Latin"]
-        let missing = try load_language(traineddata_path("/models", "fra"), "fra")
+        let missing = try load_language(traineddata_path("/models", "fra"), "fra", tess.lstm.DictOptions.all())
         assert missing is .Err(.MissingModel { path }) && path == "/models/fra.traineddata"
     }
 }

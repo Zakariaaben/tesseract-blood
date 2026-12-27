@@ -84,7 +84,7 @@ priv fn load_engine(
     } else {
         let languages: Vec<tess.LanguageData> = []
         for name in command.languages {
-            languages.push(load_language(traineddata_path(tessdata_dir, name), name)?)
+            languages.push(load_language(traineddata_path(tessdata_dir, name), name, settings.graphs)?)
         }
         let dictionary = tess.Dictionary {
             graphs: settings.graphs
@@ -104,7 +104,7 @@ priv fn load_engine(
         return engine
     }
     let path = osd_model_path(tessdata_dir)?
-    let osd = load_language(path, "osd")?
+    let osd = load_osd_language(path)?
     try { engine.with_osd(osd.tessdata)? } catch { e => fail .Model { path, cause: e } }
 }
 

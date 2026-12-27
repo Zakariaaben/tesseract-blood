@@ -81,18 +81,153 @@ priv fn traineddata_path(tessdata_dir: str, language: str) -> str {
     std.path.join(tessdata_dir, "$language$MODEL_EXTENSION")
 }
 
-/// Loads `<language>.traineddata` from `path`.
-priv fn load_language(path: str, language: str) -> tess.LanguageData needs { std.sys.Fs } fails { Error } {
-    let raw = try {
-        std.sys.Fs.read(path)?
+/// Loads `<language>.traineddata` from `path`, reading only the LSTM and dictionary components
+/// asked for by `graphs` so unused legacy templates are never read into memory.
+priv fn load_language(
+    path: str,
+    language: str,
+    graphs: tess.lstm.DictOptions,
+) -> tess.LanguageData needs { std.sys.Fs } fails { Error } {
+    let td = read_traineddata_selective(path, false, graphs)?
+    tess.LanguageData { name: language.clone(), tessdata: move td }
+}
+
+/// Loads `osd.traineddata` from `path`, reading only the static OSD template components.
+priv fn load_osd_language(path: str) -> tess.LanguageData needs { std.sys.Fs } fails { Error } {
+    let td = read_traineddata_selective(path, true, tess.lstm.DictOptions.none())?
+    tess.LanguageData { name: "osd", tessdata: move td }
+}
+
+/// Opens a `.traineddata` archive, parses only its small directory header, and reads solely the
+/// required component byte ranges via `pread` (`std.sys.Fs.read_at`) with contiguous span
+/// coalescing.
+priv fn read_traineddata_selective(
+    path: str,
+    for_osd: bool,
+    graphs: tess.lstm.DictOptions,
+) -> tess.data.Tessdata needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
     } catch {
         std.sys.IoError { kind, .. } if kind is .NotFound => fail .MissingModel { path: path.clone() }
         e => fail .File { path: path.clone(), cause: e }
     }
-    try {
-        tess.LanguageData.from_bytes(language, move raw)?
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let file_len = try {
+        std.sys.Fs.size(fd)?
     } catch {
-        e => fail .Model { path: path.clone(), cause: e }
+        e => fail .File { path: path.clone(), cause: e }
+    }
+
+    let probe_len = std.num.min(file_len, 256)
+    let hdr_buf = std.bytes.Bytes.with_capacity(probe_len)
+    read_exact_at_file(fd, 0, probe_len, mut hdr_buf, path)?
+
+    let header_len = try {
+        tess.data.header_size_needed(hdr_buf.view_of())?
+    } catch {
+        e => fail .Model { path: path.clone(), cause: .Data(e) }
+    }
+    if header_len > file_len {
+        fail .Model { path: path.clone(), cause: .Data(.UnexpectedEof { at: 4, needed: header_len - 4 }) }
+    }
+    if header_len > probe_len {
+        read_exact_at_file(fd, probe_len, header_len - probe_len, mut hdr_buf, path)?
+    }
+
+    let header = try {
+        tess.data.parse_archive_header(hdr_buf.view_of(), file_len)?
+    } catch {
+        e => fail .Model { path: path.clone(), cause: .Data(e) }
+    }
+
+    let need_base_unichar = for_osd || header.entries[tess.data.ComponentKind.LstmUnicharset.index()].len == 0
+    let keep: [bool; 24] = [false; 24]
+    if for_osd {
+        keep[tess.data.ComponentKind.Unicharset.index()] = true
+        keep[tess.data.ComponentKind.Inttemp.index()] = true
+        keep[tess.data.ComponentKind.Pffmtable.index()] = true
+        keep[tess.data.ComponentKind.Normproto.index()] = true
+        keep[tess.data.ComponentKind.ShapeTable.index()] = true
+    } else {
+        keep[tess.data.ComponentKind.LangConfig.index()] = true
+        keep[tess.data.ComponentKind.Unicharset.index()] = need_base_unichar
+        keep[tess.data.ComponentKind.Ambigs.index()] = true
+        keep[tess.data.ComponentKind.Lstm.index()] = true
+        keep[tess.data.ComponentKind.LstmPuncDawg.index()] = graphs.punctuation
+        keep[tess.data.ComponentKind.LstmSystemDawg.index()] = graphs.words
+        keep[tess.data.ComponentKind.LstmNumberDawg.index()] = graphs.numbers
+        keep[tess.data.ComponentKind.LstmUnicharset.index()] = true
+        keep[tess.data.ComponentKind.LstmRecoder.index()] = true
+        keep[tess.data.ComponentKind.Version.index()] = true
+    }
+
+    let total_keep: u64 = 0
+    for i in 0..tess.data.COMPONENT_COUNT {
+        if keep[i] {
+            total_keep += header.entries[i].len
+        }
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(total_keep)
+    let remapped: [tess.data.EntrySpan; 24] = [tess.data.EntrySpan { offset: 0, len: 0 }; 24]
+    let i: u64 = 0
+    while i < tess.data.COMPONENT_COUNT {
+        if !keep[i] || header.entries[i].len == 0 {
+            i += 1
+            continue
+        }
+        let run_file_start = header.entries[i].offset
+        let run_file_end = run_file_start + header.entries[i].len
+        let run_buf_start = payload.len()
+        remapped[i] = tess.data.EntrySpan { offset: run_buf_start, len: header.entries[i].len }
+        let j = i + 1
+        while j < tess.data.COMPONENT_COUNT {
+            if keep[j] && header.entries[j].len != 0 && header.entries[j].offset == run_file_end {
+                let dst_off = run_buf_start + (run_file_end - run_file_start)
+                remapped[j] = tess.data.EntrySpan { offset: dst_off, len: header.entries[j].len }
+                run_file_end += header.entries[j].len
+                j += 1
+            } else if !keep[j] || header.entries[j].len == 0 {
+                // Stop coalescing only if a skipped non-empty component sits in the middle.
+                if header.entries[j].len != 0 {
+                    break
+                }
+                j += 1
+            } else {
+                break
+            }
+        }
+        read_exact_at_file(fd, run_file_start, run_file_end - run_file_start, mut payload, path)?
+        i = j
+    }
+
+    try {
+        tess.data.Tessdata.from_parts(std.bytes.Bytes.into_vec(move payload), header.big_endian, remapped)?
+    } catch {
+        e => fail .Model { path: path.clone(), cause: .Data(e) }
+    }
+}
+
+priv fn read_exact_at_file(
+    fd: std.os.Fd,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+    path: str,
+) needs { std.sys.Fs } fails { Error } {
+    let done: u64 = 0
+    while done < len {
+        let got = try {
+            std.sys.Fs.read_at(fd, at + done, len - done, mut into)?
+        } catch {
+            e => fail .File { path: path.clone(), cause: e }
+        }
+        if got == 0 {
+            fail .Model { path: path.clone(), cause: .Data(.UnexpectedEof { at: at + done, needed: len - done }) }
+        }
+        done += got
     }
 }
 
