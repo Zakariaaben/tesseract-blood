@@ -20,6 +20,18 @@ priv const AMBIGUITY_MARGIN: f32 = 1.0
 priv const HAN_IN_KOREAN: f32 = 0.7
 priv const HAN_IN_JAPANESE: f32 = 0.3
 
+/// Maximum worker threads used by parallel OSD.
+priv const MAX_PARALLEL_WORKERS: u64 = 8
+
+/// Minimum sampled components per worker before adding another thread.
+priv const MIN_BLOBS_PER_WORKER: u64 = 5
+
+/// Dynamic work-stealing chunk size (sampled components per atomic claim).
+priv const PARALLEL_CHUNK_SIZE: u64 = 4
+
+/// Sentinel indicating a component cast no unambiguous script vote in an orientation.
+priv const NO_SCRIPT_VOTE: u16 = 0xFFFFu16
+
 /// Orientation and script of a page, as `tesseract --psm 0` reports them.
 ///
 /// `orientation_id` counts the quarter turns anticlockwise that make the text upright, and
@@ -96,6 +108,111 @@ pub fn Model.detect_binary(model: Model, bin: tess.img.BinaryImage) -> Detection
     model.detect_blobs(blobs)?
 }
 
+/// Detects the orientation and script of a page image in parallel, producing a result
+/// bit-identical to `Model.detect_gray`. `max_threads` caps worker count (0 uses up to 8;
+/// 1 runs sequentially).
+pub fn Model.detect_gray_parallel(
+    model: Model,
+    img: tess.img.GrayImage,
+    max_threads: u32,
+) -> Detection needs { std.tasks.Tasks } fails { Error } {
+    let blobs = extract_blobs(img)
+    blobs.retain { blob => blob.is_character_sized() }
+    model.detect_blobs_parallel(blobs, max_threads)?
+}
+
+/// Detects the orientation and script of a binarized page image in parallel, producing a result
+/// bit-identical to `Model.detect_binary`. `max_threads` caps worker count (0 uses up to 8;
+/// 1 runs sequentially).
+pub fn Model.detect_binary_parallel(
+    model: Model,
+    bin: tess.img.BinaryImage,
+    max_threads: u32,
+) -> Detection needs { std.tasks.Tasks } fails { Error } {
+    let blobs = extract_blobs_binary(bin)
+    blobs.retain { blob => blob.is_character_sized() }
+    model.detect_blobs_parallel(blobs, max_threads)?
+}
+
+/// Detects orientation and script from character components in parallel (`os_detect_blobs`),
+/// evaluating sampled components across worker threads and folding their summaries in exact
+/// `QrSequence` order so all fields—including float confidences—are bit-identical to
+/// `Model.detect_blobs`. `max_threads` caps worker count (0 uses up to 8; 1 runs sequentially).
+pub fn Model.detect_blobs_parallel(
+    model: Model,
+    blobs: [Blob],
+    max_threads: u32,
+) -> Detection needs { std.tasks.Tasks } fails { Error } {
+    let num_samples = std.num.min(blobs.len(), MAX_SAMPLES)
+    if num_samples < MIN_SAMPLES {
+        fail .TooFewCharacters { found: blobs.len() }
+    }
+    let workers = parallel_workers_for(num_samples, max_threads)
+    if workers <= 1 {
+        return model.detect_blobs(blobs)?
+    }
+
+    let indices: Vec<u64> = Vec.with_capacity(num_samples)
+    let sequence = QrSequence.new(blobs.len())
+    for _ in 0..num_samples {
+        let .Some(index) = sequence.next() else { break }
+        indices.push(index)
+    }
+    let sample_count = indices.len()
+    let scores = Scores.new(model.scripts.names.len())
+    let tracked_scripts = scores.num_scripts
+
+    let next = std.sync.Atomic.new(0u64)
+    let shares = std.tasks.run_workers(workers) { _ =>
+        let share: Vec<(u64, SampleSummary)> = []
+        let start = next.fetch_add(PARALLEL_CHUNK_SIZE, .Relaxed)
+        if start < sample_count {
+            share.reserve(sample_count / workers + PARALLEL_CHUNK_SIZE * 2)
+            let scratch = MatchScratch.new()
+            let polygon = BlobPolygon.new()
+            let runs: Vec<EdgeRun> = Vec.with_capacity(128)
+            let upright = BlobPolygon.new()
+            let features = BlobFeatures.new()
+            let choices: [Vec<CharChoice>; 4] = [
+                Vec.with_capacity(MAX_CHOICES),
+                Vec.with_capacity(MAX_CHOICES),
+                Vec.with_capacity(MAX_CHOICES),
+                Vec.with_capacity(MAX_CHOICES),
+            ]
+            while start < sample_count {
+                let end = std.num.min(start + PARALLEL_CHUNK_SIZE, sample_count)
+                for k in start..end {
+                    let summary = evaluate_sample(
+                        model,
+                        blobs[indices[k]],
+                        tracked_scripts,
+                        mut polygon,
+                        mut runs,
+                        mut upright,
+                        mut features,
+                        mut scratch,
+                        mut choices,
+                    )
+                    share.push((k, summary))
+                }
+                start = next.fetch_add(PARALLEL_CHUNK_SIZE, .Relaxed)
+            }
+        }
+        share
+    }
+
+    let ordered: Vec<SampleSummary> = Vec.filled(sample_count, empty_sample())
+    for share in move shares {
+        for (k, summary) in move share {
+            ordered[k] = summary
+        }
+    }
+    for summary in ordered {
+        scores.add_sample(summary, model.scripts)
+    }
+    detection_from_scores(scores, model.scripts, num_samples)
+}
+
 /// Detects orientation and script from character components (`os_detect_blobs`), sampling at most
 /// 250 of them spread over the list. Order matters: it decides which ones are sampled.
 pub fn Model.detect_blobs(model: Model, blobs: [Blob]) -> Detection fails { Error } {
@@ -133,16 +250,90 @@ pub fn Model.detect_blobs(model: Model, blobs: [Blob]) -> Detection fails { Erro
         }
     }
 
+    detection_from_scores(scores, model.scripts, num_samples)
+}
+
+/// Chooses the worker count for `num_samples` sampled components.
+/// `max_threads == 0` uses the engine default (up to `MAX_PARALLEL_WORKERS`);
+/// `max_threads == 1` forces sequential execution.
+priv fn parallel_workers_for(num_samples: u64, max_threads: u32) -> u64 needs { std.tasks.Tasks } {
+    if max_threads == 1 || num_samples < MIN_BLOBS_PER_WORKER * 2 {
+        return 1
+    }
+    let width = std.tasks.Tasks.width()
+    if width <= 1 {
+        return 1
+    }
+    let limit = if max_threads == 0 {
+        MAX_PARALLEL_WORKERS
+    } else {
+        std.num.min(max_threads.to_u64(), MAX_PARALLEL_WORKERS)
+    }
+    std.num.min(std.num.min(width, limit), num_samples / MIN_BLOBS_PER_WORKER)
+}
+
+/// Compact per-sample evaluation summary (32 bytes), folded sequentially in QR order
+/// so floating-point accumulation is bit-identical to `Model.detect_blobs`.
+@derive(Copy)
+priv struct SampleSummary {
+    orient_deltas: [f32; 4]
+    script_votes: [u16; 4]
+    script_fraktur: [bool; 4]
+    has_orientation: bool
+}
+
+priv fn empty_sample() -> SampleSummary {
+    SampleSummary {
+        orient_deltas: [0.0f32; 4]
+        script_votes: [NO_SCRIPT_VOTE; 4]
+        script_fraktur: [false; 4]
+        has_orientation: false
+    }
+}
+
+/// Evaluates one component across all four rotations using worker-local scratch buffers and
+/// returns its compact orientation and script evidence.
+priv fn evaluate_sample(
+    model: Model,
+    blob: Blob,
+    tracked_scripts: u64,
+    mut polygon: BlobPolygon,
+    mut runs: Vec<EdgeRun>,
+    mut upright: BlobPolygon,
+    mut features: BlobFeatures,
+    mut scratch: MatchScratch,
+    mut choices: [Vec<CharChoice>; 4],
+) -> SampleSummary {
+    approximate_blob_into(blob, mut polygon, mut runs)
+    for turns in 0..4u32 {
+        let slot = turns.to_u64()
+        choices[slot].clear()
+        if polygon.normalize_into(turns, mut upright) && upright.extract_into(mut features) {
+            model.classifier.classify(features, mut scratch, mut choices[slot])
+        }
+    }
+    let (orient_deltas, has_orientation) = orientation_deltas(choices)
+    let script_votes: [u16; 4] = [NO_SCRIPT_VOTE; 4]
+    let script_fraktur: [bool; 4] = [false; 4]
+    for turns in 0..4u64 {
+        let (script, is_fraktur) = script_vote_of(choices[turns].view_of(), tracked_scripts, model.scripts)
+        script_votes[turns] = script
+        script_fraktur[turns] = is_fraktur
+    }
+    SampleSummary { orient_deltas, script_votes, script_fraktur, has_orientation }
+}
+
+priv fn detection_from_scores(scores: Scores, scripts: ScriptTable, blobs_evaluated: u64) -> Detection {
     let (orientation, orientation_conf) = scores.best_orientation()
-    let (script_id, script_conf) = scores.best_script(orientation, model.scripts)
+    let (script_id, script_conf) = scores.best_script(orientation, scripts)
     Detection {
         orientation_deg: orientation.to_u32() * 90
         orientation_id: orientation.to_u32()
         orientation_conf
         script_id: script_id.to_u32()
-        script_name: model.scripts.names[script_id].clone()
+        script_name: scripts.names[script_id].clone()
         script_conf
-        blobs_evaluated: num_samples
+        blobs_evaluated
     }
 }
 
@@ -283,6 +474,18 @@ pub fn Scores.script_votes(s: Scores, orientation: u64, script_id: u64) -> f32 {
 /// Adds one component's evidence for the page orientation: how well its best match in each
 /// orientation compares with the others (`OrientationDetector::detect_blob`).
 pub fn Scores.add_orientation(mut s: Scores, choices: [Vec<CharChoice>; 4]) {
+    let (deltas, has_evidence) = orientation_deltas(choices)
+    if !has_evidence {
+        return
+    }
+    for i in 0..4u64 {
+        s.orientations[i] += deltas[i]
+    }
+}
+
+/// Computes the four orientation log-likelihood deltas for one component
+/// (`OrientationDetector::detect_blob`), returning `false` when no orientation matched.
+priv fn orientation_deltas(choices: [Vec<CharChoice>; 4]) -> ([f32; 4], bool) {
     let blob_scores: [f32; 4] = [0.0f32; 4]
     let total = 0.0f32
     for i in 0..4u64 {
@@ -292,7 +495,7 @@ pub fn Scores.add_orientation(mut s: Scores, choices: [Vec<CharChoice>; 4]) {
         }
     }
     if total == 0.0f32 {
-        return
+        return ([0.0f32; 4], false)
     }
     // An orientation without a match gets the worst score of the others.
     let worst = 0.0f32
@@ -314,15 +517,26 @@ pub fn Scores.add_orientation(mut s: Scores, choices: [Vec<CharChoice>; 4]) {
             total += worst
         }
     }
+    let deltas: [f32; 4] = [0.0f32; 4]
     for i in 0..4u64 {
-        s.orientations[i] += std.f32.ln(blob_scores[i] / total)
+        deltas[i] = std.f32.ln(blob_scores[i] / total)
     }
+    (deltas, true)
 }
 
 /// Adds one component's vote for a script in one orientation, unless its best matches come from
 /// different scripts (`ScriptDetector::detect_blob`).
 pub fn Scores.add_script(mut s: Scores, orientation: u64, choices: Vec<CharChoice>, table: ScriptTable) {
-    // `s.num_scripts <= MAX_SCRIPTS (120) < 128`, so a 128-bit bitset tracks every seen script.
+    let (script, is_fraktur) = script_vote_of(choices.view_of(), s.num_scripts, table)
+    if script != NO_SCRIPT_VOTE {
+        s.apply_script_vote(orientation, script.to_u64(), is_fraktur, table)
+    }
+}
+
+/// Resolves one component's unambiguous script vote for one orientation
+/// (`ScriptDetector::detect_blob`), returning `(NO_SCRIPT_VOTE, false)` when ambiguous or empty.
+priv fn script_vote_of(choices: [CharChoice], num_scripts: u64, table: ScriptTable) -> (u16, bool) {
+    // `num_scripts <= MAX_SCRIPTS (120) < 128`, so a 128-bit bitset tracks every seen script.
     let seen_lo: u64 = 0
     let seen_hi: u64 = 0
     let has_seen = false
@@ -331,7 +545,7 @@ pub fn Scores.add_script(mut s: Scores, orientation: u64, choices: Vec<CharChoic
     let best_script: u64 = 0
     for choice in choices {
         let script = table.of_unichar[choice.unichar_id.to_u64()].to_u64()
-        if script >= s.num_scripts {
+        if script >= num_scripts {
             continue
         }
         if script < 64 {
@@ -364,10 +578,15 @@ pub fn Scores.add_script(mut s: Scores, orientation: u64, choices: Vec<CharChoic
         }
     }
     if num_close != 1 {
-        return
+        return (NO_SCRIPT_VOTE, false)
     }
+    (best_script.to_u16(), best.is_fraktur)
+}
+
+/// Applies one resolved script vote to `s` in exact sequential accumulation order.
+priv fn Scores.apply_script_vote(mut s: Scores, orientation: u64, best_script: u64, is_fraktur: bool, table: ScriptTable) {
     let base = orientation * s.num_scripts
-    if best_script == table.latin && best.is_fraktur {
+    if best_script == table.latin && is_fraktur {
         s.add_votes(base + table.fraktur, 1.0)
         return
     }
@@ -381,6 +600,21 @@ pub fn Scores.add_script(mut s: Scores, orientation: u64, choices: Vec<CharChoic
     if best_script == table.han {
         s.add_votes(base + table.korean, HAN_IN_KOREAN)
         s.add_votes(base + table.japanese, HAN_IN_JAPANESE)
+    }
+}
+
+/// Folds a pre-evaluated sample summary into `s` in exact sample order.
+priv fn Scores.add_sample(mut s: Scores, sample: SampleSummary, table: ScriptTable) {
+    if sample.has_orientation {
+        for i in 0..4u64 {
+            s.orientations[i] += sample.orient_deltas[i]
+        }
+    }
+    for turns in 0..4u64 {
+        let script = sample.script_votes[turns]
+        if script != NO_SCRIPT_VOTE {
+            s.apply_script_vote(turns, script.to_u64(), sample.script_fraktur[turns], table)
+        }
     }
 }
 

@@ -100,8 +100,8 @@ priv fn box_area(b: BlobBox) -> i64 {
 }
 
 @inline
-priv fn boxes_touch(a: BlobBox, b: BlobBox) -> bool {
-    a.left <= b.right && a.right >= b.left && a.bottom <= b.top && a.top >= b.bottom
+priv fn box_contains(outer: BlobBox, inner: BlobBox) -> bool {
+    inner.left >= outer.left && inner.right <= outer.right && inner.bottom >= outer.bottom && inner.top <= outer.top
 }
 
 /// Closed loop of unit steps along pixel edges (`C_OUTLINE`).
@@ -260,8 +260,8 @@ priv fn build_blobs_from_outlines(move outlines: Vec<BlobOutline>, width: u32, h
     blobs
 }
 
-/// Computes Tesseract's Otsu threshold and ink polarity (`OtsuThreshold`) using a 4-way unrolled
-/// histogram to break store-to-load forwarding stalls on uniform background runs.
+/// Computes Tesseract's Otsu threshold and ink polarity (`OtsuThreshold`) using a SIMD
+/// uniform-block fast path with 4-way unrolled histogram accumulation.
 priv fn otsu_split(pixels: [u8]) -> Option<(u8, bool)> {
     let histogram = build_histogram(pixels)
     let total: i64 = 0
@@ -302,6 +302,8 @@ priv fn otsu_split(pixels: [u8]) -> Option<(u8, bool)> {
     .Some((split.to_u8(), ink_is_dark))
 }
 
+/// Builds a 256-bin grayscale histogram using `std.simd.u8x32` uniform-chunk skipping
+/// (accelerating white-background document pages) with a 4-way unrolled fallback for mixed runs.
 @inline(never)
 @overflow(wrap)
 priv fn build_histogram(pixels: [u8]) -> [i64; 256] {
@@ -311,12 +313,22 @@ priv fn build_histogram(pixels: [u8]) -> [i64; 256] {
     let h3: [i64; 256] = [0i64; 256]
     let n = pixels.len()
     let i: u64 = 0
-    while i + 4 <= n {
-        h0[pixels[i].to_u64()] += 1
-        h1[pixels[i + 1].to_u64()] += 1
-        h2[pixels[i + 2].to_u64()] += 1
-        h3[pixels[i + 3].to_u64()] += 1
-        i += 4
+    while i + 32 <= n {
+        let first = pixels[i]
+        let v = std.simd.u8x32.load_slice(pixels, i)
+        if std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(first)) == 0xFFFF_FFFFu32 {
+            h0[first.to_u64()] += 32
+            i += 32
+        } else {
+            let end = i + 32
+            while i < end {
+                h0[pixels[i].to_u64()] += 1
+                h1[pixels[i + 1].to_u64()] += 1
+                h2[pixels[i + 2].to_u64()] += 1
+                h3[pixels[i + 3].to_u64()] += 1
+                i += 4
+            }
+        }
     }
     while i < n {
         h0[pixels[i].to_u64()] += 1
@@ -326,6 +338,15 @@ priv fn build_histogram(pixels: [u8]) -> [i64; 256] {
         h0[b] += h1[b] + h2[b] + h3[b]
     }
     h0
+}
+
+/// Scalar reference for `build_histogram`.
+priv fn build_histogram_scalar(pixels: [u8]) -> [i64; 256] {
+    let hist: [i64; 256] = [0i64; 256]
+    for p in pixels {
+        hist[p.to_u64()] += 1
+    }
+    hist
 }
 
 /// Marks ink pixels with Tesseract's Otsu threshold (`OtsuThreshold`), whichever side of it is
@@ -501,6 +522,10 @@ priv fn trace_row_words(
     for wi in 0..wpl {
         let curr_w = curr_row[wi]
         let prev_w = prev_row[wi]
+        if (curr_w | prev_w) == 0u32 && !upper && !prev {
+            current = NONE_U32
+            continue
+        }
         let valid_bits: u64 = if wi + 1 < wpl || rem == 0 { 32 } else { rem }
         let prev_shifted = (prev_w >> 1u32) | (if upper { 0x8000_0000u32 } else { 0u32 })
         let curr_shifted = (curr_w >> 1u32) | (if prev { 0x8000_0000u32 } else { 0u32 })
@@ -784,7 +809,7 @@ priv fn stepped(p: Point, dir: u8) -> Point {
 
 /// True if `inner` lies inside `outer` (`C_OUTLINE::operator<`).
 priv fn is_inside(inner: BlobOutline, outer: BlobOutline) -> bool {
-    if !boxes_touch(inner.bounds, outer.bounds) {
+    if !box_contains(outer.bounds, inner.bounds) {
         return false
     }
     let at = inner.start

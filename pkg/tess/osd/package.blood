@@ -5,5 +5,5 @@ Package {
     src: "."
     caps: []
     deps: [Dep { name: "tess.data" }, Dep { name: "tess.img" }]
-    test_caps: [.Fs]
+    test_caps: [.Fs, .Scheduler]
 }

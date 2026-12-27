@@ -866,3 +866,161 @@ test "closed-form side moments match unit-step sampling" {
         assert (got.yy - want.yy).abs() < 1.0e-7
     }
 }
+
+priv fn assert_detection_bit_exact(got: Detection, want: Detection) {
+    assert got.orientation_deg == want.orientation_deg
+    assert got.orientation_id == want.orientation_id
+    assert got.orientation_conf.to_bits() == want.orientation_conf.to_bits()
+    assert got.script_id == want.script_id
+    assert got.script_name == want.script_name
+    assert got.script_conf.to_bits() == want.script_conf.to_bits()
+    assert got.blobs_evaluated == want.blobs_evaluated
+}
+
+priv fn check_parallel_page(model: Model, page: tess.img.GrayImage) needs { std.tasks.Tasks } fails { Error } {
+    for quads in 0..4u32 {
+        let rotated = page.rotated_orth(quads)
+        let bin = tess.img.binarize_otsu(rotated)
+        let blobs = extract_blobs_binary(bin)
+        blobs.retain { blob => blob.is_character_sized() }
+
+        let seq_gray = model.detect_gray(rotated)?
+        let seq_bin = model.detect_binary(bin)?
+        let seq_blobs = model.detect_blobs(blobs)?
+        assert_detection_bit_exact(seq_bin, seq_gray)
+        assert_detection_bit_exact(seq_blobs, seq_gray)
+
+        for max_threads in [0u32, 1, 2, 4, 8] {
+            assert_detection_bit_exact(model.detect_blobs_parallel(blobs, max_threads)?, seq_blobs)
+            assert_detection_bit_exact(model.detect_binary_parallel(bin, max_threads)?, seq_bin)
+            assert_detection_bit_exact(model.detect_gray_parallel(rotated, max_threads)?, seq_gray)
+        }
+    }
+}
+
+test "parallel OSD matches sequential bit-for-bit under Deterministic and PoolTasks" {
+    provide { std.sys.Host } {
+        let td = tess.data.Tessdata.from_bytes(std.sys.Fs.read("/usr/share/tessdata/osd.traineddata")?)?
+        let model = Model.from_tessdata(td)?
+        let latin = tess.img.GrayImage.decode(std.sys.Fs.read("pkg/tess/osd/testdata/latin.png")?)?
+        let arabic = tess.img.GrayImage.decode(std.sys.Fs.read("pkg/tess/osd/testdata/arabic.png")?)?
+
+        provide { std.tasks.Tasks.Deterministic } {
+            check_parallel_page(model, latin)?
+            check_parallel_page(model, arabic)?
+        }
+        provide { std.tasks.PoolTasks } {
+            check_parallel_page(model, latin)?
+            check_parallel_page(model, arabic)?
+
+            // Too-few-character errors match sequential behavior across all parallel entry points.
+            let few = extract_blobs(arabic)
+            few.truncate(24)
+            let few_res = try model.detect_blobs_parallel(few, 8)
+            assert few_res is .Err(.TooFewCharacters { found: 24 })
+
+            let blank_gray = tess.img.GrayImage.filled(50, 50, 255u8)?
+            let blank_gray_res = try model.detect_gray_parallel(blank_gray, 8)
+            assert blank_gray_res is .Err(.TooFewCharacters { found: 0 })
+
+            let blank_bin = tess.img.binarize_otsu(blank_gray)
+            let blank_bin_res = try model.detect_binary_parallel(blank_bin, 8)
+            assert blank_bin_res is .Err(.TooFewCharacters { found: 0 })
+        }
+    }
+}
+
+test "parallel worker selection respects Tasks.width, sample count, and max_threads" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert parallel_workers_for(250, 0) == 1
+        assert parallel_workers_for(250, 8) == 1
+    }
+    provide { std.tasks.PoolTasks } {
+        let cap = std.num.min(std.tasks.Tasks.width(), MAX_PARALLEL_WORKERS)
+        assert parallel_workers_for(250, 1) == 1
+        assert parallel_workers_for(0, 8) == 1
+        assert parallel_workers_for(MIN_BLOBS_PER_WORKER * 2 - 1, 8) == 1
+        assert parallel_workers_for(250, 0) == cap
+        assert parallel_workers_for(250, 2) == std.num.min(cap, 2)
+        assert parallel_workers_for(250, 4) == std.num.min(cap, 4)
+        assert parallel_workers_for(250, 8) == cap
+        assert parallel_workers_for(250, 64) == cap
+    }
+}
+
+test "SIMD uniform-run histogram matches scalar reference" {
+    for len in [0u64, 1, 7, 31, 32, 33, 63, 64, 65, 257, 1024] {
+        // All-uniform white buffer (exercises 32-byte SIMD fast path).
+        let uniform: Vec<u8> = Vec.filled(len, 255u8)
+        assert build_histogram(uniform.view_of()) == build_histogram_scalar(uniform.view_of())
+
+        // Mixed runs combining uniform 32-byte blocks and arbitrary gray values.
+        let mixed: Vec<u8> = Vec.with_capacity(len)
+        let st = len.wrapping_mul(2_654_435_761u64).wrapping_add(19u64)
+        for i in 0..len {
+            if (i / 32) % 2 == 0 {
+                mixed.push(255u8)
+            } else {
+                st = st.wrapping_mul(1_103_515_245u64).wrapping_add(12_345u64)
+                mixed.push(((st >> 16u64) & 255u64).to_u8())
+            }
+        }
+        assert build_histogram(mixed.view_of()) == build_histogram_scalar(mixed.view_of())
+    }
+}
+
+test "top-K proto evidence tracker matches sorted insertion reference" {
+    let ref_pe: Vec<u8> = Vec.filled(PROTO_EVIDENCE_SLOTS, 0u8)
+    let fast_pe: Vec<u8> = Vec.filled(PROTO_EVIDENCE_SLOTS, 0u8)
+    let st: u64 = 123_456_789
+    for slots in 1..=PROTO_EVIDENCE_SLOTS {
+        for pattern in 0..4u64 {
+            let cnt: u64 = 0
+            let min_v: u8 = 0u8
+            let min_pos: u8 = 0u8
+            let sum: u16 = 0u16
+            let ref_slice = ref_pe.items.slice_mut(0, PROTO_EVIDENCE_SLOTS)
+            let fast_slice = fast_pe.items.slice_mut(0, PROTO_EVIDENCE_SLOTS)
+            let n_hits = slots * 2 + 5
+            for h in 0..n_hits {
+                let ev: u8 = match pattern {
+                    0 => ((h * 7) % 255 + 1).to_u8()
+                    1 => (255 - (h * 5) % 255).to_u8()
+                    2 => if h % 3 == 0 { 128u8 } else { 200u8 }
+                    _ => {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1u64)
+                        (((st >> 24u64) % 255) + 1).to_u8()
+                    }
+                }
+                insert_proto_evidence_slice(mut ref_slice, 0, slots, h == 0, ev)
+                if h == 0 {
+                    cnt = 1
+                    min_v = ev
+                    min_pos = 0u8
+                    sum = ev.to_u16()
+                    if slots > 1 {
+                        fast_slice[0] = ev
+                    }
+                } else if cnt < slots {
+                    fast_slice[cnt] = ev
+                    sum += ev.to_u16()
+                    if ev < min_v {
+                        min_v = ev
+                        min_pos = cnt.to_u8()
+                    }
+                    cnt += 1
+                } else if ev > min_v {
+                    sum = sum - min_v.to_u16() + ev.to_u16()
+                    if slots == 1 {
+                        min_v = ev
+                    } else {
+                        let (nm, np) = replace_proto_min(mut fast_slice, 0, slots, min_pos.to_u64(), ev)
+                        min_v = nm
+                        min_pos = np
+                    }
+                }
+                assert sum.to_i32() == sum_proto_evidence_slice(ref_slice, 0, slots)
+            }
+        }
+    }
+}
