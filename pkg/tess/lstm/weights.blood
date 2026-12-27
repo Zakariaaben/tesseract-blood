@@ -25,8 +25,8 @@ pub struct WeightMatrix {
     priv rows: u64
     priv cols: u64
     /// Packed as `PackedShape` tells.
-    priv wi: Vec<i8>
-    /// One for each row, then zeros up to a multiple of 8.
+    priv wi: Vec<WeightLine>
+    /// One for each row, then zeros up to whole blocks.
     priv scales: Vec<f32>
     /// Packed as `FloatShape` tells.
     priv wf: Vec<f32>
@@ -51,8 +51,10 @@ pub fn WeightMatrix.from_i8(
     if scales.len() < rows {
         fail .InvalidWeightMatrix { reason: "scale vector shorter than output row count" }
     }
-    let bytes = [weight.to_u8() for weight in wi]
-    int_matrix(false, rows, cols, pack_i8(PackedShape { rows, cols }, bytes), move scales)
+    let w = new_int_matrix(false, rows, cols)
+    w.put_i8_rows(0, [weight.to_u8() for weight in wi])
+    w.put_scales(0, scales)
+    w
 }
 
 /// Builds a floating-point `f32` `WeightMatrix` from weights given row by row, validating
@@ -68,28 +70,69 @@ pub fn WeightMatrix.from_f32(rows: u64, cols: u64, wf: [f32]) -> WeightMatrix fa
     float_matrix(false, rows, cols, pack_f32(FloatShape { rows, cols }, wf))
 }
 
-/// Wraps weights already packed as `PackedShape` tells. There is at least one scale for each row.
-priv fn int_matrix(
-    use_adam: bool,
-    rows: u64,
-    cols: u64,
-    move wi: Vec<i8>,
-    move scales: Vec<f32>,
-) -> WeightMatrix {
-    scales.truncate(rows)
-    for _ in rows..padded(rows) {
-        scales.push(0.0)
-    }
+/// A quantized matrix of zeros.
+priv fn new_int_matrix(use_adam: bool, rows: u64, cols: u64) -> WeightMatrix {
     WeightMatrix {
         int_mode: true
         use_adam
         rows
         cols
-        wi
-        scales
+        wi: new_packed_i8(PackedShape { rows, cols })
+        scales: Vec.filled(padded_to_blocks(rows), 0.0)
         wf: []
         float_from_int: false
     }
+}
+
+/// Sets the rows of a quantized matrix from `first` on to weights given row by row as bytes.
+priv fn WeightMatrix.put_i8_rows(mut w: WeightMatrix, first: u64, bytes: [u8]) {
+    pack_i8_rows(PackedShape { rows: w.rows, cols: w.cols }, first, bytes, mut w.wi[0..w.wi.len()])
+}
+
+/// Sets the scales of the rows from `first` on.
+priv fn WeightMatrix.put_scales(mut w: WeightMatrix, first: u64, scales: [f32]) {
+    let count = std.num.min(scales.len(), w.rows - first)
+    let _ = std.slice.copy_from(mut w.scales[first..first + count], scales[0..count])
+}
+
+/// Quantized matrices of the same shape below each other in one, each padded to a multiple of 8
+/// rows. The gates of an LSTM layer have the same inputs, so that one product computes them all.
+priv struct IntStack {
+    /// Number of matrices that it is to hold.
+    priv count: u64
+    /// Of each matrix.
+    priv rows: u64
+    priv cols: u64
+    priv filled: u64
+    /// The one matrix with all of them, or none until the first one comes.
+    priv stacked: Vec<WeightMatrix>
+}
+
+priv fn new_int_stack(count: u64) -> IntStack {
+    IntStack { count, rows: 0, cols: 0, filled: 0, stacked: [] }
+}
+
+/// Adds a matrix of zeros, to be filled from the row returned on.
+priv fn IntStack.add(mut stack: IntStack, use_adam: bool, rows: u64, cols: u64) -> u64 fails { Error } {
+    if stack.stacked.is_empty() {
+        stack.rows = rows
+        stack.cols = cols
+        let total = if stack.count == 1 { rows } else { stack.count * padded(rows) }
+        stack.stacked.push(new_int_matrix(use_adam, total, cols))
+    } else if rows != stack.rows || cols != stack.cols {
+        fail .InvalidNetwork { reason: "LSTM gate weight dimensions inconsistent" }
+    }
+    stack.filled += 1
+    (stack.filled - 1) * padded(rows)
+}
+
+/// Adds a copy of `w`, which must be quantized.
+priv fn add_to_stack(mut stack: IntStack, w: WeightMatrix) fails { Error } {
+    let first = stack.add(w.use_adam, w.rows, w.cols)?
+    for row in 0..w.rows {
+        stack.stacked[0].put_i8_rows(first + row, [w.weight_i8(row, col).to_u8() for col in 0..w.cols])
+    }
+    stack.stacked[0].put_scales(first, w.scales())
 }
 
 /// Wraps weights already packed as `FloatShape` tells.
@@ -146,7 +189,10 @@ pub fn WeightMatrix.num_inputs(w: WeightMatrix) -> u64 {
 @inline
 pub fn WeightMatrix.weight_i8(w: WeightMatrix, row: u64, col: u64) -> i8
     requires row < w.rows && col < w.cols {
-    w.wi[position_i8(PackedShape { rows: w.rows, cols: w.cols }, row, col)]
+    let place = place_i8(PackedShape { rows: w.rows, cols: w.cols }, row, col)
+    let line = w.wi[place.line]
+    let lane = (if place.is_second { line.second } else { line.first }).to_array()[place.lane]
+    if place.is_high { (lane >> 8).to_i8() } else { ((lane & 255) - LOW_OFFSET.to_i16()).to_i8() }
 }
 
 /// Float weight at `row` and `col`.
@@ -165,46 +211,38 @@ pub fn WeightMatrix.scales(w: WeightMatrix) -> [f32] {
 /// Deserializes a `WeightMatrix` in either modern (`kDoubleFlag`) or legacy (`!kDoubleFlag`)
 /// format, skipping training-only optimizer arrays when `training` is `true`.
 pub fn WeightMatrix.parse(training: bool, mut r: tess.data.Reader) -> WeightMatrix fails { Error } {
+    let stack = new_int_stack(1)
+    match move read_weights(training, mut r, mut stack)? {
+        .Some(floats) => move floats
+        .None => std.mem.replace(mut stack.stacked[0], new_int_matrix(false, 0, 0))
+    }
+}
+
+/// Reads a matrix. A quantized one goes to `stack`, and a float one is returned.
+priv fn read_weights(
+    training: bool,
+    mut r: tess.data.Reader,
+    mut stack: IntStack,
+) -> Option<WeightMatrix> fails { Error } {
     let mode = wm_read_u8(mut r)?
-    let int_mode = (mode & MODE_INT8_FLAG) != 0
+    let is_int = (mode & MODE_INT8_FLAG) != 0
     let use_adam = (mode & MODE_ADAM_FLAG) != 0
     let is_double = (mode & MODE_DOUBLE_FLAG) != 0
 
+    if is_int {
+        read_ints(is_double, use_adam, mut r, mut stack)?
+        if training && !is_double {
+            skip_training_old(mut r)?
+        }
+        return .None
+    }
     if !is_double {
-        return parse_weight_matrix_old(int_mode, use_adam, training, mut r)?
+        let floats = read_floats_old(use_adam, mut r)?
+        if training {
+            skip_training_old(mut r)?
+        }
+        return .Some(move floats)
     }
-
-    if int_mode {
-        let (d1, d2) = wm_read_matrix_dims(mut r, 1)?
-        if d1 < 1 || d2 < 1 {
-            fail .InvalidWeightMatrix { reason: "int8 weight matrix dimensions must be at least 1" }
-        }
-        let _ = wm_read_i8(mut r)?
-        let rows = d1.to_u64()
-        let cols = d2.to_u64()
-        let wi = pack_i8(PackedShape { rows, cols }, wm_read_bytes(mut r, rows * cols)?)
-
-        let num_scales = wm_read_u32(mut r)?.to_u64()
-        if num_scales > MAX_SCALE_COUNT {
-            fail .InvalidWeightMatrix { reason: "scale vector exceeds size limit" }
-        }
-        if num_scales * 8 > r.remaining() {
-            fail .Data(.UnexpectedEof { at: r.pos(), needed: num_scales * 8 })
-        }
-        if num_scales < rows {
-            fail .InvalidWeightMatrix { reason: "scale vector shorter than output row count" }
-        }
-        let scales: Vec<f32> = Vec.with_capacity(num_scales)
-        for _ in 0..num_scales {
-            let val = wm_read_f64(mut r)?
-            if !fits_f32(val) {
-                fail .InvalidWeightMatrix { reason: "scale value is not finite or overflows f32" }
-            }
-            scales.push((val / 127.0f64).to_f32())
-        }
-        return int_matrix(use_adam, rows, cols, move wi, move scales)
-    }
-
     let (rows, cols, wf) = read_f64_matrix_as_f32(mut r)?
     if training {
         skip_matrix(mut r, 8)?
@@ -212,7 +250,15 @@ pub fn WeightMatrix.parse(training: bool, mut r: tess.data.Reader) -> WeightMatr
             skip_matrix(mut r, 8)?
         }
     }
-    float_matrix(use_adam, rows, cols, move wf)
+    .Some(float_matrix(use_adam, rows, cols, move wf))
+}
+
+/// Whether the next matrix is quantized, and how many rows it has. Reads nothing.
+priv fn peek_weights(r: tess.data.Reader) -> (bool, u64) fails { Error } {
+    let ahead = r
+    let mode = wm_read_u8(mut ahead)?
+    let rows = wm_read_u32(mut ahead)?.to_u64()
+    ((mode & MODE_INT8_FLAG) != 0, rows)
 }
 
 /// Materializes an `f32` copy of quantized `i8` weights so float inputs can be multiplied
@@ -221,80 +267,96 @@ pub fn WeightMatrix.init_float_from_int(mut w: WeightMatrix) {
     if !w.int_mode || w.float_from_int {
         return
     }
+    let floats = float_rows(w, 0, w.rows)
+    w.wf = move floats.wf
     w.float_from_int = true
-    let shape = FloatShape { rows: w.rows, cols: w.cols }
-    let wf: Vec<f32> = Vec.filled(packed_len_f32(shape), 0.0)
-    for row in 0..w.rows {
-        let scale = w.scales[row] * 127.0f32
-        for col in 0..w.cols {
-            wf[position_f32(shape, row, col)] = w.weight_i8(row, col).to_f32() * scale
-        }
-    }
-    w.wf = move wf
 }
 
-priv fn parse_weight_matrix_old(
-    int_mode: bool,
-    use_adam: bool,
-    training: bool,
-    mut r: tess.data.Reader,
-) -> WeightMatrix fails { Error } {
-    let matrix = if int_mode {
-        let (d1, d2) = wm_read_matrix_dims(mut r, 1)?
-        if d1 < 1 || d2 < 1 {
-            fail .InvalidWeightMatrix { reason: "legacy int8 weight matrix dimensions must be at least 1" }
+/// The rows of a quantized matrix from `first` on as a float matrix.
+priv fn float_rows(w: WeightMatrix, first: u64, rows: u64) -> WeightMatrix {
+    let shape = FloatShape { rows, cols: w.cols }
+    let wf: Vec<f32> = Vec.filled(packed_len_f32(shape), 0.0)
+    for row in 0..rows {
+        let scale = w.scales[first + row] * 127.0
+        for col in 0..w.cols {
+            wf[position_f32(shape, row, col)] = w.weight_i8(first + row, col).to_f32() * scale
         }
-        let _ = wm_read_i8(mut r)?
-        let rows = d1.to_u64()
-        let cols = d2.to_u64()
-        let wi = pack_i8(PackedShape { rows, cols }, wm_read_bytes(mut r, rows * cols)?)
+    }
+    float_matrix(w.use_adam, rows, w.cols, move wf)
+}
 
-        let num_scales = wm_read_u32(mut r)?.to_u64()
-        if num_scales > MAX_SCALE_COUNT {
-            fail .InvalidWeightMatrix { reason: "legacy scale vector exceeds size limit" }
-        }
-        if num_scales * 4 > r.remaining() {
-            fail .Data(.UnexpectedEof { at: r.pos(), needed: num_scales * 4 })
-        }
-        if num_scales < rows {
-            fail .InvalidWeightMatrix { reason: "legacy scale vector shorter than output row count" }
-        }
-        let scales: Vec<f32> = Vec.with_capacity(num_scales)
-        for _ in 0..num_scales {
-            let val = wm_read_f32(mut r)?
-            if !val.is_finite() {
+/// Reads a quantized matrix from its dimensions on. Its scales are `f64`, or `f32` in the legacy
+/// format.
+priv fn read_ints(is_double: bool, use_adam: bool, mut r: tess.data.Reader, mut stack: IntStack) fails { Error } {
+    let (d1, d2) = wm_read_matrix_dims(mut r, 1)?
+    if d1 < 1 || d2 < 1 {
+        fail .InvalidWeightMatrix { reason: "int8 weight matrix dimensions must be at least 1" }
+    }
+    let _ = wm_read_i8(mut r)?
+    let rows = d1.to_u64()
+    let cols = d2.to_u64()
+    let first = stack.add(use_adam, rows, cols)?
+    stack.stacked[0].put_i8_rows(first, wm_read_bytes(mut r, rows * cols)?)
+    stack.stacked[0].put_scales(first, read_scales(is_double, rows, mut r)?)
+}
+
+/// Reads at least `rows` scales.
+priv fn read_scales(is_double: bool, rows: u64, mut r: tess.data.Reader) -> Vec<f32> fails { Error } {
+    let count = wm_read_u32(mut r)?.to_u64()
+    if count > MAX_SCALE_COUNT {
+        fail .InvalidWeightMatrix { reason: "scale vector exceeds size limit" }
+    }
+    let size = count * (if is_double { 8 } else { 4 })
+    if size > r.remaining() {
+        fail .Data(.UnexpectedEof { at: r.pos(), needed: size })
+    }
+    if count < rows {
+        fail .InvalidWeightMatrix { reason: "scale vector shorter than output row count" }
+    }
+    let scales: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if is_double {
+            let scale = wm_read_f64(mut r)?
+            if !fits_f32(scale) {
+                fail .InvalidWeightMatrix { reason: "scale value is not finite or overflows f32" }
+            }
+            scales.push((scale / 127.0).to_f32())
+        } else {
+            // As in `WeightMatrix::DeSerializeOld`, legacy scales are not divided by 127.
+            let scale = wm_read_f32(mut r)?
+            if !scale.is_finite() {
                 fail .InvalidWeightMatrix { reason: "legacy scale value is not finite" }
             }
-            // Note: matching WeightMatrix::DeSerializeOld, legacy scales are NOT divided by 127.
-            scales.push(val)
+            scales.push(scale)
         }
-        int_matrix(use_adam, rows, cols, move wi, move scales)
-    } else {
-        let (d1, d2) = wm_read_matrix_dims(mut r, 4)?
-        if d1 < 1 || d2 < 1 {
-            fail .InvalidWeightMatrix { reason: "legacy float weight matrix dimensions must be at least 1" }
-        }
-        let _ = wm_read_f32(mut r)?
-        let rows = d1.to_u64()
-        let cols = d2.to_u64()
-        let count = rows * cols
-        let weights: Vec<f32> = Vec.with_capacity(count)
-        for _ in 0..count {
-            let val = wm_read_f32(mut r)?
-            if !val.is_finite() {
-                fail .InvalidWeightMatrix { reason: "legacy weight value is not finite" }
-            }
-            weights.push(val)
-        }
-        float_matrix(use_adam, rows, cols, pack_f32(FloatShape { rows, cols }, weights))
     }
+    scales
+}
 
-    if training {
-        // Legacy training format stores `updates_` followed by `errs_` as f32 matrices.
-        skip_matrix(mut r, 4)?
-        skip_matrix(mut r, 4)?
+priv fn read_floats_old(use_adam: bool, mut r: tess.data.Reader) -> WeightMatrix fails { Error } {
+    let (d1, d2) = wm_read_matrix_dims(mut r, 4)?
+    if d1 < 1 || d2 < 1 {
+        fail .InvalidWeightMatrix { reason: "legacy float weight matrix dimensions must be at least 1" }
     }
-    matrix
+    let _ = wm_read_f32(mut r)?
+    let rows = d1.to_u64()
+    let cols = d2.to_u64()
+    let count = rows * cols
+    let weights: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let weight = wm_read_f32(mut r)?
+        if !weight.is_finite() {
+            fail .InvalidWeightMatrix { reason: "legacy weight value is not finite" }
+        }
+        weights.push(weight)
+    }
+    float_matrix(use_adam, rows, cols, pack_f32(FloatShape { rows, cols }, weights))
+}
+
+/// Skips `updates_` and `errs_`, which the legacy training format stores as `f32` matrices.
+priv fn skip_training_old(mut r: tess.data.Reader) fails { Error } {
+    skip_matrix(mut r, 4)?
+    skip_matrix(mut r, 4)?
 }
 
 /// Reads `f64` weights given row by row and packs them as `f32`.

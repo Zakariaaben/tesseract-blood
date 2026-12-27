@@ -12,6 +12,9 @@ priv const MAX_PLUMBING_STACK: u64 = 10_000
 /// Maximum graph nesting depth accepted during deserialization.
 priv const MAX_NETWORK_DEPTH: u32 = 64
 
+/// Reason to refuse an LSTM layer.
+priv const MIXED_GATES: str = "LSTM gates must be all quantized or all float"
+
 /// Outputs that a fully connected layer computes before activating them. They fit the L1 cache.
 priv const LINE_BATCH: u64 = 4096
 
@@ -180,6 +183,8 @@ pub struct Layer {
     pub detail: LayerDetail
     priv children: Vec<u32>
     priv learning_rates: Vec<f32>
+    /// Of a fully connected layer, or the gates of an LSTM layer. Quantized gates are stacked in a
+    /// single matrix.
     priv weights: Vec<WeightMatrix>
 }
 
@@ -444,8 +449,22 @@ pub fn Layer.lstm(
         detail: .Lstm { na, ns, nf, is_2d, softmax_node }
         children: []
         learning_rates: []
-        weights: move gate_weights
+        weights: stack_gates(move gate_weights)?
     }
+}
+
+/// Stacks the gates of a layer if they are quantized.
+priv fn stack_gates(move gates: Vec<WeightMatrix>) -> Vec<WeightMatrix> fails { Error } {
+    let stack = new_int_stack(gates.len())
+    for gate in gates {
+        if gate.is_int_mode() != gates[0].is_int_mode() {
+            fail .InvalidNetwork { reason: MIXED_GATES }
+        }
+        if gate.is_int_mode() {
+            add_to_stack(mut stack, gate)?
+        }
+    }
+    if stack.stacked.is_empty() { gates } else { std.mem.take(mut stack.stacked) }
 }
 
 /// Constructs a `Dropout` pass-through layer node.
@@ -471,12 +490,19 @@ pub fn Layer.dropout(name: str, ni: i32, dropout_rate: f32, dropout_dim: u32) ->
 
 /// Flat-arena neural network graph matching Tesseract's `Network` hierarchy.
 ///
-/// Keeps the buffers of its layers, so reuse one network for all lines.
+/// Inference changes nothing in it, so several threads can share one if each brings a
+/// `NetworkScratch`.
 pub struct Network {
     priv nodes: Vec<Layer>
     priv root: u32
+}
+
+/// Buffers for inference with a network. Reuse one for many lines.
+///
+/// `Network.new_scratch` makes one, and it works with that network only.
+pub struct NetworkScratch {
     /// By arena index.
-    priv scratch: Vec<LayerScratch>
+    priv layers: Vec<LayerScratch>
 }
 
 /// Buffers that a layer keeps from one line to the next.
@@ -499,6 +525,11 @@ priv struct LayerScratch {
     /// States and outputs of the row above in a 2D LSTM layer, for each position in the row.
     priv states_above: Vec<f32>
     priv outputs_above: Vec<f32>
+    /// Weights of a quantized layer as floats, one matrix for each gate. Empty until the layer first
+    /// gets float inputs, which among the published models only the first small layer does.
+    priv float_weights: Vec<WeightMatrix>
+    /// The same for the softmax in an LSTM layer.
+    priv float_softmax: Option<WeightMatrix>
 }
 
 priv fn LayerScratch.new() -> LayerScratch {
@@ -514,11 +545,14 @@ priv fn LayerScratch.new() -> LayerScratch {
         outputs: []
         states_above: []
         outputs_above: []
+        float_weights: []
+        float_softmax: .None
     }
 }
 
-priv fn new_network(move nodes: Vec<Layer>, root: u32) -> Network {
-    Network { scratch: [LayerScratch.new() for _ in 0..nodes.len()], nodes, root }
+/// Makes the buffers for inference with `net`. They start empty and grow to fit the lines.
+pub fn Network.new_scratch(net: Network) -> NetworkScratch {
+    NetworkScratch { layers: [LayerScratch.new() for _ in net.nodes] }
 }
 
 /// Wraps a validated arena `nodes` vector and `root` index into a `Network`.
@@ -539,14 +573,14 @@ pub fn Network.from_nodes(move nodes: Vec<Layer>, root: u32) -> Network fails { 
             }
         }
     }
-    new_network(move nodes, root)
+    Network { nodes, root }
 }
 
 /// Deserializes a complete `Network` graph from `r`, matching `Network::CreateFromFile`.
 pub fn Network.parse(mut r: tess.data.Reader) -> Network fails { Error } {
     let nodes: Vec<Layer> = []
     let root = parse_node(mut nodes, mut r, 0)?
-    new_network(move nodes, root)
+    Network { nodes, root }
 }
 
 /// Returns the arena index of the root layer.
@@ -628,22 +662,40 @@ pub fn Network.first_weights_are_fully_connected(net: Network) -> i32 {
     first_weights_are_fc_node(net, net.root)
 }
 
-/// Executes forward inference from `input` into `output`.
+/// Executes forward inference from `input` into `output`. To run many lines, use
+/// `forward_with_scratch`, which reuses its buffers.
 pub fn Network.forward(
-    mut net: Network,
+    net: Network,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
-    forward_node(mut net, net.root, input, lut, mut rand, mut output)?
+    let scratch = net.new_scratch()
+    net.forward_with_scratch(mut scratch, input, lut, mut rand, mut output)?
+}
+
+/// Executes forward inference from `input` into `output` like `forward`, but changes `scratch`
+/// instead of allocating buffers.
+pub fn Network.forward_with_scratch(
+    net: Network,
+    mut scratch: NetworkScratch,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) fails { Error } {
+    if scratch.layers.len() != net.nodes.len() {
+        fail .DimensionMismatch { expected: net.nodes.len(), actual: scratch.layers.len() }
+    }
+    forward_node(net, net.root, mut scratch, input, lut, mut rand, mut output)?
 }
 
 /// Executes forward inference while capturing `(spec, name, output)` for every top-level
 /// child of the root `Series` (or the root itself if not a `Series`), matching
 /// `ref_probe.cpp --dump-layers`.
 pub fn Network.forward_dump_top_layers(
-    mut net: Network,
+    net: Network,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
@@ -660,10 +712,11 @@ pub fn Network.forward_dump_top_layers(
     }
 
     let dumps: Vec<(str, str, NetworkIo)> = Vec.with_capacity(top_indices.len())
+    let scratch = net.new_scratch()
     let cur_in = input.clone()
     for child_idx in top_indices {
         let cur_out = NetworkIo.new()
-        forward_node(mut net, child_idx, cur_in, lut, mut rand, mut cur_out)?
+        forward_node(net, child_idx, mut scratch, cur_in, lut, mut rand, mut cur_out)?
         let layer_spec = node_spec(net, child_idx)
         let layer_name = net.nodes[child_idx.to_u64()].name.clone()
         dumps.push((move layer_spec, move layer_name, cur_out.clone()))
@@ -887,27 +940,22 @@ priv fn parse_node(
                 }
                 _ => 0
             }
-            let ci = WeightMatrix.parse(training, mut r)?
-            let ns = ci.rows().to_i32()
-            let is_2d = (na - nf) == (ni + 2 * ns)
-            let gi = WeightMatrix.parse(training, mut r)?
-            let gf1 = WeightMatrix.parse(training, mut r)?
-            let go = WeightMatrix.parse(training, mut r)?
-            let gate_weights: Vec<WeightMatrix> = Vec.with_capacity(if is_2d { 5 } else { 4 })
-            gate_weights.push(move ci)
-            gate_weights.push(move gi)
-            gate_weights.push(move gf1)
-            gate_weights.push(move go)
-            if is_2d {
-                let gfs = WeightMatrix.parse(training, mut r)?
-                gate_weights.push(move gfs)
-            }
-            let expected_na = ni + nf + (if is_2d { 2 } else { 1 }) * ns
-            if ns <= 0 || na < 0 || na != expected_na {
+            let (is_int, rows) = peek_weights(r)?
+            let ns = rows.to_i32()
+            if ns <= 0 || na < 0 {
                 fail .InvalidNetwork { reason: "LSTM na/ni/nf/ns dimensions inconsistent" }
             }
-            for w in gate_weights {
-                if w.rows() != ns.to_u64() || w.cols() != na.to_u64() + 1 {
+            // As in the reference, the sizes tell whether there is a fifth gate for the row above.
+            let na_1d = ni.to_i64() + nf.to_i64() + ns.to_i64()
+            let is_2d = na.to_i64() == na_1d + ns.to_i64()
+            if !is_2d && na.to_i64() != na_1d {
+                fail .InvalidNetwork { reason: "LSTM na/ni/nf/ns dimensions inconsistent" }
+            }
+            let gate_count: u64 = if is_2d { 5 } else { 4 }
+            let weights = parse_gates(training, is_int, gate_count, mut r)?
+            for w in weights {
+                let expected = if is_int { gate_count * padded(rows) } else { rows }
+                if w.rows() != expected || w.cols() != na.to_u64() + 1 {
                     fail .InvalidNetwork { reason: "LSTM gate weight dimensions mismatch ns/na" }
                 }
             }
@@ -937,7 +985,7 @@ priv fn parse_node(
                 detail: .Lstm { na, ns, nf, is_2d, softmax_node }
                 children: []
                 learning_rates: []
-                weights: move gate_weights
+                weights
             })
             idx
         }
@@ -965,6 +1013,27 @@ priv fn parse_node(
             idx
         }
     }
+}
+
+/// Reads the gates of an LSTM layer, stacked in a single matrix if they are quantized.
+priv fn parse_gates(
+    training: bool,
+    is_int: bool,
+    count: u64,
+    mut r: tess.data.Reader,
+) -> Vec<WeightMatrix> fails { Error } {
+    let stack = new_int_stack(count)
+    let gates: Vec<WeightMatrix> = []
+    for _ in 0..count {
+        let floats = read_weights(training, mut r, mut stack)?
+        if floats.is_none() != is_int {
+            fail .InvalidNetwork { reason: MIXED_GATES }
+        }
+        if move floats is .Some(gate) {
+            gates.push(move gate)
+        }
+    }
+    if stack.stacked.is_empty() { gates } else { std.mem.take(mut stack.stacked) }
 }
 
 priv fn parse_network_type(mut r: tess.data.Reader) -> NetworkType fails { Error } {
@@ -1260,16 +1329,15 @@ priv fn replace_ascii_byte(s: str, from_b: u8, to_b: u8) -> str {
 // ============================================================================
 
 priv fn forward_node(
-    mut net: Network,
+    net: Network,
     idx: u32,
+    mut scratch: NetworkScratch,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
     let at = idx.to_u64()
-    // An error leaves the layer with new, empty buffers.
-    let scratch = std.mem.replace(mut net.scratch[at], LayerScratch.new())
     let layer = net.nodes[at]
     match layer.detail {
         .Input { .. } => output.copy_from(input)
@@ -1282,17 +1350,14 @@ priv fn forward_node(
         .Reconfig { x_scale, y_scale } => {
             forward_reconfig(input, layer.ni, layer.no, x_scale, y_scale, mut output)
         }
-        .Reversed => {
-            let kind = layer.kind
-            let child = layer.children[0]
-            reverse_network_io(kind, input, mut scratch.first)
-            forward_node(mut net, child, scratch.first, lut, mut rand, mut scratch.second)?
-            reverse_network_io(kind, scratch.second, mut output)
+        .Reversed | .Series | .Parallel => {
+            // An error leaves the layer with new, empty buffers.
+            let own = std.mem.replace(mut scratch.layers[at], LayerScratch.new())
+            forward_children(net, layer, mut scratch, mut own, input, lut, mut rand, mut output)?
+            scratch.layers[at] = move own
         }
-        .Series => forward_series(mut net, at, mut scratch, input, lut, mut rand, mut output)?
-        .Parallel => forward_parallel(mut net, at, mut scratch, input, lut, mut rand, mut output)?
         .FullyConnected => {
-            forward_fully_connected(mut net.nodes[at], mut scratch, input, lut, mut output)
+            forward_fully_connected(layer, mut scratch.layers[at], input, lut, mut output)
         }
         .Lstm { na, ns, nf, is_2d, softmax_node } => {
             let sizes = LstmSizes {
@@ -1301,11 +1366,33 @@ priv fn forward_node(
                 feedback: nf.to_u64()
                 is_2d
             }
-            forward_lstm(mut net, at, softmax_node, sizes, mut scratch, input, lut, mut output)
+            let softmax: Option<view Layer> = if softmax_node is .Some(sm) { .Some(net.nodes[sm.to_u64()]) } else { .None }
+            forward_lstm(layer, softmax, sizes, mut scratch.layers[at], input, lut, mut output)
         }
         .Dropout { .. } => forward_dropout(input, layer.no, mut output)
     }
-    net.scratch[at] = move scratch
+}
+
+/// Runs the layers that `layer` consists of. `own` holds its buffers.
+priv fn forward_children(
+    net: Network,
+    layer: Layer,
+    mut scratch: NetworkScratch,
+    mut own: LayerScratch,
+    input: NetworkIo,
+    lut: LutTables,
+    mut rand: TessRand,
+    mut output: NetworkIo,
+) fails { Error } {
+    match layer.detail {
+        .Series => forward_series(net, layer.children, mut scratch, mut own, input, lut, mut rand, mut output)?
+        .Parallel => forward_parallel(net, layer, mut scratch, mut own, input, lut, mut rand, mut output)?
+        _ => {
+            reverse_network_io(layer.kind, input, mut own.first)
+            forward_node(net, layer.children[0], mut scratch, own.first, lut, mut rand, mut own.second)?
+            reverse_network_io(layer.kind, own.second, mut output)
+        }
+    }
 }
 
 /// Gives each timestep the inputs of its neighbours, column by column. Noise takes the place of
@@ -1427,24 +1514,29 @@ priv fn forward_maxpool(
     }
     let out_map = clone_stride_map(output.stride_map())
     let in_map = input.stride_map()
-
-    let dest_index = out_map.first_index()
-    if !dest_index.is_valid(out_map) {
+    let row = out_map.first_index()
+    if !row.is_valid(out_map) {
         return
     }
     while true {
-        let out_t = dest_index.t.to_u64()
-        let src_index = in_map.index_at(dest_index.batch, dest_index.y * y_scale, dest_index.x * x_scale)
-        output.copy_timestep_from(out_t, input, src_index.t.to_u64())
-        for x in 0..x_scale {
-            for y in 0..y_scale {
-                let src_xy = src_index
-                if src_xy.add_offset(in_map, x, .Width) && src_xy.add_offset(in_map, y, .Height) {
-                    output.maxpool_timestep(out_t, input, src_xy.t.to_u64())
-                }
+        let source = in_map.index_at(row.batch, row.y * y_scale, 0)
+        // Tiles at the edges may be cut off, but have at least one timestep.
+        let height = std.num.clamp(source.max_index_of(in_map, .Height) + 1 - source.y, 1, y_scale)
+        let end_x = source.max_index_of(in_map, .Width) + 1
+        let max_x = row.max_index_of(out_map, .Width)
+        for x in 0..=max_x {
+            let width = std.num.clamp(end_x - x * x_scale, 1, x_scale)
+            let tile = Tile {
+                first: (source.t + x * x_scale).to_u64()
+                width: width.to_u64()
+                height: height.to_u64()
+                stride: in_map.size(.Width).to_u64()
             }
+            maxpool_tile(mut output, (row.t + x).to_u64(), input, tile)
         }
-        if !dest_index.increment(out_map) {
+        // Go on from the last position of this row.
+        let _ = row.add_offset(out_map, max_x, .Width)
+        if !row.increment(out_map) {
             break
         }
     }
@@ -1497,57 +1589,55 @@ priv fn reverse_network_io(kind: NetworkType, src: NetworkIo, mut dest: NetworkI
 }
 
 priv fn forward_series(
-    mut net: Network,
-    at: u64,
-    mut scratch: LayerScratch,
+    net: Network,
+    children: [u32],
+    mut scratch: NetworkScratch,
+    mut own: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
-    let count = net.nodes[at].children.len()
+    let count = children.len()
     if count == 0 {
         return
     }
-    let first = net.nodes[at].children[0]
     if count == 1 {
-        forward_node(mut net, first, input, lut, mut rand, mut output)?
+        forward_node(net, children[0], mut scratch, input, lut, mut rand, mut output)?
         return
     }
-    forward_node(mut net, first, input, lut, mut rand, mut scratch.first)?
-    for i in 1..count - 1 {
-        let child = net.nodes[at].children[i]
-        forward_node(mut net, child, scratch.first, lut, mut rand, mut scratch.second)?
-        std.mem.swap(mut scratch.first, mut scratch.second)
+    forward_node(net, children[0], mut scratch, input, lut, mut rand, mut own.first)?
+    for child in children[1..count - 1] {
+        forward_node(net, child, mut scratch, own.first, lut, mut rand, mut own.second)?
+        std.mem.swap(mut own.first, mut own.second)
     }
-    let last = net.nodes[at].children[count - 1]
-    forward_node(mut net, last, scratch.first, lut, mut rand, mut output)?
+    forward_node(net, children[count - 1], mut scratch, own.first, lut, mut rand, mut output)?
 }
 
 priv fn forward_parallel(
-    mut net: Network,
-    at: u64,
-    mut scratch: LayerScratch,
+    net: Network,
+    layer: Layer,
+    mut scratch: NetworkScratch,
+    mut own: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut rand: TessRand,
     mut output: NetworkIo,
 ) fails { Error } {
     let out_offset: u64 = 0
-    for i in 0..net.nodes[at].children.len() {
-        let child = net.nodes[at].children[i]
-        forward_node(mut net, child, input, lut, mut rand, mut scratch.first)?
+    for i in 0..layer.children.len() {
+        forward_node(net, layer.children[i], mut scratch, input, lut, mut rand, mut own.first)?
         if i == 0 {
-            output.resize_like(scratch.first, net.nodes[at].no.to_u64())
-        } else if scratch.first.width() != output.width() {
-            fail .DimensionMismatch { expected: output.width(), actual: scratch.first.width() }
+            output.resize_like(own.first, layer.no.to_u64())
+        } else if own.first.width() != output.width() {
+            fail .DimensionMismatch { expected: output.width(), actual: own.first.width() }
         }
-        out_offset = output.copy_packing(scratch.first, out_offset)
+        out_offset = output.copy_packing(own.first, out_offset)
     }
 }
 
 priv fn forward_fully_connected(
-    mut layer: Layer,
+    layer: Layer,
     mut scratch: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
@@ -1557,16 +1647,15 @@ priv fn forward_fully_connected(
     let ni = layer.ni.to_u64()
     let no = layer.no.to_u64()
     let w_is_int = layer.weights[0].is_int_mode()
+    if w_is_int && !input.int_mode() {
+        scratch.init_float_weights(layer.weights[0], no, 1)
+    }
     if kind is .Softmax {
         output.resize_float_like(input, no)
-        if w_is_int && !input.int_mode() {
-            layer.weights[0].init_float_from_int()
-        }
     } else if w_is_int && !input.int_mode() {
         // First weighted layer of an int model takes unclipped float input and switches
         // activations to int8 for downstream layers (matching fullyconnected.cpp:137-143).
         output.resize_to_map(true, input.stride_map(), no)
-        layer.weights[0].init_float_from_int()
     } else {
         output.resize_like(input, no)
     }
@@ -1577,22 +1666,24 @@ priv fn forward_fully_connected(
     if input.int_mode() && !w_is_int {
         clear_to_len(mut scratch.source_f, input.num_features())
     }
-    let weights = layer.weights[0]
+    let weights = if w_is_int && !input.int_mode() { scratch.float_weights[0] } else { layer.weights[0] }
     let first: u64 = 0
     while first < input.width() {
         let count = std.num.min(batch, input.width() - first)
-        for i in 0..count {
-            let t = first + i
-            let from = i * no
-            if input.int_mode() && w_is_int {
-                scratch.paired.set(input.i_row(t)[0..ni])
-                weights.matrix_dot_vector_i8(scratch.paired, false, mut scratch.line[from..from + no])
-            } else if !input.int_mode() {
-                weights.matrix_dot_vector_f32(input.f_row(t)[0..ni], false, mut scratch.line[from..from + no])
-            } else {
-                input.read_timestep(t, mut scratch.source_f[0..scratch.source_f.len()])
-                let source = scratch.source_f.view_of()[0..ni]
-                weights.matrix_dot_vector_f32(source, false, mut scratch.line[from..from + no])
+        if !input.int_mode() {
+            multiply_steps(weights, f_rows(input, first, count), mut scratch.line[0..count * no])
+        } else {
+            for i in 0..count {
+                let t = first + i
+                let from = i * no
+                if w_is_int {
+                    scratch.paired.set(input.i_row(t)[0..ni])
+                    weights.matrix_dot_vector_i8(scratch.paired, false, mut scratch.line[from..from + no])
+                } else {
+                    input.read_timestep(t, mut scratch.source_f[0..scratch.source_f.len()])
+                    let source = scratch.source_f.view_of()[0..ni]
+                    weights.matrix_dot_vector_f32(source, false, mut scratch.line[from..from + no])
+                }
             }
         }
         apply_fc_activation(kind, lut, no, mut scratch.line[0..count * no])
@@ -1638,26 +1729,26 @@ priv fn clear_to_len(mut v: Vec<f32>, len: u64) {
     }
 }
 
-/// Makes the float weights of a layer available if it is quantized.
-priv fn init_float_weights(mut layer: Layer) {
-    for weights in mut layer.weights {
-        weights.init_float_from_int()
+/// Makes the float weights of a quantized layer with `count` gates of `rows` rows available.
+priv fn LayerScratch.init_float_weights(mut scratch: LayerScratch, weights: WeightMatrix, rows: u64, count: u64) {
+    if weights.is_int_mode() && scratch.float_weights.is_empty() {
+        scratch.float_weights = [float_rows(weights, gate * padded(rows), rows) for gate in 0..count]
     }
 }
 
+/// Runs an LSTM layer. `softmax` is the layer in it that gives its outputs, if any.
 priv fn forward_lstm(
-    mut net: Network,
-    at: u64,
-    softmax_node: Option<u32>,
+    layer: Layer,
+    softmax: Option<view Layer>,
     sizes: LstmSizes,
     mut scratch: LayerScratch,
     input: NetworkIo,
     lut: LutTables,
     mut output: NetworkIo,
 ) {
-    let kind = net.nodes[at].kind
-    let no = net.nodes[at].no.to_u64()
-    if softmax_node.is_some() {
+    let kind = layer.kind
+    let no = layer.no.to_u64()
+    if softmax.is_some() {
         output.resize_float_like(input, no)
     } else if kind is .LstmSummary {
         output.resize_x_to_1(input, no)
@@ -1668,12 +1759,13 @@ priv fn forward_lstm(
         return
     }
 
+    let gate_count: u64 = if sizes.is_2d { 5 } else { 4 }
     let is_int = input.int_mode()
     if !is_int {
         // A quantized LSTM may receive float inputs.
-        init_float_weights(mut net.nodes[at])
-        if softmax_node is .Some(softmax) {
-            init_float_weights(mut net.nodes[softmax.to_u64()])
+        scratch.init_float_weights(layer.weights[0], sizes.cells, gate_count)
+        if softmax is .Some(inner) && inner.weights[0].is_int_mode() && scratch.float_softmax.is_none() {
+            scratch.float_softmax = .Some(float_rows(inner.weights[0], 0, no))
         }
     }
 
@@ -1686,11 +1778,11 @@ priv fn forward_lstm(
     let dest_index = out_map.first_index()
 
     let LstmSizes { source: source_len, cells, feedback, is_2d } = sizes
-    let ni = net.nodes[at].ni.to_u64()
+    let ni = layer.ni.to_u64()
     let stride = padded(cells)
     let row_width: u64 = if is_2d { std.num.max(in_map.size(.Width), 1).to_u64() } else { 0 }
-    scratch.reset_cells(sizes, stride, row_width)
-    if softmax_node.is_some() {
+    scratch.reset_cells(sizes, gate_count * stride, stride, row_width)
+    if softmax.is_some() {
         clear_to_len(mut scratch.line, padded(no))
     }
     // Within the source of the gates.
@@ -1728,21 +1820,24 @@ priv fn forward_lstm(
         }
         // Change direction each time, so that the weights still in the cache are used first.
         let backwards = t % 2 == 1
-        let gates = net.nodes[at].weights.len()
-        for i in 0..gates {
-            let gate = if backwards { gates - 1 - i } else { i }
-            let weights = net.nodes[at].weights[gate]
-            let from = gate * stride
-            if is_int {
-                weights.matrix_dot_vector_i8(scratch.paired, backwards, mut scratch.gates[from..from + stride])
-            } else {
-                weights.matrix_dot_vector_f32(scratch.source_f, backwards, mut scratch.gates[from..from + stride])
+        if is_int {
+            layer.weights[0].matrix_dot_vector_i8(scratch.paired, backwards, mut scratch.gates[0..gate_count * stride])
+        } else {
+            let gates = if layer.weights[0].is_int_mode() { scratch.float_weights.view_of() } else { layer.weights.view_of() }
+            for i in 0..gate_count {
+                let gate = if backwards { gate_count - 1 - i } else { i }
+                let from = gate * stride
+                gates[gate].matrix_dot_vector_f32(
+                    scratch.source_f,
+                    backwards,
+                    mut scratch.gates[from..from + stride],
+                )
             }
         }
         let states_above = scratch.states_above.view_of()
         update_cells(
             lut,
-            scratch.gates,
+            mut scratch.gates[0..gate_count * stride],
             if has_above { states_above[above..above + stride] } else { states_above[0..0] },
             mut scratch.states[0..stride],
             mut scratch.outputs[0..stride],
@@ -1764,23 +1859,23 @@ priv fn forward_lstm(
                 scratch.outputs.view_of()[0..cells],
             )
         }
-        if softmax_node is .Some(softmax) {
-            let softmax_layer = net.nodes[softmax.to_u64()]
+        if softmax is .Some(inner) {
             if is_int {
                 scratch.paired.set(scratch.source_i.view_of()[own_outputs..own_outputs + cells])
-                softmax_layer.weights[0].matrix_dot_vector_i8(
+                inner.weights[0].matrix_dot_vector_i8(
                     scratch.paired,
                     false,
                     mut scratch.line[0..scratch.line.len()],
                 )
             } else {
-                softmax_layer.weights[0].matrix_dot_vector_f32(
+                let weights = scratch.float_softmax ?? inner.weights[0]
+                weights.matrix_dot_vector_f32(
                     scratch.outputs.view_of()[0..cells],
                     false,
                     mut scratch.line[0..scratch.line.len()],
                 )
             }
-            apply_fc_activation(softmax_layer.kind, lut, no, mut scratch.line[0..no])
+            apply_fc_activation(inner.kind, lut, no, mut scratch.line[0..no])
             output.write_timestep(t, scratch.line.view_of()[0..no])
             if kind is .LstmSoftmaxEncoded {
                 code_in_binary(mut scratch.line[0..no], feedback)
@@ -1826,9 +1921,14 @@ priv fn forward_lstm(
 }
 
 /// Prepares the buffers of an LSTM layer for a new line.
-priv fn LayerScratch.reset_cells(mut scratch: LayerScratch, sizes: LstmSizes, stride: u64, row_width: u64) {
-    let gates: u64 = if sizes.is_2d { 5 } else { 4 }
-    clear_to_len(mut scratch.gates, gates * stride)
+priv fn LayerScratch.reset_cells(
+    mut scratch: LayerScratch,
+    sizes: LstmSizes,
+    gates_len: u64,
+    stride: u64,
+    row_width: u64,
+) {
+    clear_to_len(mut scratch.gates, gates_len)
     clear_to_len(mut scratch.states, stride)
     clear_to_len(mut scratch.outputs, stride)
     clear_to_len(mut scratch.states_above, row_width * stride)

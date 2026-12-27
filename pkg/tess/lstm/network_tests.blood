@@ -711,3 +711,148 @@ test "a network gives the same outputs for a line whatever lines came before it"
         assert_same_activations(output, first)
     }
 }
+
+/// A network with a gate of every kind: a 2D layer, one with an embedded softmax, and a plain one.
+priv fn noise_network(is_int: bool, seed: u64) -> Network fails { Error } {
+    let weights = TessRand.from_seed(seed)
+    let gates: Vec<WeightMatrix> = []
+    // The source of the gates is 20 inputs, 4 bits of the last label, and 9 outputs.
+    for _ in 0u64..4 {
+        gates.push(noise_weights(is_int, 9, 33, mut weights)?)
+    }
+    Network.from_nodes([
+        noise_lstm(is_int, .Lstm, 6, 20, true, mut weights)?,
+        Layer.fully_connected("Labels", .Softmax, noise_weights(is_int, 12, 9, mut weights)?)?,
+        Layer.lstm("Encoded", .LstmSoftmaxEncoded, 20, 12, move gates, .Some(1))?,
+        noise_lstm(is_int, .Lstm, 12, 17, false, mut weights)?,
+        Layer.series("Top", [0, 2, 3], 6, 17)?,
+    ], 4)?
+}
+
+test "several scratches share a network, and none leaves a trace in the results" {
+    let lut = LutTables.new()
+    for is_int in [false, true] {
+        let net = noise_network(is_int, 11)?
+        for takes_int in [false, true] {
+            if takes_int && !is_int {
+                continue
+            }
+            let source = TessRand.from_seed(12)
+            let lines = [noise_io(takes_int, 3, 10, 6, mut source), noise_io(takes_int, 2, 21, 6, mut source)]
+            let rand = TessRand.from_seed(1)
+            let expected: Vec<NetworkIo> = []
+            for line in lines {
+                let output = NetworkIo.new()
+                net.forward(line, lut, mut rand, mut output)?
+                expected.push(move output)
+            }
+            let first = net.new_scratch()
+            let second = net.new_scratch()
+            for _ in 0..2 {
+                for i in 0..lines.len() {
+                    let output = NetworkIo.new()
+                    net.forward_with_scratch(mut first, lines[i], lut, mut rand, mut output)?
+                    assert_same_activations(output, expected[i])
+                    net.forward_with_scratch(mut second, lines[lines.len() - 1 - i], lut, mut rand, mut output)?
+                    assert_same_activations(output, expected[lines.len() - 1 - i])
+                }
+            }
+        }
+    }
+}
+
+test "a scratch of another network is refused" {
+    let lut = LutTables.new()
+    let small = Network.from_nodes([Layer.maxpool("Mp", 6, 1, 1)?], 0)?
+    let scratch = small.new_scratch()
+    let rand = TessRand.from_seed(1)
+    let line = noise_io(false, 1, 4, 6, mut rand)
+    let output = NetworkIo.new()
+    let result = try noise_network(false, 3)?.forward_with_scratch(mut scratch, line, lut, mut rand, mut output)
+    assert result is .Err(.DimensionMismatch { expected: 5, actual: 1 })
+}
+
+test "quantized layers read floats like the integers they stand for" {
+    let lut = LutTables.new()
+    let net = noise_network(true, 5)?
+    let source = TessRand.from_seed(6)
+    let line = noise_io(true, 2, 9, 6, mut source)
+    let floats = NetworkIo.new()
+    floats.resize_float_like(line, 6)
+    for t in 0..line.width() {
+        line.read_timestep(t, mut floats.f_row_mut(t))
+    }
+    let rand = TessRand.from_seed(1)
+    let from_ints = NetworkIo.new()
+    net.forward(line, lut, mut rand, mut from_ints)?
+    let from_floats = NetworkIo.new()
+    net.forward(floats, lut, mut rand, mut from_floats)?
+    assert !from_floats.int_mode() && from_floats.width() == from_ints.width()
+    // Only the outputs that the layers feed back are rounded in one case and not in the other.
+    for t in 0..from_floats.width() {
+        for value in from_floats.f_row(t) {
+            assert value.is_finite()
+        }
+    }
+    let first = Layer.fully_connected("First", .Tanh, noise_weights(true, 24, 9, mut source)?)?
+    let layer = Network.from_nodes([move first], 0)?
+    let inputs = noise_io(true, 4, 5, 9, mut source)
+    floats.resize_float_like(inputs, 9)
+    for t in 0..inputs.width() {
+        inputs.read_timestep(t, mut floats.f_row_mut(t))
+    }
+    layer.forward(inputs, lut, mut rand, mut from_ints)?
+    layer.forward(floats, lut, mut rand, mut from_floats)?
+    assert from_floats.int_mode()
+    for t in 0..inputs.width() {
+        for i in 0u64..24 {
+            assert std.i32.abs(from_ints.i_row(t)[i].to_i32() - from_floats.i_row(t)[i].to_i32()) <= 1
+        }
+    }
+}
+
+test "an LSTM layer refuses gates that differ in kind or size" {
+    let rand = TessRand.from_seed(2)
+    let gates: Vec<WeightMatrix> = [noise_weights(i == 2, 8, 12, mut rand)? for i in 0u64..4]
+    let mixed = try Layer.lstm("Mixed", .Lstm, 4, 8, move gates, .None)
+    assert mixed is .Err(.InvalidNetwork { reason: "LSTM gates must be all quantized or all float" })
+    let uneven: Vec<WeightMatrix> = [noise_weights(true, if i == 3 { 9 } else { 8 }, 12, mut rand)? for i in 0u64..4]
+    let result = try Layer.lstm("Uneven", .Lstm, 4, 8, move uneven, .None)
+    assert result is .Err(.InvalidNetwork { .. })
+}
+
+test "Maxpool gives the greatest value of each tile, even where tiles are cut off" {
+    let source = TessRand.from_seed(9)
+    let lut = LutTables.new()
+    for is_int in [false, true] {
+        for features in [1u64, 15, 16, 17, 40] {
+            for (y_scale, x_scale) in [(1i32, 1i32), (3, 3), (2, 5)] {
+                let input = noise_io(is_int, 7, 16, features, mut source)
+                let net = Network.from_nodes([Layer.maxpool("Mp", features.to_i32(), x_scale, y_scale)?], 0)?
+                let output = NetworkIo.new()
+                net.forward(input, lut, mut source, mut output)?
+                let width = 16 / x_scale
+                assert output.width() == (7 / y_scale * width).to_u64()
+                for y in 0..7 / y_scale {
+                    for x in 0..width {
+                        let expected = NetworkIo.new()
+                        expected.resize_2d(is_int, 1, features)
+                        expected.copy_timestep_from(0, input, (y * y_scale * 16 + x * x_scale).to_u64())
+                        for dy in 0..y_scale {
+                            for dx in 0..x_scale {
+                                let t = (y * y_scale + dy) * 16 + x * x_scale + dx
+                                expected.maxpool_timestep(0, input, t.to_u64())
+                            }
+                        }
+                        let t = (y * width + x).to_u64()
+                        if is_int {
+                            assert output.i_row(t) == expected.i_row(0)
+                        } else {
+                            assert output.f_row(t) == expected.f_row(0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -86,6 +86,7 @@ pub struct Recognizer {
 
 /// The part of a recognizer that stays the same while it reads lines.
 priv struct Model {
+    priv network: Network
     priv unicharset: tess.data.Unicharset
     priv recoder: tess.data.Recoder
     /// Empty if the model has no word graphs or none were wanted.
@@ -105,15 +106,14 @@ priv struct Model {
 ///
 /// `Recognizer.new_scratch` makes one, and it works with that recognizer only.
 pub struct LineScratch {
-    /// Its layers keep their buffers next to their weights, so every scratch has the weights too.
-    priv network: Network
+    priv layers: NetworkScratch
     priv search: BeamSearch
     /// Tensors of earlier lines, to use their buffers again.
     priv spare: Vec<NetworkIo>
 }
 
-priv fn LineScratch.new(move network: Network) -> LineScratch {
-    LineScratch { network, search: BeamSearch.new(), spare: [] }
+priv fn LineScratch.new(network: Network) -> LineScratch {
+    LineScratch { layers: network.new_scratch(), search: BeamSearch.new(), spare: [] }
 }
 
 /// Loads a `Recognizer` with whatever word graphs the model contains.
@@ -189,7 +189,9 @@ pub fn Recognizer.from_tessdata_with_dict(
         tess.dict.Dict.new(unicharset)
     }
 
+    let scratch = LineScratch.new(network)
     let model = Model {
+        network
         unicharset
         recoder
         dict
@@ -203,19 +205,18 @@ pub fn Recognizer.from_tessdata_with_dict(
         momentum
         adam_beta
     }
-    Recognizer { model, scratch: LineScratch.new(move network) }
+    Recognizer { model, scratch }
 }
 
-/// Makes the buffers for reading lines with `rec` on another thread.
+/// Makes the buffers for reading lines with `rec` on another thread. They hold no weights.
 pub fn Recognizer.new_scratch(rec: Recognizer) -> LineScratch {
-    let network = rec.scratch.network
-    LineScratch.new(new_network(network.nodes.clone(), network.root))
+    LineScratch.new(rec.model.network)
 }
 
 /// Borrows the underlying LSTM `Network`.
 @inline
 pub fn Recognizer.network(rec: Recognizer) -> view Network {
-    rec.scratch.network
+    rec.model.network
 }
 
 /// Borrows the recognizer's `Unicharset`.
@@ -271,7 +272,7 @@ pub fn Recognizer.is_int_mode(rec: Recognizer) -> bool {
 /// Returns `true` if input pixels must be quantized to `i8` before entering the network,
 /// matching `LSTMRecognizer::IntInput`.
 pub fn Recognizer.int_input(rec: Recognizer) -> bool {
-    takes_int_input(rec.model, rec.scratch.network)
+    takes_int_input(rec.model)
 }
 
 /// Returns `true` if the unicharset recoder is active (`TF_COMPRESS_UNICHARSET`).
@@ -283,13 +284,13 @@ pub fn Recognizer.is_recoding(rec: Recognizer) -> bool {
 /// Returns the expected input height / depth (`network.num_inputs()`).
 @inline
 pub fn Recognizer.num_inputs(rec: Recognizer) -> i32 {
-    rec.scratch.network.num_inputs()
+    rec.model.network.num_inputs()
 }
 
 /// Returns the output softmax class count (`network.num_outputs()`).
 @inline
 pub fn Recognizer.num_outputs(rec: Recognizer) -> i32 {
-    rec.scratch.network.num_outputs()
+    rec.model.network.num_outputs()
 }
 
 /// Returns the CTC blank (`null_char`) class index.
@@ -336,7 +337,7 @@ pub fn Recognizer.adam_beta(rec: Recognizer) -> f32 {
 
 /// Returns the output `LossType` reported by the network graph.
 pub fn Recognizer.output_loss_type(rec: Recognizer) -> LossType {
-    loss_type_of(rec.scratch.network)
+    loss_type_of(rec.model.network)
 }
 
 /// Returns `true` for non-CTC simple softmax models (`LossType.Softmax`).
@@ -350,7 +351,7 @@ pub fn Recognizer.prepare_prescaled(
     rec: Recognizer,
     gray: tess.img.GrayImage,
 ) -> (tess.img.GrayImage, f32) fails { Error } {
-    prescale_line(rec.scratch.network, gray)?
+    prescale_line(rec.model.network, gray)?
 }
 
 priv fn prescale_line(
@@ -386,14 +387,14 @@ pub fn Recognizer.recognize_line(
     dump_layers: bool,
 ) -> LineRecognition fails { Error } {
     let (prescaled, im_factor) = rec.prepare_prescaled(gray)?
-    let scale_factor = rec.scratch.network.x_scale_factor().to_f32() / im_factor
+    let scale_factor = rec.model.network.x_scale_factor().to_f32() / im_factor
     let LineOutputs { inputs, outputs, inverted } =
         run_network(rec.model, mut rec.scratch, prescaled, invert_threshold, true)?
 
     let layers: Vec<(str, str, NetworkIo)> = if dump_layers {
         let dump_rand = rec.model.seeded_rand()
         let dump_out = NetworkIo.new()
-        rec.scratch.network.forward_dump_top_layers(inputs, rec.model.lut, mut dump_rand, mut dump_out)?
+        rec.model.network.forward_dump_top_layers(inputs, rec.model.lut, mut dump_rand, mut dump_out)?
     } else {
         []
     }
@@ -481,8 +482,8 @@ priv fn words_in(
     line_box: CharBox,
     options: RecognizeOptions,
 ) -> Vec<LineWord> fails { Error } {
-    let (prescaled, im_factor) = prescale_line(scratch.network, gray)?
-    let scale_factor = scratch.network.x_scale_factor().to_f32() / im_factor
+    let (prescaled, im_factor) = prescale_line(model.network, gray)?
+    let scale_factor = model.network.x_scale_factor().to_f32() / im_factor
     let line = run_network(model, mut scratch, prescaled, options.invert_threshold, false)?
     let words = decode_words(model, mut scratch, line.outputs, scale_factor, line_box, options)?
     let LineOutputs { inputs, outputs, .. } = move line
@@ -508,7 +509,7 @@ priv fn decode_words(
         use_dict: options.use_dict && !model.dict.is_empty()
         enabled: if has_lists { .Some(enabled.view_of()) } else { .None }
         null_char: model.null_char.to_u32()
-        is_simple_text: loss_type_of(scratch.network) is .Softmax
+        is_simple_text: loss_type_of(model.network) is .Softmax
         dict_ratio: options.dict_ratio
         cert_offset: options.cert_offset
         worst_dict_cert: options.worst_dict_cert
@@ -576,15 +577,15 @@ priv fn run_network(
     invert_threshold: f32,
     re_invert: bool,
 ) -> LineOutputs fails { Error } {
-    let input_shape = scratch.network.input_shape()
-    let use_int_input = takes_int_input(model, scratch.network)
+    let input_shape = model.network.input_shape()
+    let use_int_input = takes_int_input(model)
     let null_char = model.null_char.to_u32()
 
     let inputs = take_tensor(mut scratch.spare)
     let outputs = take_tensor(mut scratch.spare)
     let rand = model.seeded_rand()
     prepare_pix_input(input_shape, prescaled, use_int_input, mut rand, mut inputs)?
-    scratch.network.forward(inputs, model.lut, mut rand, mut outputs)?
+    model.network.forward_with_scratch(mut scratch.layers, inputs, model.lut, mut rand, mut outputs)?
     if invert_threshold <= 0.0f32 {
         return LineOutputs { inputs, outputs, inverted: false }
     }
@@ -597,7 +598,7 @@ priv fn run_network(
     let inv_outputs = take_tensor(mut scratch.spare)
     let inv_rand = model.seeded_rand()
     prepare_pix_input(input_shape, prescaled.inverted(), use_int_input, mut inv_rand, mut inv_inputs)?
-    scratch.network.forward(inv_inputs, model.lut, mut inv_rand, mut inv_outputs)?
+    model.network.forward_with_scratch(mut scratch.layers, inv_inputs, model.lut, mut inv_rand, mut inv_outputs)?
     let (_, inv_mean, _) = inv_outputs.output_stats(null_char)
     if inv_mean > pos_mean {
         scratch.spare.push(move inputs)
@@ -608,7 +609,7 @@ priv fn run_network(
     scratch.spare.push(move inv_outputs)
     if re_invert {
         let re_rand = model.seeded_rand()
-        scratch.network.forward(inputs, model.lut, mut re_rand, mut outputs)?
+        model.network.forward_with_scratch(mut scratch.layers, inputs, model.lut, mut re_rand, mut outputs)?
     }
     LineOutputs { inputs, outputs, inverted: false }
 }
@@ -618,9 +619,9 @@ priv fn take_tensor(mut spare: Vec<NetworkIo>) -> NetworkIo {
     spare.pop() catch { std.NotFound { .. } => NetworkIo.new() }
 }
 
-/// Whether a network with these weights takes pixels as `i8` (`LSTMRecognizer::IntInput`).
-priv fn takes_int_input(model: Model, network: Network) -> bool {
-    (model.training_flags & TF_INT_MODE) != 0 && network.first_weights_are_fully_connected() != 1
+/// Whether the network of a model takes pixels as `i8` (`LSTMRecognizer::IntInput`).
+priv fn takes_int_input(model: Model) -> bool {
+    (model.training_flags & TF_INT_MODE) != 0 && model.network.first_weights_are_fully_connected() != 1
 }
 
 priv fn loss_type_of(network: Network) -> LossType {

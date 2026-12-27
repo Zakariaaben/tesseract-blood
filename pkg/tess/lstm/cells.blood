@@ -9,11 +9,12 @@ priv const LSTM_STATE_CLIP: f32 = 100.0f32
 /// Computes new states and outputs of LSTM cells. All slices are padded to whole vectors.
 ///
 /// `gates` holds the weighted inputs of the gates one after another: CI, GI, GF1, GO, and for a 2D
-/// layer GFS. If `states_above` is not empty, it holds the states of the row above, and each cell
-/// keeps whichever of its two old states has the larger forget gate.
+/// layer GFS. They are replaced by their activations. If `states_above` is not empty, it holds the
+/// states of the row above, and each cell keeps whichever of its two old states has the larger
+/// forget gate.
 priv fn update_cells(
     lut: LutTables,
-    gates: [f32],
+    mut gates: [f32],
     states_above: [f32],
     mut states: [f32],
     mut outputs: [f32],
@@ -22,32 +23,33 @@ priv fn update_cells(
         && (states_above.is_empty() || states_above.len() == states.len()) {
     let n = states.len()
     let has_above = !states_above.is_empty()
-    let tanh = lut.tanh_table.view_of()
-    let logistic = lut.logistic_table.view_of()
+    lut.tanh_in_place(mut gates[0..n])
+    lut.logistic_in_place(mut gates[n..(if has_above { 5 * n } else { 4 * n })])
     let ci = gates[0..n]
     let gi = gates[n..2 * n]
     let gf1 = gates[2 * n..3 * n]
-    let go = gates[3 * n..4 * n]
-    let gfs = if has_above { gates[4 * n..5 * n] } else { gates[0..0] }
     let highest = std.simd.f32x8.splat(LSTM_STATE_CLIP)
     let lowest = std.simd.f32x8.splat(-LSTM_STATE_CLIP)
     let i: u64 = 0
     while i < n {
-        let forget = logistic_lanes(logistic, std.simd.f32x8.load_slice(gf1, i))
+        let forget = std.simd.f32x8.load_slice(gf1, i)
         let kept = std.simd.f32x8.load_slice(states, i) * forget
         if has_above {
-            let forget_above = logistic_lanes(logistic, std.simd.f32x8.load_slice(gfs, i))
+            let forget_above = std.simd.f32x8.load_slice(gates, 4 * n + i)
             let kept_above = forget_above * std.simd.f32x8.load_slice(states_above, i)
             kept = std.simd.f32x8.select(forget < forget_above, kept_above, kept)
         }
-        let added = tanh_lanes(tanh, std.simd.f32x8.load_slice(ci, i))
-            * logistic_lanes(logistic, std.simd.f32x8.load_slice(gi, i))
-        let state = kept + added
+        let state = kept + std.simd.f32x8.load_slice(ci, i) * std.simd.f32x8.load_slice(gi, i)
         state = std.simd.f32x8.select(state < lowest, lowest, state)
         state = std.simd.f32x8.select(state > highest, highest, state)
         std.simd.f32x8.store_slice(state, mut states, i)
-        let output = tanh_lanes(tanh, state)
-            * logistic_lanes(logistic, std.simd.f32x8.load_slice(go, i))
+        i += LANES
+    }
+    let _ = std.slice.copy_from(mut outputs[0..n], states[0..n])
+    lut.tanh_in_place(mut outputs[0..n])
+    i = 0
+    while i < n {
+        let output = std.simd.f32x8.load_slice(outputs, i) * std.simd.f32x8.load_slice(gates, 3 * n + i)
         std.simd.f32x8.store_slice(output, mut outputs, i)
         i += LANES
     }
@@ -82,52 +84,77 @@ priv fn update_cells_scalar(
     }
 }
 
-/// `LutTables.tanh` of eight values.
-@inline
-priv fn tanh_lanes(table: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
-    let zero = std.simd.f32x8.splat(0.0)
-    let y = lookup_lanes(table, x.abs())
-    std.simd.f32x8.select(x < zero, zero - y, y)
+/// Values that `activate` takes at once. Their places in the table stay in the L1 cache.
+priv const BATCH: u64 = 64
+
+/// Applies one of the functions of `LutTables` to all of `xs` but the values left over from whole
+/// vectors, and returns how many it did. For negative values, the result is `base` minus that of
+/// the opposite value.
+priv fn activate(table: [f64], base: f32, mut xs: [f32]) -> u64 {
+    let whole = xs.len() / LANES * LANES
+    let done: u64 = 0
+    while done < whole {
+        let end = std.num.min(done + BATCH, whole)
+        activate_batch(table[0..LUT_SIZE], base, mut xs[done..end])
+        done = end
+    }
+    whole
 }
 
-/// `LutTables.logistic` of eight values.
-@inline
-priv fn logistic_lanes(table: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
-    let y = lookup_lanes(table, x.abs())
-    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0) - y, y)
-}
-
-/// Interpolates in one of the tables of `LutTables`. `x` must not be negative.
-@inline
-priv fn lookup_lanes(table: [f32], x: simd<f32, 8>) -> simd<f32, 8> {
+/// Does what `activate` tells for up to `BATCH` values.
+///
+/// Finds all places in the table first. Moving them out of vectors one by one would hold up the
+/// loads of the entries.
+priv fn activate_batch(entries: [f64], base: f32, mut xs: [f32]) requires entries.len() == LUT_SIZE && xs.len() <= BATCH {
     let last = std.simd.f32x8.splat((LUT_SIZE - 1).to_f32())
-    let scaled = x * std.simd.f32x8.splat(LUT_SCALE)
-    let position = std.simd.f32x8.select(scaled >= last, last, scaled)
-    let cell = position.to_i32() & std.simd.i32x8.splat((LUT_SIZE - 1).to_i32())
-    let past = position - cell.to_f32()
-    let at = cell.to_array()
-    let entries = table[0..2 * LUT_SIZE]
-    let start = std.simd.f32x8.from_array([
-        entries[2 * at[0].to_u64()],
-        entries[2 * at[1].to_u64()],
-        entries[2 * at[2].to_u64()],
-        entries[2 * at[3].to_u64()],
-        entries[2 * at[4].to_u64()],
-        entries[2 * at[5].to_u64()],
-        entries[2 * at[6].to_u64()],
-        entries[2 * at[7].to_u64()],
-    ])
-    let slope = std.simd.f32x8.from_array([
-        entries[2 * at[0].to_u64() + 1],
-        entries[2 * at[1].to_u64() + 1],
-        entries[2 * at[2].to_u64() + 1],
-        entries[2 * at[3].to_u64() + 1],
-        entries[2 * at[4].to_u64() + 1],
-        entries[2 * at[5].to_u64() + 1],
-        entries[2 * at[6].to_u64() + 1],
-        entries[2 * at[7].to_u64() + 1],
-    ])
-    start + slope * past
+    let mask = std.simd.i32x8.splat((LUT_SIZE - 1).to_i32())
+    let places: [i32; 64] = [0; 64]
+    let rests: [f32; 64] = [0.0; 64]
+    let i: u64 = 0
+    while i + LANES <= xs.len() {
+        let scaled = std.simd.f32x8.load_slice(xs, i).abs() * std.simd.f32x8.splat(LUT_SCALE)
+        let position = std.simd.f32x8.select(scaled >= last, last, scaled)
+        let place = position.to_i32() & mask
+        std.simd.i32x8.store_slice(place, mut places[0..64], i)
+        std.simd.f32x8.store_slice(position - place.to_f32(), mut rests[0..64], i)
+        i += LANES
+    }
+    i = 0
+    while i + LANES <= xs.len() {
+        // In this order, a single shuffle parts values from steps.
+        let a = pairs_of([
+            entry_at(entries, places[i]),
+            entry_at(entries, places[i + 1]),
+            entry_at(entries, places[i + 4]),
+            entry_at(entries, places[i + 5]),
+        ])
+        let b = pairs_of([
+            entry_at(entries, places[i + 2]),
+            entry_at(entries, places[i + 3]),
+            entry_at(entries, places[i + 6]),
+            entry_at(entries, places[i + 7]),
+        ])
+        let start = std.simd.f32x8.from_array([a[0], a[2], b[0], b[2], a[4], a[6], b[4], b[6]])
+        let step = std.simd.f32x8.from_array([a[1], a[3], b[1], b[3], a[5], a[7], b[5], b[7]])
+        let y = start + step * std.simd.f32x8.load_slice(rests, i)
+        let is_negative = std.simd.f32x8.load_slice(xs, i) < std.simd.f32x8.splat(0.0)
+        let opposite = std.simd.f32x8.splat(base) - y
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(is_negative, opposite, y), mut xs, i)
+        i += LANES
+    }
+}
+
+@inline
+priv fn entry_at(entries: [f64], place: i32) -> f64 {
+    entries[place.to_u64() & (LUT_SIZE - 1)]
+}
+
+/// The values and steps in four entries of a table, in turn.
+@inline
+priv fn pairs_of(entries: [f64; 4]) -> [f32; 8] {
+    let bytes: [u8; 32] = [0; 32]
+    std.simd.f64x4.store(std.simd.f64x4.from_array(entries), mut bytes[0..32], 0)
+    std.simd.f32x8.load(bytes, 0).to_array()
 }
 
 /// `quantize` of eight values.

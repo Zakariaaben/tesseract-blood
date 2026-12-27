@@ -1,4 +1,4 @@
-// Kernel: matrix_dot_vector_i8 and matrix_dot_vector_f32 use std.simd.i16x16.madd and std.simd.f32x8.fma on weights packed for them.
+// Kernel: matrix_dot_vector_i8 adds up products in 16 bits, two rows per lane, and matrix_dot_vector_f32 uses std.simd.f32x8.fma, on weights packed for them.
 // Reference: pkg/tess/lstm/kernels.blood#matrix_dot_vector_i8_scalar
 // Test: pkg/tess/lstm/core_tests.blood#WeightMatrix SIMD matches scalar reference across aligned, unaligned, and -128 edge cases
 namespace tess.lstm
@@ -7,11 +7,17 @@ namespace tess.lstm
 /// that whole vectors can be stored.
 priv const LANES: u64 = 8
 
-/// Rows that `dot_i8_wide` computes at once.
-priv const WIDE_ROWS: u64 = 32
+/// Rows in a vector of packed `i8` weights, which are its bytes.
+priv const VECTOR_ROWS: u64 = 32
 
-/// Bytes that a pair of columns takes for each eight rows of packed `i8` weights.
-priv const PAIR_BYTES: u64 = 16
+/// Rows in a `WeightLine`, and in the short block that may follow the tall ones.
+priv const LINE_ROWS: u64 = 64
+
+/// Rows of a tall block of packed `i8` weights.
+priv const TALL_ROWS: u64 = 128
+
+/// Inputs that `PairedInput.set` looks at together.
+priv const GROUP: u64 = 16
 
 /// Columns that `dot_f32_rows` takes per step.
 priv const CHUNK: u64 = 16
@@ -19,121 +25,327 @@ priv const CHUNK: u64 = 16
 /// Input of `i8` weights: 127, which stands for 1.0, applied to the bias column.
 priv const BIAS_INPUT: i8 = 127
 
+/// `LOW_OFFSET` for four lanes at once. On single bytes, exclusive or does the same as adding.
+priv const LOW_OFFSETS: u64 = 0x0080_0080_0080_0080
+
+/// Added to the weights in low bytes, see `PackedShape`.
+priv const LOW_OFFSET: i32 = 128
+
+/// Greatest sum of input magnitudes in a run. No sum of products with weights down to -128 then
+/// exceeds 16 bits: `255 * 128 = 32640`.
+priv const RUN_MAGNITUDE: i32 = 255
+
 /// `n` rounded up to whole vectors.
 @inline
 priv fn padded(n: u64) -> u64 {
     (n + LANES - 1) / LANES * LANES
 }
 
+/// `rows` rounded up to whole blocks of `i8` weights.
+@inline
+priv fn padded_to_blocks(rows: u64) -> u64 {
+    (rows + LINE_ROWS - 1) / LINE_ROWS * LINE_ROWS
+}
+
 /// An `i8` vector made ready for `WeightMatrix.matrix_dot_vector_i8`.
 ///
-/// Inputs are multiplied in pairs, and pairs of zeros are left out because they add nothing. Of
-/// the outputs of a wide LSTM layer, often more than half are zero.
+/// Zeros are left out because they add nothing. Of the outputs of a wide LSTM layer, more than half
+/// are zero, and most others are small. So the products of many inputs can be added up in 16 bits,
+/// twice as many at a time as in 32. The inputs are split into runs short enough for that. The
+/// result is exact, not an approximation.
+///
+/// Despite the name, inputs no longer come in pairs.
 pub struct PairedInput {
     /// Number of inputs, without the bias.
     priv len: u64
-    /// Number of pairs kept.
+    /// Number of inputs kept, with the bias.
     priv count: u64
-    /// For each pair kept, its position times `PAIR_BYTES`.
-    priv offsets: Vec<u32>
-    /// For each pair kept, the pair repeated eight times.
-    priv lanes: Vec<i16>
+    /// Column and value of each input kept.
+    priv columns: Vec<u32>
+    priv values: Vec<i16>
+    /// Number of runs.
+    priv run_count: u64
+    /// For each run, where it ends among the inputs kept, and the sum of its inputs.
+    priv run_ends: Vec<u32>
+    priv run_sums: Vec<i32>
 }
 
 pub fn PairedInput.new() -> PairedInput {
-    PairedInput { len: 0, count: 0, offsets: [], lanes: [] }
+    PairedInput { len: 0, count: 0, columns: [], values: [], run_count: 0, run_ends: [], run_sums: [] }
 }
 
 /// Replaces the contents with `u` followed by the bias input, reusing the buffers.
 pub fn PairedInput.set(mut input: PairedInput, u: [i8]) {
-    let pairs = u.len() / 2 + 1
-    if input.offsets.len() < pairs {
-        input.offsets = Vec.filled(pairs, 0)
-        input.lanes = Vec.filled(pairs * PAIR_BYTES, 0)
+    let most = u.len() + 1
+    if input.columns.len() < most {
+        input.columns = Vec.filled(most, 0)
+        input.values = Vec.filled(most, 0)
+        input.run_ends = Vec.filled(most, 0)
+        input.run_sums = Vec.filled(most, 0)
     }
     input.len = u.len()
-    let offsets = input.offsets.slice_mut(0, pairs)
-    let lanes = input.lanes.slice_mut(0, pairs * PAIR_BYTES)
-    // Every pair is written, but only those that count move the end. Which pairs are zero cannot be
-    // predicted, so a branch would cost more than the write.
-    let count: u64 = 0
-    for pair in 0..pairs - 1 {
-        let a = u[2 * pair]
-        let b = u[2 * pair + 1]
-        put_pair(mut offsets, mut lanes, count, pair, a, b)
-        count += if (a | b) != 0 { 1 } else { 0 }
+    let columns = input.columns.slice_mut(0, most)
+    let values = input.values.slice_mut(0, most)
+    let run_ends = input.run_ends.slice_mut(0, most)
+    let run_sums = input.run_sums.slice_mut(0, most)
+
+    let at = InputCursor { count: 0, run_count: 0, magnitude: 0, sum: 0 }
+    let col: u64 = 0
+    while col + GROUP <= u.len() {
+        let group = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(u, col))
+        let opposite = std.simd.i16x16.splat(0).wrapping_sub(group)
+        let magnitude = std.simd.i16x16.max(group, opposite).reduce_add().to_i32()
+        if magnitude > RUN_MAGNITUDE {
+            for i in col..col + GROUP {
+                at.put_alone(i, u[i], mut columns, mut values, mut run_ends, mut run_sums)
+            }
+        } else {
+            at.make_room(magnitude, mut run_ends, mut run_sums)
+            at.sum += group.reduce_add().to_i32()
+            for i in col..col + GROUP {
+                at.put(i, u[i], mut columns, mut values)
+            }
+        }
+        col += GROUP
     }
-    if u.len() % 2 == 0 {
-        put_pair(mut offsets, mut lanes, count, pairs - 1, BIAS_INPUT, 0)
-    } else {
-        put_pair(mut offsets, mut lanes, count, pairs - 1, u[u.len() - 1], BIAS_INPUT)
+    while col < u.len() {
+        at.put_alone(col, u[col], mut columns, mut values, mut run_ends, mut run_sums)
+        col += 1
     }
-    input.count = count + 1
+    at.put_alone(col, BIAS_INPUT, mut columns, mut values, mut run_ends, mut run_sums)
+    at.end_run(mut run_ends, mut run_sums)
+    input.count = at.count
+    input.run_count = at.run_count
+}
+
+/// Where `PairedInput.set` writes next, and what the current run adds up to.
+@derive(Copy)
+priv struct InputCursor {
+    priv count: u64
+    priv run_count: u64
+    priv magnitude: i32
+    priv sum: i32
+}
+
+/// Starts a new run if the current one has no room for inputs of this magnitude.
+@inline
+priv fn InputCursor.make_room(mut at: InputCursor, magnitude: i32, mut run_ends: [u32], mut run_sums: [i32]) {
+    if at.magnitude + magnitude > RUN_MAGNITUDE {
+        at.end_run(mut run_ends, mut run_sums)
+    }
+    at.magnitude += magnitude
 }
 
 @inline
-priv fn put_pair(mut offsets: [u32], mut lanes: [i16], at: u64, pair: u64, first: i8, second: i8) {
-    let a = first.to_i16()
-    let b = second.to_i16()
-    offsets[at] = (pair * PAIR_BYTES).to_u32()
-    let repeated = std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
-    std.simd.i16x16.store_slice(repeated, mut lanes, at * PAIR_BYTES)
+priv fn InputCursor.end_run(mut at: InputCursor, mut run_ends: [u32], mut run_sums: [i32]) {
+    run_ends[at.run_count] = at.count.to_u32()
+    run_sums[at.run_count] = at.sum
+    at.run_count += 1
+    at.magnitude = 0
+    at.sum = 0
+}
+
+/// Writes an input. A zero is written too, but does not move the end: zeros cannot be predicted, so
+/// a branch would cost more than the write.
+@inline
+priv fn InputCursor.put(mut at: InputCursor, col: u64, value: i8, mut columns: [u32], mut values: [i16]) {
+    columns[at.count] = col.to_u32()
+    values[at.count] = value.to_i16()
+    at.count += if value != 0 { 1 } else { 0 }
+}
+
+/// Writes an input that did not come with a group.
+priv fn InputCursor.put_alone(
+    mut at: InputCursor,
+    col: u64,
+    value: i8,
+    mut columns: [u32],
+    mut values: [i16],
+    mut run_ends: [u32],
+    mut run_sums: [i32],
+) {
+    at.make_room(value.to_i32().abs(), mut run_ends, mut run_sums)
+    at.sum += value.to_i32()
+    at.put(col, value, mut columns, mut values)
+}
+
+/// Packed weights of 64 rows in one column. They fill a cache line and start with it, as loading a
+/// vector from two lines takes twice as long.
+@align(64)
+@derive(Copy)
+priv struct WeightLine {
+    priv first: simd<i16, 16>
+    priv second: simd<i16, 16>
 }
 
 /// How `i8` weights are packed.
 ///
-/// Rows are split into blocks of `WIDE_ROWS`, and what is left into blocks of `LANES`, padded with
-/// zeros. A block lists its columns, with the bias last, in pairs: for each pair, both weights of
-/// the first row, then of the second, and so on. A product thus reads the weights in one run.
+/// Rows are split into tall blocks, and what is left into a short one if that is enough, filled up
+/// with zeros. A block lists its columns, with the bias last, so that a product reads the weights in
+/// one run.
+///
+/// A vector of 32 rows has 16 lanes. Each is `256 * high + low + LOW_OFFSET`, where `low` is a weight
+/// of the first 16 rows and `high` one of the others. So the high byte is the weight itself, and the
+/// low byte is not negative. Among the lanes, the first eight rows alternate with the next, which
+/// puts sums in order when they are widened to 32 bits.
 @derive(Copy)
 priv struct PackedShape {
     priv rows: u64
     priv cols: u64
 }
 
-/// Pairs of columns.
-@inline
-priv fn PackedShape.pairs(shape: PackedShape) -> u64 {
-    (shape.cols + 1) / 2
+/// Where a weight is in a packed matrix.
+@derive(Copy)
+priv struct WeightPlace {
+    priv line: u64
+    priv is_second: bool
+    priv lane: u64
+    priv is_high: bool
 }
 
-/// Rows in wide blocks.
+/// Rows in tall blocks.
 @inline
-priv fn PackedShape.wide_rows(shape: PackedShape) -> u64 {
-    shape.rows / WIDE_ROWS * WIDE_ROWS
+priv fn PackedShape.tall_rows(shape: PackedShape) -> u64 {
+    padded_to_blocks(shape.rows) / TALL_ROWS * TALL_ROWS
 }
 
-/// Bytes of the packed matrix.
+/// Lines per column in the block that holds `row`.
 @inline
-priv fn PackedShape.len(shape: PackedShape) -> u64 {
-    padded(shape.rows) * shape.pairs() * 2
+priv fn PackedShape.block_lines(shape: PackedShape, row: u64) -> u64 {
+    if row < shape.tall_rows() { TALL_ROWS / LINE_ROWS } else { 1 }
 }
 
-/// Position of a weight in the packed matrix.
 @inline
-priv fn position_i8(shape: PackedShape, row: u64, col: u64) -> u64 {
-    let height = if row < shape.wide_rows() { WIDE_ROWS } else { LANES }
-    let in_block = row % height
-    (row - in_block) * shape.pairs() * 2 + col / 2 * height * 2 + in_block * 2 + col % 2
+priv fn place_i8(shape: PackedShape, row: u64, col: u64) -> WeightPlace {
+    let height = shape.block_lines(row)
+    let line = row / LINE_ROWS
+    let in_block = line % height
+    let in_half = row % 16
+    WeightPlace {
+        line: (line - in_block) * shape.cols + col * height + in_block
+        is_second: row % LINE_ROWS >= VECTOR_ROWS
+        lane: in_half % LANES * 2 + in_half / LANES
+        is_high: row % VECTOR_ROWS >= 16
+    }
 }
 
-/// Packs `i8` weights given row by row as bytes.
-priv fn pack_i8(shape: PackedShape, bytes: [u8]) -> Vec<i8> {
-    let packed: Vec<i8> = Vec.filled(shape.len(), 0)
-    for row in 0..shape.rows {
-        let source = bytes[row * shape.cols..(row + 1) * shape.cols]
-        let height = if row < shape.wide_rows() { WIDE_ROWS } else { LANES }
-        let first = position_i8(shape, row, 0)
-        let step = height * 2
-        for pair in 0..shape.cols / 2 {
-            packed[first + pair * step] = source[2 * pair].to_i8()
-            packed[first + pair * step + 1] = source[2 * pair + 1].to_i8()
-        }
-        if shape.cols % 2 == 1 {
-            packed[first + shape.cols / 2 * step] = source[shape.cols - 1].to_i8()
+/// A packed matrix of zeros.
+priv fn new_packed_i8(shape: PackedShape) -> Vec<WeightLine> {
+    let zeros = std.simd.i16x16.splat(LOW_OFFSET.to_i16())
+    Vec.filled(padded_to_blocks(shape.rows) / LINE_ROWS * shape.cols, WeightLine { first: zeros, second: zeros })
+}
+
+/// Packs `i8` weights, given row by row as bytes, from row `first` of the matrix on.
+priv fn pack_i8_rows(shape: PackedShape, first: u64, bytes: [u8], mut packed: [WeightLine]) {
+    let end = first + bytes.len() / shape.cols
+    let row = first
+    while row < end {
+        if row % VECTOR_ROWS == 0 && row + VECTOR_ROWS <= end {
+            let source = bytes[(row - first) * shape.cols..(row - first + VECTOR_ROWS) * shape.cols]
+            pack_vectors(shape, row, source, mut packed)
+            row += VECTOR_ROWS
+        } else {
+            let source = bytes[(row - first) * shape.cols..(row - first + 1) * shape.cols]
+            pack_row(shape, row, 0, source, mut packed)
+            row += 1
         }
     }
-    packed
+}
+
+/// Packs the weights of `row` from column `from` on.
+priv fn pack_row(shape: PackedShape, row: u64, from: u64, source: [u8], mut packed: [WeightLine]) {
+    for col in from..shape.cols {
+        let place = place_i8(shape, row, col)
+        let line = packed[place.line]
+        let lanes = (if place.is_second { line.second } else { line.first }).to_array()
+        lanes[place.lane] = if place.is_high {
+            (lanes[place.lane] & 255) | (source[col].to_i16() << 8)
+        } else {
+            (lanes[place.lane] & -256) | (source[col] ^ 0x80).to_i16()
+        }
+        put_vector(mut packed, place, std.simd.i16x16.from_array(lanes))
+    }
+}
+
+@inline
+priv fn put_vector(mut packed: [WeightLine], place: WeightPlace, vector: simd<i16, 16>) {
+    if place.is_second {
+        packed[place.line].second = vector
+    } else {
+        packed[place.line].first = vector
+    }
+}
+
+/// Packs 32 rows, which share their vectors. Eight rows and columns at a time are swapped as numbers
+/// of 64 bits, which takes a fraction of the time that moving single bytes does.
+priv fn pack_vectors(shape: PackedShape, first: u64, source: [u8], mut packed: [WeightLine]) {
+    let cols = shape.cols
+    let start = place_i8(shape, first, 0)
+    let step = shape.block_lines(first)
+    let col: u64 = 0
+    while col + 8 <= cols {
+        let a = packed_eights(source, cols, 0, col)
+        let b = packed_eights(source, cols, 2, col)
+        let c = packed_eights(source, cols, 4, col)
+        let d = packed_eights(source, cols, 6, col)
+        for i in 0u64..8 {
+            let bytes: [u8; 32] = [0; 32]
+            std.bytes.store_u64_le_slice(mut bytes[0..32], 0, a[i] ^ LOW_OFFSETS)
+            std.bytes.store_u64_le_slice(mut bytes[0..32], 8, b[i] ^ LOW_OFFSETS)
+            std.bytes.store_u64_le_slice(mut bytes[0..32], 16, c[i] ^ LOW_OFFSETS)
+            std.bytes.store_u64_le_slice(mut bytes[0..32], 24, d[i] ^ LOW_OFFSETS)
+            let place = WeightPlace { line: start.line + (col + i) * step, ..start }
+            put_vector(mut packed, place, std.simd.i16x16.load(bytes, 0))
+        }
+        col += 8
+    }
+    for row in 0..VECTOR_ROWS {
+        pack_row(shape, first + row, col, source[row * cols..(row + 1) * cols], mut packed)
+    }
+}
+
+/// For eight columns from `col` on, a quarter of their vectors: those rows that follow `row` in the
+/// order of `PackedShape`.
+@inline
+priv fn packed_eights(source: [u8], cols: u64, row: u64, col: u64) -> [u64; 8] {
+    transpose_bytes([
+        load_eight(source, row * cols + col),
+        load_eight(source, (row + 16) * cols + col),
+        load_eight(source, (row + 8) * cols + col),
+        load_eight(source, (row + 24) * cols + col),
+        load_eight(source, (row + 1) * cols + col),
+        load_eight(source, (row + 17) * cols + col),
+        load_eight(source, (row + 9) * cols + col),
+        load_eight(source, (row + 25) * cols + col),
+    ])
+}
+
+/// Eight weights in a row.
+@inline
+priv fn load_eight(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+/// Swaps rows and columns of a square of bytes. Each number is a row, starting at its lowest byte.
+@inline
+priv fn transpose_bytes(rows: [u64; 8]) -> [u64; 8] {
+    let m = rows
+    for i in 0u64..4 {
+        let swap = ((m[i] >> 32) ^ m[i + 4]) & 0x0000_0000_FFFF_FFFF
+        m[i] = m[i] ^ (swap << 32)
+        m[i + 4] = m[i + 4] ^ swap
+    }
+    for i in [0u64, 1, 4, 5] {
+        let swap = ((m[i] >> 16) ^ m[i + 2]) & 0x0000_FFFF_0000_FFFF
+        m[i] = m[i] ^ (swap << 16)
+        m[i + 2] = m[i + 2] ^ swap
+    }
+    for i in [0u64, 2, 4, 6] {
+        let swap = ((m[i] >> 8) ^ m[i + 1]) & 0x00FF_00FF_00FF_00FF
+        m[i] = m[i] ^ (swap << 8)
+        m[i + 1] = m[i + 1] ^ swap
+    }
+    m
 }
 
 /// Computes `out = W * u` for `i8` weights: the integer products including the bias, multiplied by
@@ -143,25 +355,40 @@ priv fn pack_i8(shape: PackedShape, bytes: [u8]) -> Vec<i8> {
 /// `backwards` visits the rows from last to first, which gives the same results. A layer too big
 /// for the L2 cache should alternate, as it then starts with the weights it has just used.
 pub fn WeightMatrix.matrix_dot_vector_i8(w: WeightMatrix, input: PairedInput, backwards: bool, mut out: [f32])
-    requires w.int_mode && input.len + 1 == w.cols {
+    requires w.int_mode && input.len + 1 == w.cols && out.len() >= w.rows {
     let shape = PackedShape { rows: w.rows, cols: w.cols }
-    let weights = w.wi.view_of()
-    let scales = w.scales.view_of()
-    let offsets = input.offsets.view_of()[0..input.count]
-    let lanes = input.lanes.view_of()[0..input.count * PAIR_BYTES]
-    let row_bytes = shape.pairs() * 2
-    let blocks = shape.wide_rows() / WIDE_ROWS
-    for i in 0..blocks {
-        let first = (if backwards { blocks - 1 - i } else { i }) * WIDE_ROWS
-        let end = first + WIDE_ROWS
-        dot_i8_wide(weights[first * row_bytes..end * row_bytes], offsets, lanes, scales[first..end], mut out[first..end])
+    let tall_rows = shape.tall_rows()
+    let blocks = tall_rows / TALL_ROWS
+    let has_short = tall_rows < w.rows
+    if has_short && backwards {
+        w.multiply_block(input, tall_rows, LINE_ROWS, mut out)
     }
-    let row = shape.wide_rows()
-    while row < shape.rows {
-        let end = row + LANES
-        let sums = dot_i8_narrow(weights[row * row_bytes..end * row_bytes], offsets, lanes)
-        store_lanes(sums.to_f32() * std.simd.f32x8.load_slice(scales, row), mut out, row)
-        row = end
+    for i in 0..blocks {
+        let block = if backwards { blocks - 1 - i } else { i }
+        w.multiply_block(input, block * TALL_ROWS, TALL_ROWS, mut out)
+    }
+    if has_short && !backwards {
+        w.multiply_block(input, tall_rows, LINE_ROWS, mut out)
+    }
+}
+
+/// Computes the outputs of the block that starts at row `first`.
+@inline
+priv fn WeightMatrix.multiply_block(w: WeightMatrix, input: PairedInput, first: u64, height: u64, mut out: [f32]) {
+    let block = w.wi.view_of()[first / LINE_ROWS * w.cols..(first + height) / LINE_ROWS * w.cols]
+    let sums: [i32; 128] = [0; 128]
+    if height == TALL_ROWS {
+        add_tall_products(block, input, mut sums)
+    } else {
+        add_short_products(block, input, mut sums)
+    }
+    let scales = w.scales.view_of()
+    let end = std.num.min(first + height, std.num.min(padded(w.rows), out.len()))
+    let row = first
+    while row < end {
+        let products = std.simd.i32x8.load_slice(sums, row - first).to_f32() * std.simd.f32x8.load_slice(scales, row)
+        store_lanes(products, mut out, row)
+        row += LANES
     }
 }
 
@@ -178,45 +405,95 @@ priv fn store_lanes(v: simd<f32, 8>, mut out: [f32], at: u64) {
     }
 }
 
-/// Products of 32 rows, scaled.
+/// Adds the products of `input` and a tall block of weights to `sums`.
+///
+/// The products are added up in lanes of 16 bits that wrap around. As a lane holds the weights of two
+/// rows, its product is right for both at once, but mixes them. The sum of the high weights alone
+/// tells them apart again. Each sum fits 16 bits, as `RUN_MAGNITUDE` ensures, so it does not matter
+/// what got lost beyond them.
 @inline(never)
-priv fn dot_i8_wide(block: [i8], offsets: [u32], lanes: [i16], scales: [f32], mut out: [f32])
-    requires lanes.len() == offsets.len() * PAIR_BYTES && scales.len() == WIDE_ROWS && out.len() == WIDE_ROWS {
-    let sum0 = std.simd.i32x8.splat(0)
-    let sum1 = sum0
-    let sum2 = sum0
-    let sum3 = sum0
-    for i in 0..offsets.len() {
-        let at = offsets[i].to_u64() * 4
-        let weights = block[at..at + 4 * PAIR_BYTES]
-        let u = std.simd.i16x16.load_slice(lanes, i * PAIR_BYTES)
-        sum0 = sum0.wrapping_add(pair_products(weights, 0, u))
-        sum1 = sum1.wrapping_add(pair_products(weights, PAIR_BYTES, u))
-        sum2 = sum2.wrapping_add(pair_products(weights, 2 * PAIR_BYTES, u))
-        sum3 = sum3.wrapping_add(pair_products(weights, 3 * PAIR_BYTES, u))
+@overflow(wrap)
+priv fn add_tall_products(block: [WeightLine], input: PairedInput, mut sums: [i32])
+    requires sums.len() >= TALL_ROWS {
+    let begin: u64 = 0
+    for run in 0..input.run_count {
+        let end = input.run_ends[run].to_u64()
+        let columns = input.columns.view_of()[begin..end]
+        let values = input.values.view_of()[begin..end]
+        let mixed0 = std.simd.i16x16.splat((-LOW_OFFSET * input.run_sums[run]).to_i16())
+        let mixed1 = mixed0
+        let mixed2 = mixed0
+        let mixed3 = mixed0
+        let high0 = std.simd.i16x16.splat(0)
+        let high1 = high0
+        let high2 = high0
+        let high3 = high0
+        for i in 0..columns.len() {
+            let at = columns[i].to_u64() * 2
+            let lines = block[at..at + 2]
+            let u = std.simd.i16x16.splat(values[i])
+            mixed0 = mixed0 + lines[0].first * u
+            high0 = high0 + (lines[0].first >> 8) * u
+            mixed1 = mixed1 + lines[0].second * u
+            high1 = high1 + (lines[0].second >> 8) * u
+            mixed2 = mixed2 + lines[1].first * u
+            high2 = high2 + (lines[1].first >> 8) * u
+            mixed3 = mixed3 + lines[1].second * u
+            high3 = high3 + (lines[1].second >> 8) * u
+        }
+        add_rows(mixed0, high0, mut sums, 0)
+        add_rows(mixed1, high1, mut sums, VECTOR_ROWS)
+        add_rows(mixed2, high2, mut sums, 2 * VECTOR_ROWS)
+        add_rows(mixed3, high3, mut sums, 3 * VECTOR_ROWS)
+        begin = end
     }
-    std.simd.f32x8.store_slice(sum0.to_f32() * std.simd.f32x8.load_slice(scales, 0), mut out, 0)
-    std.simd.f32x8.store_slice(sum1.to_f32() * std.simd.f32x8.load_slice(scales, 8), mut out, 8)
-    std.simd.f32x8.store_slice(sum2.to_f32() * std.simd.f32x8.load_slice(scales, 16), mut out, 16)
-    std.simd.f32x8.store_slice(sum3.to_f32() * std.simd.f32x8.load_slice(scales, 24), mut out, 24)
 }
 
-/// Products of 8 rows.
+/// Does what `add_tall_products` does for a short block.
 @inline(never)
-priv fn dot_i8_narrow(block: [i8], offsets: [u32], lanes: [i16]) -> simd<i32, 8>
-    requires lanes.len() == offsets.len() * PAIR_BYTES {
-    let sum = std.simd.i32x8.splat(0)
-    for i in 0..offsets.len() {
-        let u = std.simd.i16x16.load_slice(lanes, i * PAIR_BYTES)
-        sum = sum.wrapping_add(pair_products(block, offsets[i].to_u64(), u))
+@overflow(wrap)
+priv fn add_short_products(block: [WeightLine], input: PairedInput, mut sums: [i32])
+    requires sums.len() >= LINE_ROWS {
+    let begin: u64 = 0
+    for run in 0..input.run_count {
+        let end = input.run_ends[run].to_u64()
+        let columns = input.columns.view_of()[begin..end]
+        let values = input.values.view_of()[begin..end]
+        let mixed0 = std.simd.i16x16.splat((-LOW_OFFSET * input.run_sums[run]).to_i16())
+        let mixed1 = mixed0
+        let high0 = std.simd.i16x16.splat(0)
+        let high1 = high0
+        for i in 0..columns.len() {
+            let line = block[columns[i].to_u64()]
+            let u = std.simd.i16x16.splat(values[i])
+            mixed0 = mixed0 + line.first * u
+            high0 = high0 + (line.first >> 8) * u
+            mixed1 = mixed1 + line.second * u
+            high1 = high1 + (line.second >> 8) * u
+        }
+        add_rows(mixed0, high0, mut sums, 0)
+        add_rows(mixed1, high1, mut sums, VECTOR_ROWS)
+        begin = end
     }
-    sum
 }
 
-/// For eight rows, the products of a pair of weights and the pair of inputs in `u`, added up.
-@inline
-priv fn pair_products(weights: [i8], at: u64, u: simd<i16, 16>) -> simd<i32, 8> {
-    std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(weights, at)), u)
+/// Adds the sums of 32 rows in a run to those of all runs.
+@inline(always)
+@overflow(wrap)
+priv fn add_rows(mixed: simd<i16, 16>, high: simd<i16, 16>, mut sums: [i32], at: u64) {
+    add_widened(mixed - (high << 8), mut sums, at)
+    add_widened(high, mut sums, at + 16)
+}
+
+/// Adds 16 sums to those in 32 bits. The even lanes come first.
+@inline(always)
+priv fn add_widened(lanes: simd<i16, 16>, mut sums: [i32], at: u64) {
+    let even = std.simd.i16x16.from_array([1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0])
+    let odd = std.simd.i16x16.from_array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])
+    let low = std.simd.i32x8.load_slice(sums, at).wrapping_add(std.simd.i16x16.madd(lanes, even))
+    std.simd.i32x8.store_slice(low, mut sums, at)
+    let high = std.simd.i32x8.load_slice(sums, at + LANES).wrapping_add(std.simd.i16x16.madd(lanes, odd))
+    std.simd.i32x8.store_slice(high, mut sums, at + LANES)
 }
 
 /// Scalar reference for `WeightMatrix.matrix_dot_vector_i8`.
@@ -343,11 +620,7 @@ pub fn WeightMatrix.matrix_dot_vector_f32(w: WeightMatrix, u: [f32], backwards: 
     let shape = FloatShape { rows: w.rows, cols: w.cols }
     let weights = w.wf.view_of()
     if shape.layout() is .Columns {
-        let size = LANES * shape.cols
-        for group in 0..shape.rows / LANES {
-            let sums = dot_f32_columns(weights[group * size..(group + 1) * size], u)
-            std.simd.f32x8.store_slice(sums, mut out, group * LANES)
-        }
+        multiply_columns(shape.cols - 1, weights, u, shape.rows, mut out)
         return
     }
     let grouped = shape.grouped_rows()
@@ -361,6 +634,43 @@ pub fn WeightMatrix.matrix_dot_vector_f32(w: WeightMatrix, u: [f32], backwards: 
     for row in grouped..shape.rows {
         let start = position_f32(shape, row, 0)
         out[row] = dot_f32_row(weights[start..start + shape.cols], u)
+    }
+}
+
+/// Computes the outputs for several timesteps, whose inputs and outputs follow one another. Gives the
+/// same as `matrix_dot_vector_f32` for each.
+priv fn multiply_steps(w: WeightMatrix, inputs: [f32], mut out: [f32]) {
+    let width = w.cols - 1
+    let shape = FloatShape { rows: w.rows, cols: w.cols }
+    if shape.layout() is .Columns {
+        // The first layer of all published models looks at 3 by 3 pixels. Knowing the number lets
+        // the compiler lay out the sum below without any branches.
+        if width == 9 {
+            multiply_columns(9, w.wf, inputs, w.rows, mut out)
+        } else {
+            multiply_columns(width, w.wf, inputs, w.rows, mut out)
+        }
+        return
+    }
+    for t in 0..out.len() / w.rows {
+        w.matrix_dot_vector_f32(inputs[t * width..(t + 1) * width], false, mut out[t * w.rows..(t + 1) * w.rows])
+    }
+}
+
+/// Multiplies weights in the layout `Columns` with the inputs of one or more timesteps.
+@inline(always)
+priv fn multiply_columns(width: u64, weights: [f32], inputs: [f32], rows: u64, mut out: [f32]) {
+    let size = LANES * (width + 1)
+    let from: u64 = 0
+    let to: u64 = 0
+    while from + width <= inputs.len() {
+        let u = inputs[from..from + width]
+        for group in 0..rows / LANES {
+            let sums = dot_f32_columns(weights[group * size..(group + 1) * size], u)
+            std.simd.f32x8.store_slice(sums, mut out, to)
+            to += LANES
+        }
+        from += width
     }
 }
 
@@ -468,7 +778,7 @@ priv fn sum_pairs_of_lanes(low: [f32; 8], high: [f32; 8]) -> f32 {
 
 /// Products of a group of eight rows given column by column. Each vector holds one lane of the
 /// sums in `dot_f32_rows` for all eight rows.
-@inline
+@inline(always)
 priv fn dot_f32_columns(group: [f32], u: [f32]) -> simd<f32, 8> {
     let left = (column_lane(group, u, 0) + column_lane(group, u, 4))
         + (column_lane(group, u, 1) + column_lane(group, u, 5))
@@ -477,7 +787,7 @@ priv fn dot_f32_columns(group: [f32], u: [f32]) -> simd<f32, 8> {
     (left + right) + std.simd.f32x8.load_slice(group, u.len() * LANES)
 }
 
-@inline
+@inline(always)
 priv fn column_lane(group: [f32], u: [f32], lane: u64) -> simd<f32, 8> {
     let zero = std.simd.f32x8.splat(0.0)
     if lane >= u.len() {

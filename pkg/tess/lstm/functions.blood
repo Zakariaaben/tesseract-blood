@@ -15,11 +15,11 @@ priv const MAX_SOFTMAX_ACTIVATION: f32 = 86.0f32
 /// Precomputed 4096-entry lookup tables for `tanh` and `logistic` activations,
 /// matching Tesseract's `generate_lut.py` and `functions.h`.
 ///
-/// Each table holds pairs of a value and the step to the next value. The last value is 1, with no
-/// step after it.
+/// Each entry is a value and the step to the next value. The last value is 1, with no step after
+/// it. Both are `f32`, but kept as the bits of one `f64`, so that they are loaded together.
 pub struct LutTables {
-    priv tanh_table: Vec<f32>
-    priv logistic_table: Vec<f32>
+    priv tanh_table: Vec<f64>
+    priv logistic_table: Vec<f64>
 }
 
 /// Builds the 4096-entry `tanh` and `logistic` tables in `f64`, narrowed to `f32`.
@@ -32,15 +32,18 @@ pub fn LutTables.new() -> LutTables {
     }
 }
 
-priv fn with_steps(values: [f32]) -> Vec<f32> {
-    let table: Vec<f32> = Vec.with_capacity(2 * values.len())
+priv fn with_steps(values: [f32]) -> Vec<f64> {
+    let table: Vec<f64> = Vec.with_capacity(values.len())
     for i in 0..values.len() - 1 {
-        table.push(values[i])
-        table.push(values[i + 1] - values[i])
+        table.push(entry_of(values[i], values[i + 1] - values[i]))
     }
-    table.push(1.0)
-    table.push(0.0)
+    table.push(entry_of(1.0, 0.0))
     table
+}
+
+/// The value comes first in memory.
+priv fn entry_of(value: f32, step: f32) -> f64 {
+    std.f64.from_bits((std.f32.to_bits(step).to_u64() << 32) | std.f32.to_bits(value).to_u64())
 }
 
 /// Evaluates `tanh(x)` using negative reflection, upper clamp, and linear interpolation.
@@ -57,40 +60,28 @@ pub fn LutTables.logistic(lut: LutTables, x: f32) -> f32 {
 
 /// Interpolates in one of the tables. `x` must not be negative.
 @inline
-priv fn lookup(table: [f32], x: f32) -> f32 {
+priv fn lookup(table: [f64], x: f32) -> f32 {
     if x >= LUT_MAX_INPUT {
         return 1.0f32
     }
     let scaled = x * LUT_SCALE
     let at = scaled.to_u64()
-    table[2 * at] + table[2 * at + 1] * (scaled - at.to_f32())
+    let entry = std.f64.to_bits(table[at])
+    let value = std.f32.from_bits(entry.to_u32())
+    value + std.f32.from_bits((entry >> 32).to_u32()) * (scaled - at.to_f32())
 }
 
 /// Applies LUT `tanh` in place to every element of `xs`.
 pub fn LutTables.tanh_in_place(lut: LutTables, mut xs: [f32]) {
-    let table = lut.tanh_table.view_of()
-    let i: u64 = 0
-    while i + LANES <= xs.len() {
-        std.simd.f32x8.store_slice(tanh_lanes(table, std.simd.f32x8.load_slice(xs, i)), mut xs, i)
-        i += LANES
-    }
-    while i < xs.len() {
+    for i in activate(lut.tanh_table, 0.0, mut xs)..xs.len() {
         xs[i] = lut.tanh(xs[i])
-        i += 1
     }
 }
 
 /// Applies LUT `logistic` in place to every element of `xs`.
 pub fn LutTables.logistic_in_place(lut: LutTables, mut xs: [f32]) {
-    let table = lut.logistic_table.view_of()
-    let i: u64 = 0
-    while i + LANES <= xs.len() {
-        std.simd.f32x8.store_slice(logistic_lanes(table, std.simd.f32x8.load_slice(xs, i)), mut xs, i)
-        i += LANES
-    }
-    while i < xs.len() {
+    for i in activate(lut.logistic_table, 1.0, mut xs)..xs.len() {
         xs[i] = lut.logistic(xs[i])
-        i += 1
     }
 }
 

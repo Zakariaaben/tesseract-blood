@@ -64,6 +64,11 @@ pub fn NetworkIo.f_row(io: NetworkIo, t: u64) -> [f32] {
     io.f_data.view_of()[start..start + io.num_features]
 }
 
+/// Borrows `count` timesteps from `t` on from the float buffer.
+priv fn f_rows(io: NetworkIo, t: u64, count: u64) -> [f32] {
+    io.f_data.view_of()[t * io.num_features..(t + count) * io.num_features]
+}
+
 /// Mutably borrows timestep `t` from the float buffer.
 @inline
 pub fn NetworkIo.f_row_mut(mut io: NetworkIo, t: u64) -> [f32] {
@@ -630,6 +635,59 @@ pub fn NetworkIo.maxpool_timestep(mut io: NetworkIo, dest_t: u64, src: NetworkIo
         raise_to(mut io.i_data[to..end], src.i_row(src_t))
     } else {
         raise_to(mut io.f_data[to..end], src.f_row(src_t))
+    }
+}
+
+/// Timesteps that become one when pooled.
+@derive(Copy)
+priv struct Tile {
+    priv first: u64
+    priv width: u64
+    priv height: u64
+    /// Timesteps from one row to the next.
+    priv stride: u64
+}
+
+/// Sets timestep `dest_t` to the greatest value of each feature in a tile of `src`.
+priv fn maxpool_tile(mut io: NetworkIo, dest_t: u64, src: NetworkIo, tile: Tile)
+    requires io.int_mode == src.int_mode && io.num_features == src.num_features {
+    if !io.int_mode {
+        io.copy_timestep_from(dest_t, src, tile.first)
+        for y in 0..tile.height {
+            for x in 0..tile.width {
+                io.maxpool_timestep(dest_t, src, tile.first + y * tile.stride + x)
+            }
+        }
+        return
+    }
+    let features = io.num_features
+    let last = tile.first + (tile.height - 1) * tile.stride + tile.width
+    let source = src.i_data.view_of()[tile.first * features..last * features]
+    let whole = features / 16 * 16
+    let dest = io.i_data.slice_mut(dest_t * features, (dest_t + 1) * features)
+    let f: u64 = 0
+    while f < features {
+        // Sixteen features at a time, then one by one.
+        if f < whole {
+            let greatest = std.simd.i8x16.load_slice(source, f)
+            for y in 0..tile.height {
+                for x in 0..tile.width {
+                    let at = (y * tile.stride + x) * features + f
+                    greatest = std.simd.i8x16.max(greatest, std.simd.i8x16.load_slice(source, at))
+                }
+            }
+            std.simd.i8x16.store_slice(greatest, mut dest, f)
+            f += 16
+        } else {
+            let greatest = source[f]
+            for y in 0..tile.height {
+                for x in 0..tile.width {
+                    greatest = std.num.max(greatest, source[(y * tile.stride + x) * features + f])
+                }
+            }
+            dest[f] = greatest
+            f += 1
+        }
     }
 }
 
