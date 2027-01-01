@@ -615,7 +615,7 @@ test "corrupt, truncated, and oversized PNGs fail with typed errors and never tr
 
 test "direct PNG fast path matches reference pixel-for-pixel on real corpus PNGs" {
     provide { std.sys.Host } {
-        let base = "/home/zakaria/dev/personal/tesseract-blood/testdata"
+        let base = "testdata"
         let paths: [str; 6] = [
             "$base/generated/lines/en_01_pangram.png",
             "$base/generated/pages/page_en_single_col.png",

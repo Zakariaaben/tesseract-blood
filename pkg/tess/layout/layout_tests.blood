@@ -724,7 +724,7 @@ test "resolution is estimated from the letters" {
 
 // Real pages: the generated and scanned corpus, where it is available
 
-priv const PAGES: str = "/home/zakaria/dev/personal/tesseract-blood/testdata/generated/pages"
+priv const PAGES: str = "testdata/generated/pages"
 
 /// Loads a corpus page, or `.None` on machines without the corpus.
 priv fn load(name: str) -> Option<tess.img.GrayImage>

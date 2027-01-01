@@ -807,7 +807,7 @@ test "tiff truncated or altered anywhere never decodes wrongly or traps" {
 /// Checks one downloaded scan when it is present: size, resolution, and black pixel count.
 priv fn check_real_scan(name: str, width: u32, height: u32, dpi: u32, black: u64)
     needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Error } {
-    let path = "/home/zakaria/dev/personal/tesseract-blood/testdata/downloads/raw/${name}.tif"
+    let path = "testdata/downloads/raw/${name}.tif"
     if !std.sys.Fs.exists(path)? {
         return
     }

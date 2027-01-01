@@ -13,14 +13,15 @@ Tesseract against system C++ Tesseract 5.5.5 (`libtesseract` + `libleptonica`).
 
 ```sh
 mkdir -p tools/compare/bin
+TESSERACT_SRC="${TESSERACT_SRC:-$HOME/dev/references/tesseract}"
 g++ -O2 -std=c++17 -DFAST_FLOAT -DGRAPHICS_DISABLED \
-  -I/home/zakaria/dev/references/tesseract/include \
-  -I/home/zakaria/dev/references/tesseract/src/lstm \
-  -I/home/zakaria/dev/references/tesseract/src/ccutil \
-  -I/home/zakaria/dev/references/tesseract/src/ccstruct \
-  -I/home/zakaria/dev/references/tesseract/src/arch \
-  -I/home/zakaria/dev/references/tesseract/src/dict \
-  -I/home/zakaria/dev/references/tesseract/src/viewer \
+  -I"$TESSERACT_SRC/include" \
+  -I"$TESSERACT_SRC/src/lstm" \
+  -I"$TESSERACT_SRC/src/ccutil" \
+  -I"$TESSERACT_SRC/src/ccstruct" \
+  -I"$TESSERACT_SRC/src/arch" \
+  -I"$TESSERACT_SRC/src/dict" \
+  -I"$TESSERACT_SRC/src/viewer" \
   -I/usr/include/leptonica \
   tools/compare/ref_probe.cpp \
   -o tools/compare/bin/ref_probe \
